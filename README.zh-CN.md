@@ -8,6 +8,8 @@ Solo 是给 AI 编程 agent 用的编辑器，基于 [Zed](https://github.com/ze
 
 **下载**：[Windows x64 安装程序](https://github.com/lucas9801/solo/releases/latest/download/Solo-Setup.exe)（[所有版本](https://github.com/lucas9801/solo/releases)）。安装程序没有签名，SmartScreen 提示时点"更多信息"，再点"仍要运行"。也可以从 [Microsoft Store](https://get.microsoft.com/installer/download/9NBW452JVWN6)（[商店页面](https://apps.microsoft.com/detail/9NBW452JVWN6)）安装：由微软签名，通过商店更新，版本可能比 GitHub 晚一个。
 
+**交流**：QQ 群 1102848163，用着有问题、有想法都可以来聊；bug 也可以提 [Issue](https://github.com/lucas9801/solo/issues)。
+
 [用户指南](docs/guide/zh-CN.md) · [和其他工具比较](docs/site/zh/compare/index.md)
 
 https://github.com/user-attachments/assets/df4a53d7-075a-44b7-9874-f3f71f2eaf61

@@ -8,6 +8,8 @@ Solo is an editor for AI coding agents, built on [Zed](https://github.com/zed-in
 
 **Download:** [Windows x64 installer](https://github.com/lucas9801/solo/releases/latest/download/Solo-Setup.exe) ([all releases](https://github.com/lucas9801/solo/releases)). The installer is unsigned: when SmartScreen warns, click "More info", then "Run anyway". You can also install from the [Microsoft Store](https://get.microsoft.com/installer/download/9NBW452JVWN6) ([Store page](https://apps.microsoft.com/detail/9NBW452JVWN6)): signed by Microsoft, updated through the Store, and possibly a version behind GitHub.
 
+**Community:** report bugs and ideas in [GitHub Issues](https://github.com/lucas9801/solo/issues). Chinese-speaking users also have a QQ group: 1102848163.
+
 [User guide](docs/guide/en.md) · [Compared with other tools](docs/site/en/compare/index.md)
 
 https://github.com/user-attachments/assets/85627f07-1bb5-4f68-8199-c3afbdc9fa3b
