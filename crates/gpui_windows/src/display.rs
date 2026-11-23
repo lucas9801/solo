@@ -235,10 +235,46 @@ fn generate_uuid(device_name: &[u16]) -> Uuid {
     Uuid::new_v5(&Uuid::NAMESPACE_DNS, &name)
 }
 
+/// `SOLO_SCALE_FACTOR=2` makes every window render at 200 % whatever the
+/// monitor's scale is, so screenshots of a 200 % display can be taken on a
+/// 100 % one. Unset or invalid, the monitor's own scale applies.
+pub(crate) fn scale_factor_override() -> Option<f32> {
+    static OVERRIDE: std::sync::LazyLock<Option<f32>> = std::sync::LazyLock::new(|| {
+        parse_scale_factor_override(std::env::var("SOLO_SCALE_FACTOR").ok().as_deref())
+    });
+    *OVERRIDE
+}
+
+fn parse_scale_factor_override(value: Option<&str>) -> Option<f32> {
+    let factor = value?.trim().parse::<f32>().ok()?;
+    (factor.is_finite() && (0.5..=8.0).contains(&factor)).then_some(factor)
+}
+
 fn get_scale_factor_for_monitor(monitor: HMONITOR) -> Result<f32> {
+    if let Some(factor) = scale_factor_override() {
+        return Ok(factor);
+    }
     let mut dpi_x = 0;
     let mut dpi_y = 0;
     unsafe { GetDpiForMonitor(monitor, MDT_EFFECTIVE_DPI, &mut dpi_x, &mut dpi_y) }?;
     assert_eq!(dpi_x, dpi_y);
     Ok(dpi_x as f32 / USER_DEFAULT_SCREEN_DPI as f32)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::parse_scale_factor_override;
+
+    #[test]
+    fn scale_factor_override_is_off_unless_valid() {
+        assert_eq!(parse_scale_factor_override(None), None);
+        assert_eq!(parse_scale_factor_override(Some("")), None);
+        assert_eq!(parse_scale_factor_override(Some("abc")), None);
+        assert_eq!(parse_scale_factor_override(Some("NaN")), None);
+        assert_eq!(parse_scale_factor_override(Some("0")), None);
+        assert_eq!(parse_scale_factor_override(Some("-2")), None);
+        assert_eq!(parse_scale_factor_override(Some("100")), None);
+        assert_eq!(parse_scale_factor_override(Some("2")), Some(2.0));
+        assert_eq!(parse_scale_factor_override(Some(" 1.5 ")), Some(1.5));
+    }
 }

@@ -204,6 +204,15 @@ impl WindowsWindowInner {
     }
 
     fn handle_get_min_max_info_msg(&self, lparam: LPARAM) -> Option<isize> {
+        if crate::display::scale_factor_override().is_some() {
+            // A window scaled up by SOLO_SCALE_FACTOR is bigger than the
+            // screen Windows limits windows to by default.
+            unsafe {
+                let minmax_info = &mut *(lparam.0 as *mut MINMAXINFO);
+                minmax_info.ptMaxTrackSize.x = 16384;
+                minmax_info.ptMaxTrackSize.y = 16384;
+            }
+        }
         let min_size = self.state.min_size?;
         let scale_factor = self.state.scale_factor.get();
         let boarder_offset = &self.state.border_offset;
@@ -868,7 +877,8 @@ impl WindowsWindowInner {
         let new_dpi = wparam.loword() as f32;
 
         let is_maximized = self.state.is_maximized();
-        let new_scale_factor = new_dpi / USER_DEFAULT_SCREEN_DPI as f32;
+        let new_scale_factor = crate::display::scale_factor_override()
+            .unwrap_or(new_dpi / USER_DEFAULT_SCREEN_DPI as f32);
         self.state.scale_factor.set(new_scale_factor);
         self.state.border_offset.update(handle).log_err();
 
