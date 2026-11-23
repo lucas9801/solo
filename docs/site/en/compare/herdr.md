@@ -2,23 +2,23 @@
 
 [← Comparison](index.md)
 
-[Herdr](https://github.com/herdrdev/herdr) is a terminal multiplexer made for agents: one program written in Rust that splits a terminal between several agents, with a desktop app as well.
+[Herdr](https://github.com/herdrdev/herdr) is a terminal multiplexer made for agents: one program written in Rust that splits a terminal between several agents.
 
-> As of early November 2026; Herdr's own site is the reference.
+> Checked on 2026-11-23 against Herdr's [README](https://github.com/herdrdev/herdr), [docs](https://herdr.dev/docs) (v0.9.5) and [releases](https://github.com/herdrdev/herdr/releases); Herdr's own site is the reference.
 
 **Solo builds on Herdr's work:** the screen rules Solo uses to tell what twenty-odd agents are doing come from Herdr (Apache-2.0), with its copyright and license notice kept. Thanks to Herdr's maintainers.
 
 ## Where Herdr is ahead
 
-- **Light and fast.** One program that works in any terminal, including on remote machines over SSH.
+- **Light and fast.** One program that works in any terminal; local and saved SSH machines show together in one window.
 - **Sessions survive even the background service restarting:** it restores the layout and continues them. Solo keeps agents running through quitting and updates too, but if a terminal's background process itself fails, its session ends (Solo then offers to continue it).
-- **Interfaces:** a CLI and a socket API, plus a protocol for agents to report their own status.
-- **Several platforms** (the Windows version is in beta).
+- **Interfaces:** a CLI and a socket API, local executable plugins, plus a protocol for agents to report their own status.
+- **Several platforms.** The Windows version is supported (panes start PowerShell 7 when it is installed) and still marked beta.
 
 ## Where Solo differs
 
 - **An editor.** Herdr has none; Solo includes the full Zed, so reading code, navigating and debugging happen in the same window.
-- **Per-turn review.** Herdr relies on third-party plugins; Solo has it built in: keep or reject hunks, roll back, diagnostics per turn, document comments.
+- **Pending changes.** Herdr relies on third-party plugins; Solo has it built in: keep or reject hunks, roll back, diagnostics per turn, document comments.
 - **A graphical terminal:** command blocks, the input editor at the bottom, completions, paths that open with a click.
 - **A built-in browser:** local pages open inside Solo, and you can pick elements and send comments to the agent.
 
