@@ -245,13 +245,23 @@ the agent's own commands changed. For an agent that doesn't report its edits,
 the turn is everything that changed in the folder, and the page says some of
 it may not be the agent's.
 
-When the folder can't be snapshotted (say, it isn't a git repository and has
-more than 20000 files), Solo notes the files in the project that change during
-the turn (only those in the agent's working directory and not ignored), and the
-tab still shows **"N files changed"**: it opens a list of the files, where a
-click opens one in the editor, and says why the turn has no diff or roll back.
-Then only changes in folders open in the project are seen, and files other
-programs change at the same time count too.
+When the folder is too big to snapshot (it isn't a git repository and has more
+than 20000 files, say an engine's source tree), Solo doesn't snapshot it, and
+doesn't count its files again until the next start. Instead, for Claude Code,
+a hook keeps each file as it is just before the agent first edits it (a file
+that isn't there yet is noted as new; rejecting it moves it to the recycle
+bin). Those files have pending changes, keep, reject, comments, sending to the
+agent and roll back like any other: what you accepted of a file is what it was
+before the agent's first edit since you last accepted it. Files over 50 MB
+aren't kept, and the hook never stops the agent's edit, whatever goes wrong.
+Files changed by a command, a script or a build, and files the hook couldn't
+keep, have no earlier version: they're listed on the page by name (with "No
+earlier version" at the right; a click opens one) with no keep or reject. Rolling
+back to before a turn only rolls back the files that were kept, and the
+confirmation lists the others apart. Other agents (Codex, say) still get the
+list of the files that changed during the turn (only those in the agent's
+working directory and not ignored; folders open in the project only), which
+the tab shows as **"N files changed"**.
 
 Solo doesn't open the files an agent changes while it works.
 

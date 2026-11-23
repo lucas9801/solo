@@ -21,7 +21,7 @@
     reason = "runs git synchronously, only from background tasks"
 )]
 
-use std::collections::{HashMap, HashSet};
+use std::collections::{BTreeSet, HashMap, HashSet};
 use std::io::Write as _;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Output, Stdio};
@@ -112,6 +112,15 @@ static GIT_LOCK: Mutex<()> = Mutex::new(());
 /// SOLO: Stores opened by this process, and what it knows of each.
 static STORES: LazyLock<Mutex<HashMap<PathBuf, StoreState>>> =
     LazyLock::new(|| Mutex::new(HashMap::new()));
+/// SOLO: The stores (by their folders) that record the files an agent edits
+/// one by one instead of snapshotting the work tree: ones too big to
+/// snapshot. Remembered until Solo quits, so each turn doesn't count the
+/// files again.
+static RECORDED_STORES: LazyLock<Mutex<HashSet<PathBuf>>> =
+    LazyLock::new(|| Mutex::new(HashSet::new()));
+/// SOLO: The owner of the files a rollback snapshots (see
+/// [`SnapshotStore::set_tracked`]): not a terminal.
+const ROLLBACK_OWNER: u64 = u64::MAX;
 /// SOLO: Whether this process checked the stores' total size yet.
 static TOTAL_CHECKED: AtomicBool = AtomicBool::new(false);
 
@@ -132,6 +141,9 @@ struct StoreState {
     unrecorded: HashSet<TreeId>,
     /// `live/<pid>.lock`, held locked while this process runs.
     live_lock: Option<std::fs::File>,
+    /// SOLO: The files a store that records them one by one snapshots
+    /// (see [`SnapshotStore::track`]).
+    tracked: HashMap<u64, BTreeSet<String>>,
 }
 
 fn with_state<R>(store_dir: &Path, f: impl FnOnce(&mut StoreState) -> R) -> R {
@@ -281,13 +293,61 @@ pub(crate) struct SnapshotStore {
     max_files_outside_repository: usize,
     /// SOLO: How big an untracked file may be to be snapshotted.
     max_untracked_file_bytes: u64,
+    /// SOLO: Whether a snapshot is only of the files the agent edited, as
+    /// they are (see [`Self::track`]), for a folder too big to snapshot.
+    recorded: AtomicBool,
 }
 
 impl SnapshotStore {
     /// The store for the repository containing `directory`, or for
     /// `directory` itself when it isn't in one. Stores live in `storage_root`.
     pub(crate) fn open(directory: &Path, storage_root: &Path) -> Result<Self> {
-        Self::open_inner(directory, storage_root, false)
+        let store = Self::open_inner(directory, storage_root, false)?;
+        let recorded = RECORDED_STORES
+            .lock()
+            .is_ok_and(|stores| stores.contains(&store.store_dir));
+        store.recorded.store(recorded, Ordering::SeqCst);
+        Ok(store)
+    }
+
+    /// SOLO: From now on this store only snapshots the files the agent edited
+    /// ([`Self::track`]), and so does every store opened for its folder until
+    /// Solo quits: the folder is too big to snapshot.
+    pub(crate) fn record_by_file(&self) {
+        if let Ok(mut stores) = RECORDED_STORES.lock() {
+            stores.insert(self.store_dir.clone());
+        }
+        self.recorded.store(true, Ordering::SeqCst);
+    }
+
+    /// SOLO: Whether the store records the files the agent edits one by
+    /// one, rather than snapshotting the whole work tree.
+    pub(crate) fn is_recorded(&self) -> bool {
+        self.recorded.load(Ordering::SeqCst)
+    }
+
+    /// SOLO: For a store that records files one by one: the files `owner`
+    /// (a terminal) has snapshotted, in place of the ones it had.
+    pub(crate) fn set_tracked(&self, owner: u64, paths: impl IntoIterator<Item = String>) {
+        with_state(&self.store_dir, |state| {
+            state.tracked.insert(owner, paths.into_iter().collect());
+        });
+    }
+
+    /// SOLO: [`Self::set_tracked`], adding to the files `owner` has.
+    pub(crate) fn track(&self, owner: u64, paths: impl IntoIterator<Item = String>) {
+        with_state(&self.store_dir, |state| {
+            state.tracked.entry(owner).or_default().extend(paths);
+        });
+    }
+
+    /// SOLO: The files a store that records files one by one snapshots: those
+    /// of all the terminals using it.
+    pub(crate) fn tracked(&self) -> Vec<String> {
+        with_state(&self.store_dir, |state| {
+            let all: BTreeSet<&String> = state.tracked.values().flatten().collect();
+            all.into_iter().cloned().collect()
+        })
     }
 
     /// SOLO: `borrowed`: another store reads this one's objects, so they're
@@ -371,6 +431,7 @@ impl SnapshotStore {
                 log::warn!("failed to mark {store_dir:?} as in use: {error:#}");
             }
             if !TOTAL_CHECKED.swap(true, Ordering::SeqCst) {
+                super::originals::remove_stale(storage_root);
                 trim_stores(storage_root, MAX_TOTAL_BYTES);
             }
         }
@@ -416,6 +477,7 @@ impl SnapshotStore {
             store_dir,
             max_files_outside_repository: MAX_FILES_OUTSIDE_REPOSITORY,
             max_untracked_file_bytes: MAX_UNTRACKED_FILE_BYTES,
+            recorded: AtomicBool::new(false),
         };
         // SOLO: and what only earlier sessions' turns kept goes when another
         // Solo keeps the rest (G51).
@@ -510,7 +572,11 @@ impl SnapshotStore {
         if let Err(error) = std::fs::write(self.store_dir.join(LAST_USED_FILE), b"") {
             log::warn!("failed to mark {:?} as used: {error}", self.store_dir);
         }
-        let (tree, large_files) = self.snapshot_and_retry()?;
+        let (tree, large_files) = if self.is_recorded() {
+            (self.write_tracked_snapshot()?, Vec::new())
+        } else {
+            self.snapshot_and_retry()?
+        };
         // SOLO: remembered for rolling back, and kept until the next
         // collection at least (G51).
         let trees = with_state(&self.store_dir, |state| {
@@ -537,6 +603,9 @@ impl SnapshotStore {
             // `git gc`); git trusts the index for files that look unchanged,
             // so every snapshot would fail. Starting the index over hashes
             // the files again (R3 M12).
+            // SOLO: not starting over for a folder known to be too big (or
+            // broad, or remote): that counts its files again.
+            Err(error) if error.downcast_ref::<SnapshotUnavailable>().is_some() => Err(error),
             Err(error) => {
                 log::warn!(
                     "snapshot of {:?} failed, starting its index over: {error:#}",
@@ -1172,6 +1241,256 @@ impl SnapshotStore {
         })
     }
 
+    /// Stores each of `contents` as a blob, as it is; the store's locks are
+    /// held. The ids, in order.
+    fn write_blobs_locked(&self, contents: &[&[u8]]) -> Result<Vec<String>> {
+        if contents.is_empty() {
+            return Ok(Vec::new());
+        }
+        let store = self;
+        let directory = store.store_dir.join("pending-blobs");
+        std::fs::create_dir_all(&directory)
+            .with_context(|| format!("creating {directory:?}"))?;
+        let mut paths = Vec::with_capacity(contents.len());
+        let mut list = Vec::new();
+        let result = (|| {
+            for (ix, bytes) in contents.iter().enumerate() {
+                let path = directory.join(ix.to_string());
+                std::fs::write(&path, bytes).with_context(|| format!("writing {path:?}"))?;
+                list.extend_from_slice(path.to_string_lossy().as_bytes());
+                list.push(b'\n');
+                paths.push(path);
+            }
+            store.run_with_input(
+                &store.index_path(),
+                &["hash-object", "-w", "--no-filters", "--stdin-paths"],
+                std::mem::take(&mut list),
+            )
+        })();
+        for path in &paths {
+            std::fs::remove_file(path).ok();
+        }
+        let output = result?;
+        let ids: Vec<String> = String::from_utf8_lossy(&output)
+            .lines()
+            .map(|line| line.trim().to_string())
+            .collect();
+        anyhow::ensure!(
+            ids.len() == contents.len(),
+            "git hash-object stored {} of {} blobs",
+            ids.len(),
+            contents.len()
+        );
+        Ok(ids)
+    }
+
+    /// A tree of `(path, blob id)` entries, paths relative to the work tree
+    /// with `/` separators.
+    fn write_tree_locked(&self, entries: &[(String, String)]) -> Result<TreeId> {
+        let store = self;
+        let index = store.store_dir.join("pending-index");
+        std::fs::remove_file(&index).ok();
+        let result = (|| {
+            run(store.command(&index).args(["read-tree", "--empty"]))?;
+            let mut input = Vec::new();
+            for (path, blob) in entries {
+                input.extend_from_slice(format!("100644 {blob}\t{path}").as_bytes());
+                input.push(0);
+            }
+            if !input.is_empty() {
+                store.run_with_input(&index, &["update-index", "-z", "--index-info"], input)?;
+            }
+            run(store.command(&index).arg("write-tree"))
+        })();
+        std::fs::remove_file(&index).ok();
+        let tree = String::from_utf8_lossy(&result?).trim().to_string();
+        with_state(&store.store_dir, |state| {
+            state.recent.insert(tree.clone());
+        });
+        Ok(tree)
+    }
+
+    /// SOLO: The tracked files as they are now, as a tree: a snapshot of a
+    /// store that records files one by one. The store's locks are held.
+    fn write_tracked_snapshot(&self) -> Result<TreeId> {
+        let mut paths = Vec::new();
+        let mut files = Vec::new();
+        for path in self.tracked() {
+            if path.contains(['\n', '\r']) {
+                continue;
+            }
+            let abs_path = self.abs_path(&path);
+            match std::fs::metadata(&abs_path) {
+                Ok(metadata) if metadata.is_file() && metadata.len() <= self.max_untracked_file_bytes => {}
+                Ok(_) => continue,
+                Err(error) if error.kind() == std::io::ErrorKind::NotFound => continue,
+                Err(error) => {
+                    return Err(error).with_context(|| format!("reading {abs_path:?}"));
+                }
+            }
+            paths.push(path);
+            files.push(abs_path);
+        }
+        let blobs = self.hash_files_locked(&files)?;
+        let entries: Vec<(String, String)> = paths.into_iter().zip(blobs).collect();
+        self.write_tree_locked(&entries)
+    }
+
+    /// SOLO: Stores the files at `abs_paths` as blobs, byte for byte: the
+    /// ids, in order. The store's locks are held.
+    fn hash_files_locked(&self, abs_paths: &[PathBuf]) -> Result<Vec<String>> {
+        if abs_paths.is_empty() {
+            return Ok(Vec::new());
+        }
+        let mut input = Vec::new();
+        for path in abs_paths {
+            input.extend_from_slice(path.to_string_lossy().as_bytes());
+            input.push(b'\n');
+        }
+        let output = self.run_with_input(
+            &self.index_path(),
+            &["hash-object", "-w", "--no-filters", "--stdin-paths"],
+            input,
+        )?;
+        let ids: Vec<String> = String::from_utf8_lossy(&output)
+            .lines()
+            .map(|line| line.trim().to_string())
+            .collect();
+        anyhow::ensure!(
+            ids.len() == abs_paths.len(),
+            "git hash-object stored {} of {} files",
+            ids.len(),
+            abs_paths.len()
+        );
+        Ok(ids)
+    }
+
+    /// SOLO: The files of `tree` with their blobs, by path.
+    pub(crate) fn tree_entries(&self, tree: &str) -> Result<Vec<(String, String)>> {
+        let output = run(self.command(&self.index_path()).args([
+            "ls-tree",
+            "-r",
+            "-z",
+            "--full-tree",
+            tree,
+        ]))?;
+        let mut entries = Vec::new();
+        for record in output.split(|byte| *byte == 0) {
+            let Ok(record) = std::str::from_utf8(record) else {
+                continue;
+            };
+            let Some((meta, path)) = record.split_once('\t') else {
+                continue;
+            };
+            let mut parts = meta.split(' ');
+            if let (Some(_mode), Some("blob"), Some(id)) = (parts.next(), parts.next(), parts.next()) {
+                entries.push((path.to_string(), id.to_string()));
+            }
+        }
+        Ok(entries)
+    }
+
+    /// SOLO: `base` with the files at `files` (a path in the work tree and
+    /// where the file is now) added as they are, for those it lacks:
+    /// the new tree, and which of the paths it took.
+    pub(crate) fn tree_with_files(
+        &self,
+        base: &str,
+        files: &[(String, PathBuf)],
+    ) -> Result<(TreeId, Vec<String>)> {
+        let mut entries = self.tree_entries(base)?;
+        let present: HashSet<String> = entries.iter().map(|(path, _)| path.clone()).collect();
+        let added: Vec<&(String, PathBuf)> = files
+            .iter()
+            .filter(|(path, _)| !present.contains(path))
+            .collect();
+        if added.is_empty() {
+            return Ok((base.to_string(), Vec::new()));
+        }
+        let sources: Vec<PathBuf> = added.iter().map(|(_, source)| source.clone()).collect();
+        let lock = self.lock()?;
+        let blobs = self.hash_files_locked(&sources)?;
+        let mut taken = Vec::new();
+        for ((path, _), blob) in added.into_iter().zip(blobs) {
+            entries.push((path.clone(), blob));
+            taken.push(path.clone());
+        }
+        let tree = lock.write_tree(&entries)?;
+        Ok((tree, taken))
+    }
+
+    /// SOLO: What the work tree was at the start of the earliest of `trees`
+    /// (turns' first and last snapshots, oldest first): for a store that records
+    /// files one by one, also the files only later ones have, as they were
+    /// when the agent first edited them. Rolling back to it is rolling back
+    /// to the first turn.
+    pub(crate) fn rollback_tree(&self, turns: &[(TreeId, TreeId)]) -> Result<TreeId> {
+        let Some((first, _)) = turns.first() else {
+            return Err(anyhow!("no snapshot to roll back to"));
+        };
+        if !self.is_recorded() || turns.len() == 1 {
+            return Ok(first.clone());
+        }
+        let mut entries: Vec<(String, String)> = Vec::new();
+        // A file an earlier turn had (before or after) isn't taken from a
+        // later turn's start: it was created by then, or already taken.
+        let mut seen: HashSet<String> = HashSet::new();
+        for (before, after) in turns {
+            for (path, blob) in self.tree_entries(before)? {
+                if seen.insert(path.clone()) {
+                    entries.push((path, blob));
+                }
+            }
+            seen.extend(self.tree_entries(after)?.into_iter().map(|(path, _)| path));
+        }
+        self.set_tracked(
+            ROLLBACK_OWNER,
+            entries.iter().map(|(path, _)| path.clone()),
+        );
+        self.lock()?.write_tree(&entries)
+    }
+
+    /// SOLO: `path` as a path in the work tree (relative, with `/`), if it's
+    /// inside it.
+    pub(crate) fn relative_path(&self, path: &Path) -> Option<String> {
+        let same = |left: &std::path::Component, right: &std::path::Component| {
+            if cfg!(windows) {
+                left.as_os_str().to_string_lossy().to_lowercase()
+                    == right.as_os_str().to_string_lossy().to_lowercase()
+            } else {
+                left == right
+            }
+        };
+        let root: Vec<std::path::Component> = self.work_tree.components().collect();
+        let components: Vec<std::path::Component> = path.components().collect();
+        let inside = |components: &[std::path::Component]| -> Option<String> {
+            if components.len() <= root.len()
+                || !root.iter().zip(components).all(|(root, part)| same(root, part))
+            {
+                return None;
+            }
+            let parts: Vec<String> = components[root.len()..]
+                .iter()
+                .map(|component| match component {
+                    std::path::Component::Normal(part) => part.to_str().map(str::to_string),
+                    _ => None,
+                })
+                .collect::<Option<_>>()?;
+            Some(parts.join("/"))
+        };
+        inside(&components).or_else(|| {
+            let (_, relative) = path_in(path, &self.work_tree)?;
+            let parts: Vec<String> = relative
+                .components()
+                .map(|component| match component {
+                    std::path::Component::Normal(part) => part.to_str().map(str::to_string),
+                    _ => None,
+                })
+                .collect::<Option<_>>()?;
+            (!parts.is_empty()).then(|| parts.join("/"))
+        })
+    }
+
     /// SOLO: Whether each of `trees` is in the store (G59).
     pub(crate) fn has_trees(&self, trees: &[TreeId]) -> Result<Vec<bool>> {
         let mut input = Vec::new();
@@ -1334,70 +1653,13 @@ pub(crate) struct StoreLock<'a> {
 impl StoreLock<'_> {
     /// Stores each of `contents` as a blob, as it is: the ids, in order.
     pub(crate) fn write_blobs(&self, contents: &[&[u8]]) -> Result<Vec<String>> {
-        if contents.is_empty() {
-            return Ok(Vec::new());
-        }
-        let store = self.store;
-        let directory = store.store_dir.join("pending-blobs");
-        std::fs::create_dir_all(&directory)
-            .with_context(|| format!("creating {directory:?}"))?;
-        let mut paths = Vec::with_capacity(contents.len());
-        let mut list = Vec::new();
-        let result = (|| {
-            for (ix, bytes) in contents.iter().enumerate() {
-                let path = directory.join(ix.to_string());
-                std::fs::write(&path, bytes).with_context(|| format!("writing {path:?}"))?;
-                list.extend_from_slice(path.to_string_lossy().as_bytes());
-                list.push(b'\n');
-                paths.push(path);
-            }
-            store.run_with_input(
-                &store.index_path(),
-                &["hash-object", "-w", "--no-filters", "--stdin-paths"],
-                std::mem::take(&mut list),
-            )
-        })();
-        for path in &paths {
-            std::fs::remove_file(path).ok();
-        }
-        let output = result?;
-        let ids: Vec<String> = String::from_utf8_lossy(&output)
-            .lines()
-            .map(|line| line.trim().to_string())
-            .collect();
-        anyhow::ensure!(
-            ids.len() == contents.len(),
-            "git hash-object stored {} of {} blobs",
-            ids.len(),
-            contents.len()
-        );
-        Ok(ids)
+        self.store.write_blobs_locked(contents)
     }
 
     /// A tree of `(path, blob id)` entries, paths relative to the work tree
     /// with `/` separators.
     pub(crate) fn write_tree(&self, entries: &[(String, String)]) -> Result<TreeId> {
-        let store = self.store;
-        let index = store.store_dir.join("pending-index");
-        std::fs::remove_file(&index).ok();
-        let result = (|| {
-            run(store.command(&index).args(["read-tree", "--empty"]))?;
-            let mut input = Vec::new();
-            for (path, blob) in entries {
-                input.extend_from_slice(format!("100644 {blob}\t{path}").as_bytes());
-                input.push(0);
-            }
-            if !input.is_empty() {
-                store.run_with_input(&index, &["update-index", "-z", "--index-info"], input)?;
-            }
-            run(store.command(&index).arg("write-tree"))
-        })();
-        std::fs::remove_file(&index).ok();
-        let tree = String::from_utf8_lossy(&result?).trim().to_string();
-        with_state(&store.store_dir, |state| {
-            state.recent.insert(tree.clone());
-        });
-        Ok(tree)
+        self.store.write_tree_locked(entries)
     }
 
     /// Records the pending changes of the terminal `key`. The JSON's
@@ -2981,6 +3243,7 @@ mod tests {
             &files,
             &[],
             &Default::default(),
+            &[],
         )
         .unwrap();
         // Kept through a collection, and read back.
@@ -3029,6 +3292,7 @@ mod tests {
                 &files,
                 &[],
                 &Default::default(),
+                &[],
             )
             .unwrap();
         }

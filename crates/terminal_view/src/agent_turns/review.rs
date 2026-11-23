@@ -546,11 +546,21 @@ impl AgentTurnReview {
         };
         self.loading = true;
         let project = self.project.clone();
+        // SOLO: in a folder too big to snapshot, rolling back goes to what
+        // each file was before the agent first edited it, in these turns.
+        let befores = AgentTurns::try_global(cx)
+            .map(|turns| turns.read(cx).rollback_befores(self.terminal_id, number))
+            .unwrap_or_default();
         self.load_task = cx.spawn_in(window, async move |this, cx| {
             let store = turn.store.clone();
             let before = turn.before.clone();
             let loaded = cx
                 .background_spawn(async move {
+                    let before = if confirming && !befores.is_empty() {
+                        store.rollback_tree(&befores)?
+                    } else {
+                        before
+                    };
                     // Rolling back discards everything since the turn started,
                     // not only what the turn changed.
                     let (after, changed, large_files) = if confirming {
@@ -1926,6 +1936,12 @@ impl AgentTurnReview {
         if self.filter != TurnFilter::All {
             return;
         }
+        if let Some(store_dir) = self.store_dir.clone() {
+            let terminal_id = self.terminal_id;
+            AgentTurns::global(cx).update(cx, |turns, cx| {
+                turns.clear_unrecorded(terminal_id, &store_dir, cx)
+            });
+        }
         let binary: Vec<String> = changes
             .files
             .iter()
@@ -1962,7 +1978,10 @@ impl AgentTurnReview {
             return;
         };
         let store = turn.store.clone();
-        let target = turn.before;
+        let first_before = turn.before;
+        let befores = AgentTurns::try_global(cx)
+            .map(|turns| turns.read(cx).rollback_befores(self.terminal_id, number))
+            .unwrap_or_default();
         // SOLO: what was pending, to put back if it's undone (G59).
         let previous = AgentTurns::try_global(cx).and_then(|turns| {
             turns
@@ -1975,7 +1994,14 @@ impl AgentTurnReview {
             let result = cx
                 .background_spawn({
                     let store = store.clone();
-                    async move { store.restore_if_unchanged(&target, &shown) }
+                    async move {
+                        let target = if befores.is_empty() {
+                            first_before
+                        } else {
+                            store.rollback_tree(&befores)?
+                        };
+                        store.restore_if_unchanged(&target, &shown)
+                    }
                 })
                 .await;
             this.update_in(cx, |this, window, cx| match result {
@@ -3183,6 +3209,104 @@ impl AgentTurnReview {
             .collect()
     }
 
+    /// SOLO: The files the agent changed that nothing was kept of from
+    /// before the change (a folder too big to snapshot), by name: opening
+    /// one is all that can be done. When rolling back, they're the files it
+    /// leaves alone.
+    fn render_unrecorded_files(&self, cx: &mut Context<Self>) -> Option<AnyElement> {
+        let rolling_back = matches!(self.mode, Mode::ConfirmRollback(_));
+        if !(matches!(self.mode, Mode::Pending) || rolling_back)
+            || matches!(self.filter, TurnFilter::Turn(_))
+        {
+            return None;
+        }
+        let changes = AgentTurns::try_global(cx)?
+            .read(cx)
+            .pending_changes(self.terminal_id)?
+            .clone();
+        if changes.unrecorded.is_empty() {
+            return None;
+        }
+        let workspace = self.terminal_view.upgrade()?.read(cx).workspace.clone();
+        let colors = cx.theme().colors();
+        let note = if rolling_back {
+            tr("Not rolled back", "不会回滚")
+        } else {
+            tr("No earlier version", "没有改动前的内容")
+        };
+        let rows: Vec<AnyElement> = changes
+            .unrecorded
+            .iter()
+            .enumerate()
+            .map(|(ix, file)| {
+                let (directory, name) = match file.path.rsplit_once('/') {
+                    Some((directory, name)) => (directory.to_string(), name.to_string()),
+                    None => (String::new(), file.path.clone()),
+                };
+                let abs_path = changes.store.abs_path(&file.path);
+                let openable = file.change != FileChange::Deleted;
+                let workspace = workspace.clone();
+                h_flex()
+                    .id(("unrecorded-file", ix))
+                    .w_full()
+                    .h(rems_from_px(32_f32))
+                    .flex_none()
+                    .px_3()
+                    .gap_2()
+                    .border_b_1()
+                    .border_color(colors.border_variant)
+                    .bg(colors.editor_subheader_background)
+                    .when(openable, |row| {
+                        row.cursor_pointer()
+                            .hover(|style| style.bg(colors.element_hover))
+                            .on_click(move |_, window, cx| {
+                                workspace
+                                    .update(cx, |workspace, cx| {
+                                        workspace
+                                            .open_abs_path(
+                                                abs_path.clone(),
+                                                workspace::OpenOptions::default(),
+                                                window,
+                                                cx,
+                                            )
+                                            .detach_and_log_err(cx);
+                                    })
+                                    .ok();
+                            })
+                    })
+                    .child(
+                        Icon::new(IconName::File)
+                            .size(IconSize::Small)
+                            .color(Color::Muted),
+                    )
+                    .child(Label::new(name).size(LabelSize::Small))
+                    .child(
+                        Label::new(directory)
+                            .size(LabelSize::XSmall)
+                            .color(Color::Muted)
+                            .truncate(),
+                    )
+                    .child(div().flex_1())
+                    .child(
+                        Label::new(note)
+                            .size(LabelSize::XSmall)
+                            .color(Color::Muted),
+                    )
+                    .into_any_element()
+            })
+            .collect();
+        Some(
+            v_flex()
+                .id("unrecorded-files")
+                .w_full()
+                .flex_none()
+                .max_h(rems_from_px(160_f32))
+                .overflow_y_scroll()
+                .children(rows)
+                .into_any_element(),
+        )
+    }
+
     fn render_history(&self, cx: &mut Context<Self>) -> Vec<AnyElement> {
         let Some(turns) = AgentTurns::try_global(cx).cloned() else {
             return Vec::new();
@@ -3918,6 +4042,8 @@ impl Render for AgentTurnReview {
         let empty = self.multibuffer.read(cx).is_empty();
         let locked = self.render_locked_files(cx);
         let any_locked = !locked.is_empty();
+        let unrecorded = self.render_unrecorded_files(cx);
+        let any_unrecorded = unrecorded.is_some();
         v_flex()
             .size_full()
             .track_focus(&self.focus_handle)
@@ -3925,10 +4051,11 @@ impl Render for AgentTurnReview {
             .child(self.render_header(cx))
             .children(self.render_diagnostics(cx))
             .children(locked)
+            .children(unrecorded)
             .child(if empty {
                 let message = if self.loading {
                     tr("Loading…", "正在加载…")
-                } else if matches!(self.mode, Mode::RolledBack { .. }) {
+                } else if matches!(self.mode, Mode::RolledBack { .. }) || any_unrecorded {
                     ""
                 } else if any_locked {
                     tr(

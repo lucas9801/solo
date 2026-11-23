@@ -61,6 +61,10 @@ pub fn agent_token(nonce: &str) -> String {
 /// The environment variable with the terminal's id, which `solo-cli agent`
 /// names terminals by.
 pub const TERMINAL_ID_ENV: &str = "SOLO_TERMINAL_ID";
+/// SOLO: The environment variable with the folder the agent hook keeps the
+/// files an agent is about to edit in, as they are (see
+/// `solo_agent_hook`'s `record`).
+pub const ORIGINALS_ENV: &str = "SOLO_AGENT_ORIGINALS";
 /// The environment variable with the path of `solo-cli`, for agents to drive
 /// Solo with (`solo-cli agent ...`).
 pub const CLI_ENV: &str = "SOLO_CLI";
@@ -77,7 +81,20 @@ pub const INSTANCE_ENV: &str = "SOLO_INSTANCE";
 /// `solo-cli` can be typed: the installer puts Solo's folder on `PATH`, a
 /// package can't.
 pub fn add_terminal_env(env: &mut HashMap<String, String>) {
-    env.insert(TERMINAL_ID_ENV.to_string(), new_nonce()[..8].to_string());
+    let terminal_id = new_nonce()[..8].to_string();
+    // SOLO: where the agent hook keeps the files an agent is about to edit
+    // as they are, for the terminal's pending changes in folders too big to
+    // snapshot.
+    env.insert(
+        ORIGINALS_ENV.to_string(),
+        paths::data_dir()
+            .join("agent_turns")
+            .join("originals")
+            .join(&terminal_id)
+            .to_string_lossy()
+            .into_owned(),
+    );
+    env.insert(TERMINAL_ID_ENV.to_string(), terminal_id);
     #[cfg(windows)]
     env.insert(
         INSTANCE_ENV.to_string(),
@@ -1264,6 +1281,19 @@ fn claude_code_settings(hook: &ClaudeHook) -> serde_json::Value {
                 "args": [AGENT_EDIT_REPORT],
             }],
         }]);
+        // SOLO: and the file as it is before the edit, for pending changes
+        // in folders too big to snapshot. Not in the background: the edit
+        // waits for the copy, which never fails it.
+        if let Some(groups) = settings["hooks"]["PreToolUse"].as_array_mut() {
+            groups.push(serde_json::json!({
+                "matcher": CLAUDE_EDIT_TOOLS,
+                "hooks": [{
+                    "type": "command",
+                    "command": path,
+                    "args": [AGENT_RECORD_ORIGINAL],
+                }],
+            }));
+        }
     }
     settings
 }
@@ -1276,6 +1306,10 @@ const CLAUDE_EDIT_TOOLS: &str = "Edit|Write|MultiEdit|NotebookEdit";
 /// `OSC 6973 ; agent ; nonce=<nonce> ; edit ; <order> ; <session id> ;
 /// <agent> ; <path>`, the path absolute and percent-encoded.
 pub const AGENT_EDIT_REPORT: &str = "edit";
+
+/// SOLO: The hook program's argument for keeping a file as it is before an
+/// agent's edit tool changes it.
+pub const AGENT_RECORD_ORIGINAL: &str = "record";
 
 /// SOLO: The file an agent report (the parameters after its nonce) says the
 /// agent edited, if it's an edit report.
@@ -3090,6 +3124,14 @@ mod tests {
         assert_eq!(group["hooks"][0]["args"], serde_json::json!(["edit"]));
         // Before the turn's `Stop`.
         assert!(group["hooks"][0].get("async").is_none());
+        // SOLO: and the file is kept as it was before each edit, which the
+        // edit waits for.
+        let pre = settings["hooks"]["PreToolUse"].as_array().unwrap();
+        assert_eq!(pre.len(), 2);
+        assert_eq!(pre[0]["matcher"], "AskUserQuestion|ExitPlanMode");
+        assert_eq!(pre[1]["matcher"], "Edit|Write|MultiEdit|NotebookEdit");
+        assert_eq!(pre[1]["hooks"][0]["args"], serde_json::json!(["record"]));
+        assert!(pre[1]["hooks"][0].get("async").is_none());
         // The scripts can't read the file from the input.
         let settings = claude_code_settings(&ClaudeHook::Sh("/tmp/claude-hook.sh".into()));
         assert!(settings["hooks"].get("PostToolUse").is_none());
