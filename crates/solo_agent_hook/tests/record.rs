@@ -60,7 +60,21 @@ fn nothing_is_kept_without_the_switch() {
     assert!(run_record(&originals, &file).success());
     assert!(file_names(&originals).is_empty());
 
-    std::fs::write(originals.join("enabled"), "1").unwrap();
+    // Only files in the folders the switch lists are kept.
+    let elsewhere = temp.path().join("elsewhere");
+    std::fs::write(
+        originals.join("enabled"),
+        serde_json::json!({ "roots": [&elsewhere] }).to_string(),
+    )
+    .unwrap();
+    assert!(run_record(&originals, &file).success());
+    assert!(file_names(&originals).iter().all(|name| name == "enabled"));
+
+    std::fs::write(
+        originals.join("enabled"),
+        serde_json::json!({ "roots": [&elsewhere, temp.path()] }).to_string(),
+    )
+    .unwrap();
     assert!(run_record(&originals, &file).success());
     let names = file_names(&originals);
     assert!(names.iter().any(|name| name.ends_with(".json")), "{names:?}");
@@ -82,11 +96,16 @@ fn failures_dont_stop_the_edit_and_are_logged() {
     // The switch is there, and the file can't be looked at: that's logged.
     let originals = temp.path().join("originals");
     std::fs::create_dir_all(&originals).unwrap();
-    std::fs::write(originals.join("enabled"), "1").unwrap();
+    std::fs::write(
+        originals.join("enabled"),
+        serde_json::json!({ "roots": [temp.path()] }).to_string(),
+    )
+    .unwrap();
     if cfg!(windows) {
         let invalid = temp.path().join("bad?name.txt");
         assert!(run_record(&originals, &invalid).success());
-        let log = std::fs::read_to_string(originals.join("hook.log")).unwrap();
+        // Next to the terminal's folder, which goes when nothing needs it.
+        let log = std::fs::read_to_string(temp.path().join("hook.log")).unwrap();
         assert!(log.contains("failed to read"), "{log}");
     }
     // Input that isn't an event at all.

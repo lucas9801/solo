@@ -549,13 +549,17 @@ fn record_originals(input: &str) {
     let Some(directory) = originals_directory() else {
         return;
     };
-    // Only for a folder Solo records files one by one in (it says so with
-    // this file): in a folder it snapshots as a whole, nothing is kept.
-    if !directory.join(ENABLED_FILE).exists() {
+    // Only for files in a folder Solo records files one by one in (it lists
+    // them in this file): elsewhere, nothing is kept.
+    let roots = enabled_roots(&directory);
+    if roots.is_empty() {
         return;
     }
     let result = std::panic::catch_unwind(|| {
         for path in edited_paths_of(input) {
+            if !roots.iter().any(|root| is_inside(&path, root)) {
+                continue;
+            }
             if let Err(error) = record_original(&directory, &path) {
                 log_failure(&directory, &format!("failed to keep {path:?} as it is: {error}"));
             }
@@ -570,19 +574,54 @@ fn record_originals(input: &str) {
 /// keep files (Solo writes it for a folder it records files one by one in).
 const ENABLED_FILE: &str = "enabled";
 
+/// SOLO: The folders the switch lists: where the hook keeps files.
+fn enabled_roots(directory: &std::path::Path) -> Vec<std::path::PathBuf> {
+    let Ok(contents) = std::fs::read(directory.join(ENABLED_FILE)) else {
+        return Vec::new();
+    };
+    let Ok(enabled) = serde_json::from_slice::<serde_json::Value>(&contents) else {
+        return Vec::new();
+    };
+    enabled
+        .get("roots")
+        .and_then(|roots| roots.as_array())
+        .map(|roots| {
+            roots
+                .iter()
+                .filter_map(|root| root.as_str())
+                .map(std::path::PathBuf::from)
+                .collect()
+        })
+        .unwrap_or_default()
+}
+
+/// SOLO: Whether `path` is `root` or below it (by whole path parts, and
+/// without telling letter case on Windows).
+fn is_inside(path: &std::path::Path, root: &std::path::Path) -> bool {
+    let part = |part: std::path::Component| {
+        let text = part.as_os_str().to_string_lossy().into_owned();
+        if cfg!(windows) { text.to_lowercase() } else { text }
+    };
+    let mut path_parts = path.components().map(part);
+    root.components()
+        .map(part)
+        .all(|root_part| path_parts.next().as_deref() == Some(root_part.as_str()))
+}
+
 /// SOLO: Where failures are logged, next to stderr (which nobody sees).
 const LOG_FILE: &str = "hook.log";
 
 /// SOLO: The most `hook.log` holds: past this it starts over.
 const MAX_LOG_BYTES: u64 = 1024 * 1024;
 
-/// SOLO: Writes `message` to stderr and appends it to the log in
-/// `directory`, if that can be written.
+/// SOLO: Writes `message` to stderr and appends it to the log next to the
+/// terminal's folder (which is removed when nothing needs it), if that can
+/// be written.
 fn log_failure(directory: &std::path::Path, message: &str) {
     use std::io::Write as _;
 
     eprintln!("solo-agent-hook: {message}");
-    let path = directory.join(LOG_FILE);
+    let path = directory.parent().unwrap_or(directory).join(LOG_FILE);
     let too_long = std::fs::metadata(&path).is_ok_and(|metadata| metadata.len() > MAX_LOG_BYTES);
     let file = std::fs::OpenOptions::new()
         .create(true)

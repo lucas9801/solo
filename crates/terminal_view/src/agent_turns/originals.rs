@@ -25,10 +25,19 @@ pub(crate) fn directory(storage_root: &Path, key: &str) -> PathBuf {
 }
 
 /// The file in a terminal's folder whose presence tells the hook to keep
-/// files: it holds when Solo wrote it (milliseconds since the epoch), and
-/// notes from before that aren't taken for originals (see
-/// [`read_since`]).
+/// files; it lists, as JSON, the folders the hook keeps files in (see
+/// [`enable`]).
 const ENABLED_FILE: &str = "enabled";
+
+#[derive(Default, Serialize, Deserialize)]
+struct Enabled {
+    roots: Vec<PathBuf>,
+}
+
+fn read_enabled(directory: &Path) -> Option<Enabled> {
+    let contents = std::fs::read(directory.join(ENABLED_FILE)).ok()?;
+    Some(serde_json::from_slice(&contents).unwrap_or_default())
+}
 
 #[derive(Serialize, Deserialize)]
 struct Note {
@@ -139,19 +148,25 @@ pub(crate) fn mark_ingested(directory: &Path, originals: &[&Original]) {
     }
 }
 
-/// Removes the notes of files that were read and are no longer `pending`: a
-/// later edit keeps them again. A note of a file that couldn't be kept goes
-/// when the file isn't `unrecorded` (listed by name) anymore.
+/// Removes the notes of files in the work tree (those `relative` makes a
+/// path of) that were read and are no longer `pending`: a later edit keeps
+/// them again. A note of a file that couldn't be kept goes when the file
+/// isn't `unrecorded` (listed by name) anymore. Notes of files elsewhere
+/// (another folder of the terminal) are left alone.
 pub(crate) fn forget_resolved(
     directory: &Path,
-    pending: impl Fn(&Path) -> bool,
-    unrecorded: impl Fn(&Path) -> bool,
+    relative: impl Fn(&Path) -> Option<String>,
+    pending: impl Fn(&str) -> bool,
+    unrecorded: impl Fn(&str) -> bool,
 ) {
     for original in read(directory) {
+        let Some(relative) = relative(&original.path) else {
+            continue;
+        };
         let wanted = if original.kept == Kept::Skipped {
-            unrecorded(&original.path)
+            unrecorded(&relative)
         } else {
-            pending(&original.path)
+            pending(&relative)
         };
         if !original.ingested || wanted {
             continue;
@@ -172,52 +187,105 @@ fn remove_note(directory: &Path, original: &Original) {
     }
 }
 
-/// Turns the hook on for the terminal's folder: notes and copies from
-/// before (kept while nobody asked for them, or in an earlier life of the
-/// folder) go, and the switch says when it was turned on.
-pub(crate) fn enable(directory: &Path) {
-    if enabled_at(directory).is_some() {
+/// Removes the notes the hook made that Solo hasn't read, of files in a
+/// folder that's snapshotted as a whole: the hook keeps files in folders
+/// inside one that's recorded file by file, but nothing reads these, and a
+/// later read would take them for the accepted versions.
+pub(crate) fn forget_unread_in(directory: &Path, inside: impl Fn(&Path) -> bool) {
+    for original in read(directory) {
+        if !original.ingested && inside(&original.path) {
+            remove_note(directory, &original);
+        }
+    }
+}
+
+/// Turns the hook on for the files in `root` (a folder recorded file by
+/// file). If it wasn't on for any, what was kept before goes.
+pub(crate) fn enable(directory: &Path, root: &Path) {
+    let mut enabled = read_enabled(directory);
+    if enabled.as_ref().is_some_and(|enabled| enabled.roots.iter().any(|known| known == root)) {
         return;
     }
-    remove_all(directory);
+    if enabled.is_none() {
+        remove_all(directory);
+    }
+    let roots = &mut enabled.get_or_insert_default().roots;
+    roots.push(root.to_path_buf());
     let written = std::fs::create_dir_all(directory).and_then(|()| {
-        let now = std::time::SystemTime::now()
-            .duration_since(std::time::UNIX_EPOCH)
-            .map(|elapsed| elapsed.as_millis())
-            .unwrap_or_default();
-        std::fs::write(directory.join(ENABLED_FILE), now.to_string())
+        std::fs::write(
+            directory.join(ENABLED_FILE),
+            serde_json::to_vec(&Enabled {
+                roots: std::mem::take(roots),
+            })
+            .map_err(std::io::Error::other)?,
+        )
     });
     if let Err(error) = written {
         log::warn!("failed to turn on keeping originals in {directory:?}: {error}");
     }
 }
 
-/// Turns the hook off, with everything it kept: the folder is snapshotted
-/// as a whole, or no folder of the terminal needs originals.
-pub(crate) fn disable(directory: &Path) {
-    if directory.exists() {
-        remove_all(directory);
+/// Turns the hook off for the files in `root` (it's snapshotted as a whole,
+/// or can't be recorded): what it kept of them and Solo hasn't read goes.
+/// With no folder left, everything goes, the switch first.
+pub(crate) fn disable(directory: &Path, root: &Path) {
+    let Some(mut enabled) = read_enabled(directory) else {
+        return;
+    };
+    let before = enabled.roots.len();
+    enabled.roots.retain(|known| known != root);
+    if enabled.roots.is_empty() {
+        let switch = directory.join(ENABLED_FILE);
+        match std::fs::remove_file(&switch) {
+            Ok(()) => remove_all(directory),
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => remove_all(directory),
+            // Still there (the hook has it open, say): the rest stays until
+            // the next time, so notes don't outlive what they were kept for.
+            Err(error) => log::warn!("failed to turn off keeping originals in {directory:?}: {error}"),
+        }
+        return;
+    }
+    if enabled.roots.len() != before {
+        let written = serde_json::to_vec(&enabled)
+            .map_err(std::io::Error::other)
+            .and_then(|contents| std::fs::write(directory.join(ENABLED_FILE), contents));
+        if let Err(error) = written {
+            log::warn!("failed to update {directory:?}: {error}");
+        }
+        forget_unread_in(directory, |path| path.starts_with(root));
     }
 }
 
-/// When the hook was turned on, if it is.
-pub(crate) fn enabled_at(directory: &Path) -> Option<u64> {
-    std::fs::read_to_string(directory.join(ENABLED_FILE))
-        .ok()
-        .map(|text| text.trim().parse().unwrap_or(0))
+/// Whether the hook is on for the terminal's folder at all.
+pub(crate) fn is_enabled(directory: &Path) -> bool {
+    directory.join(ENABLED_FILE).exists()
 }
 
-/// The notes in `directory` that the hook made since it was turned on:
-/// older ones (from when the folder was snapshotted as a whole, say) aren't
-/// the accepted versions of anything. They're removed, so a later edit keeps
-/// the file again. Without the switch, none.
-pub(crate) fn read_since(directory: &Path) -> Vec<Original> {
-    let Some(enabled) = enabled_at(directory) else {
+/// The folders the hook keeps files in.
+#[cfg(test)]
+pub(crate) fn enabled_roots(directory: &Path) -> Vec<PathBuf> {
+    read_enabled(directory).map(|enabled| enabled.roots).unwrap_or_default()
+}
+
+/// The notes in `directory` that count as originals for a turn that started
+/// at `started_ms` (milliseconds since the epoch, with some slack): those
+/// Solo read, and those the hook made since. An unread note from before (of
+/// a file `inside` the folder the turn is in; others aren't this turn's) is
+/// from a turn that never ended, or from a folder snapshotted as a whole:
+/// it's not what the user accepted of anything, so it's removed, and a later
+/// edit keeps the file again. Without the switch, none.
+pub(crate) fn read_since(
+    directory: &Path,
+    started_ms: u64,
+    inside: impl Fn(&Path) -> bool,
+) -> Vec<Original> {
+    if !is_enabled(directory) {
         return Vec::new();
-    };
-    let (recent, stale): (Vec<Original>, Vec<Original>) = read(directory)
-        .into_iter()
-        .partition(|original| original.ingested || original.at_ms >= enabled);
+    }
+    let (recent, stale): (Vec<Original>, Vec<Original>) =
+        read(directory).into_iter().partition(|original| {
+            original.ingested || original.at_ms >= started_ms || !inside(&original.path)
+        });
     for original in &stale {
         remove_note(directory, original);
     }

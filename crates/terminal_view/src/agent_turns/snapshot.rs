@@ -2058,7 +2058,9 @@ fn trim_stores(storage_root: &Path, max_bytes: u64) {
             (path, size, used)
         })
         .collect();
-    let mut total: u64 = stores.iter().map(|(_, size, _)| size).sum();
+    // SOLO: what the agent hook keeps can't be emptied here, but counts.
+    let originals = directory_size(&storage_root.join("originals"));
+    let mut total: u64 = stores.iter().map(|(_, size, _)| size).sum::<u64>() + originals;
     if total <= max_bytes {
         return;
     }
