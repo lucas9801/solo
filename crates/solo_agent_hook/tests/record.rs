@@ -1,6 +1,11 @@
 //! SOLO: `solo-agent-hook record`, run as Claude Code runs it: the event on
 //! stdin, the terminal's originals folder in `SOLO_AGENT_ORIGINALS`.
 
+#![allow(
+    clippy::disallowed_methods,
+    reason = "runs the hook program synchronously, in tests"
+)]
+
 use std::io::Write as _;
 use std::path::Path;
 use std::process::{Command, Stdio};

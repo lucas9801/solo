@@ -4650,7 +4650,12 @@ mod tests {
         // The folder grows past the limit. From now on files are recorded one
         // by one, and the old notes are gone.
         turns.update(cx, |turns, _| {
-            turns.terminals.get_mut(&terminal_id).unwrap().stores.clear();
+            let terminal = turns.terminals.get_mut(&terminal_id).unwrap();
+            // The files are counted when the private index is made.
+            for store in terminal.stores.values() {
+                std::fs::remove_file(store.store_dir().join("index")).unwrap();
+            }
+            terminal.stores.clear();
             turns.max_files_outside_repository = Some(2);
         });
         run_turn(
