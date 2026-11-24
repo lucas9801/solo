@@ -296,6 +296,9 @@ pub(crate) struct SnapshotStore {
     /// SOLO: Whether a snapshot is only of the files the agent edited, as
     /// they are (see [`Self::track`]), for a folder too big to snapshot.
     recorded: AtomicBool,
+    /// SOLO: Whether `recorded` is only for the turn that couldn't snapshot
+    /// the folder (see [`Self::record_for_turn`]).
+    recorded_for_turn: AtomicBool,
 }
 
 impl SnapshotStore {
@@ -318,6 +321,30 @@ impl SnapshotStore {
             stores.insert(self.store_dir.clone());
         }
         self.recorded.store(true, Ordering::SeqCst);
+        self.recorded_for_turn.store(false, Ordering::SeqCst);
+    }
+
+    /// SOLO: Stops snapshotting for `owner` (a terminal that's gone).
+    pub(crate) fn forget_tracked(&self, owner: u64) {
+        with_state(&self.store_dir, |state| {
+            state.tracked.remove(&owner);
+        });
+    }
+
+    /// SOLO: This store records the files the agent edits for now, until the
+    /// next turn tries to snapshot the folder again: the snapshot failed,
+    /// but not for a reason that stays (unlike too many files).
+    pub(crate) fn record_for_turn(&self) {
+        self.recorded.store(true, Ordering::SeqCst);
+        self.recorded_for_turn.store(true, Ordering::SeqCst);
+    }
+
+    /// SOLO: Gives up what [`Self::record_for_turn`] did, before a turn tries
+    /// to snapshot the folder.
+    pub(crate) fn forget_recording_for_turn(&self) {
+        if self.recorded_for_turn.swap(false, Ordering::SeqCst) {
+            self.recorded.store(false, Ordering::SeqCst);
+        }
     }
 
     /// SOLO: Whether the store records the files the agent edits one by
@@ -478,6 +505,7 @@ impl SnapshotStore {
             max_files_outside_repository: MAX_FILES_OUTSIDE_REPOSITORY,
             max_untracked_file_bytes: MAX_UNTRACKED_FILE_BYTES,
             recorded: AtomicBool::new(false),
+            recorded_for_turn: AtomicBool::new(false),
         };
         // SOLO: and what only earlier sessions' turns kept goes when another
         // Solo keeps the rest (G51).
@@ -1099,14 +1127,22 @@ impl SnapshotStore {
     /// state is snapshotted first, to undo it. If it fails partway, the
     /// error is [`PartlyRestored`], with the state to undo it to.
     pub(crate) fn restore(&self, target: &str) -> Result<Restored> {
-        self.restore_checked(target, None)
+        let restored = self.restore_checked(target, None);
+        self.forget_tracked(ROLLBACK_OWNER);
+        restored
     }
 
     /// SOLO: [`Self::restore`], unless the work tree changed since it was
     /// `shown` (snapshotted for the user to confirm what restoring
     /// discards): then nothing changes, and the error is [`WorkTreeChanged`].
     pub(crate) fn restore_if_unchanged(&self, target: &str, shown: &str) -> Result<Restored> {
-        self.restore_checked(target, Some(shown))
+        let restored = self.restore_checked(target, Some(shown));
+        // The files of a rollback that failed (the work tree changed since it
+        // was shown) are looked at again when it's confirmed again.
+        if !matches!(&restored, Err(error) if error.downcast_ref::<WorkTreeChanged>().is_some()) {
+            self.forget_tracked(ROLLBACK_OWNER);
+        }
+        restored
     }
 
     fn restore_checked(&self, target: &str, shown: Option<&str>) -> Result<Restored> {
@@ -2010,6 +2046,8 @@ fn trim_stores(storage_root: &Path, max_bytes: u64) {
     let mut stores: Vec<(PathBuf, u64, Option<SystemTime>)> = entries
         .flatten()
         .filter(|entry| entry.file_type().is_ok_and(|file_type| file_type.is_dir()))
+        // SOLO: the originals the agent hook keeps aren't a store.
+        .filter(|entry| entry.file_name() != "originals")
         .map(|entry| {
             let path = entry.path();
             let size =

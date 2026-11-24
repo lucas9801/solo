@@ -18,7 +18,7 @@ use collections::HashMap;
 use serde::{Deserialize, Serialize};
 
 use super::diagnostics::TurnDiagnostics;
-use super::snapshot::{ChangedFile, LargeFile, MAX_UNTRACKED_FILE_BYTES, SnapshotStore, TreeId};
+use super::snapshot::{ChangedFile, FileChange, LargeFile, MAX_UNTRACKED_FILE_BYTES, SnapshotStore, TreeId};
 
 /// A version of a file.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -540,7 +540,19 @@ pub(crate) struct Record {
     /// SOLO: The files the agent changed that nothing was recorded of before
     /// they changed: listed, with no diff.
     #[serde(default)]
-    pub unrecorded: Vec<ChangedFile>,
+    pub unrecorded: Vec<UnrecordedFile>,
+}
+
+/// SOLO: A file the agent changed that nothing was kept of from before the
+/// change, with the turn that changed it.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub(crate) struct UnrecordedFile {
+    /// Relative to the work tree, with `/` separators.
+    pub path: String,
+    pub change: FileChange,
+    /// The terminal's turn that changed it; `0` if that isn't known.
+    #[serde(default)]
+    pub turn: usize,
 }
 
 #[derive(Serialize, Deserialize)]
@@ -577,7 +589,7 @@ pub(crate) fn save(
     files: &BTreeMap<String, PendingFile>,
     turns: &[RecordedTurn],
     unsent: &Unsent,
-    unrecorded: &[ChangedFile],
+    unrecorded: &[UnrecordedFile],
 ) -> Result<Vec<TreeId>> {
     // A file's blob that's gone (collected before a record named it) is
     // stored again from the file, if it's still as it was.

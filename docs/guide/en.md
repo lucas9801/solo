@@ -258,10 +258,11 @@ Files changed by a command, a script or a build, and files the hook couldn't
 keep, have no earlier version: they're listed on the page by name (with "No
 earlier version" at the right; a click opens one) with no keep or reject. Rolling
 back to before a turn only rolls back the files that were kept, and the
-confirmation lists the others apart. Other agents (Codex, say) still get the
-list of the files that changed during the turn (only those in the agent's
-working directory and not ignored; folders open in the project only), which
-the tab shows as **"N files changed"**.
+confirmation lists the others apart. Only Claude Code's hooks keep
+files, so the files other agents (Codex, say) change in such a folder also
+show on the page, by name only, with no diff, keep, reject or roll back: Solo
+notes the files that change during the turn (only those in the agent's working
+directory and not ignored; folders open in the project only).
 
 Solo doesn't open the files an agent changes while it works.
 

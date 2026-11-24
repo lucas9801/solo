@@ -1,0 +1,95 @@
+//! SOLO: `solo-agent-hook record`, run as Claude Code runs it: the event on
+//! stdin, the terminal's originals folder in `SOLO_AGENT_ORIGINALS`.
+
+use std::io::Write as _;
+use std::path::Path;
+use std::process::{Command, Stdio};
+
+fn run_record(originals: &Path, file: &Path) -> std::process::ExitStatus {
+    let event = serde_json::json!({
+        "hook_event_name": "PreToolUse",
+        "tool_name": "Edit",
+        "tool_input": { "file_path": file },
+    })
+    .to_string();
+    let mut child = Command::new(env!("CARGO_BIN_EXE_solo-agent-hook"))
+        .arg("record")
+        .env("SOLO_AGENT_ORIGINALS", originals)
+        .stdin(Stdio::piped())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .spawn()
+        .unwrap();
+    child
+        .stdin
+        .take()
+        .unwrap()
+        .write_all(event.as_bytes())
+        .unwrap();
+    child.wait().unwrap()
+}
+
+fn file_names(directory: &Path) -> Vec<String> {
+    let mut names: Vec<String> = std::fs::read_dir(directory)
+        .map(|entries| {
+            entries
+                .flatten()
+                .map(|entry| entry.file_name().to_string_lossy().into_owned())
+                .collect()
+        })
+        .unwrap_or_default();
+    names.sort();
+    names
+}
+
+/// A folder Solo snapshots as a whole has no switch: nothing is copied, so
+/// no edit pays for a copy and no old original is left to be taken for the
+/// accepted version later.
+#[test]
+fn nothing_is_kept_without_the_switch() {
+    let temp = tempfile::tempdir().unwrap();
+    let originals = temp.path().join("originals");
+    std::fs::create_dir_all(&originals).unwrap();
+    let file = temp.path().join("a.txt");
+    std::fs::write(&file, "before").unwrap();
+    assert!(run_record(&originals, &file).success());
+    assert!(file_names(&originals).is_empty());
+
+    std::fs::write(originals.join("enabled"), "1").unwrap();
+    assert!(run_record(&originals, &file).success());
+    let names = file_names(&originals);
+    assert!(names.iter().any(|name| name.ends_with(".json")), "{names:?}");
+    assert!(names.iter().any(|name| name.ends_with(".orig")), "{names:?}");
+}
+
+/// Whatever goes wrong, the hook exits successfully, so the agent's edit
+/// isn't stopped; it logs why.
+#[test]
+fn failures_dont_stop_the_edit_and_are_logged() {
+    let temp = tempfile::tempdir().unwrap();
+    // The originals folder is below a file: nothing can be created there.
+    let blocker = temp.path().join("blocker");
+    std::fs::write(&blocker, "a file").unwrap();
+    let file = temp.path().join("a.txt");
+    std::fs::write(&file, "before").unwrap();
+    assert!(run_record(&blocker.join("originals"), &file).success());
+
+    // The switch is there, and the file can't be looked at: that's logged.
+    let originals = temp.path().join("originals");
+    std::fs::create_dir_all(&originals).unwrap();
+    std::fs::write(originals.join("enabled"), "1").unwrap();
+    if cfg!(windows) {
+        let invalid = temp.path().join("bad?name.txt");
+        assert!(run_record(&originals, &invalid).success());
+        let log = std::fs::read_to_string(originals.join("hook.log")).unwrap();
+        assert!(log.contains("failed to read"), "{log}");
+    }
+    // Input that isn't an event at all.
+    let status = Command::new(env!("CARGO_BIN_EXE_solo-agent-hook"))
+        .arg("record")
+        .env("SOLO_AGENT_ORIGINALS", &originals)
+        .stdin(Stdio::null())
+        .status()
+        .unwrap();
+    assert!(status.success());
+}

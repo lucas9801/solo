@@ -24,12 +24,21 @@ pub(crate) fn directory(storage_root: &Path, key: &str) -> PathBuf {
     storage_root.join("originals").join(key)
 }
 
+/// The file in a terminal's folder whose presence tells the hook to keep
+/// files: it holds when Solo wrote it (milliseconds since the epoch), and
+/// notes from before that aren't taken for originals (see
+/// [`read_since`]).
+const ENABLED_FILE: &str = "enabled";
+
 #[derive(Serialize, Deserialize)]
 struct Note {
     path: PathBuf,
     state: String,
     #[serde(default)]
     ingested: bool,
+    /// When the hook kept the file, in milliseconds since the epoch.
+    #[serde(default)]
+    at_ms: u64,
 }
 
 /// What became of a file the agent was about to edit.
@@ -50,6 +59,7 @@ pub(crate) struct Original {
     pub path: PathBuf,
     pub kept: Kept,
     pub ingested: bool,
+    pub at_ms: u64,
 }
 
 /// The notes in `directory` that are complete: with their copy, if they have
@@ -88,6 +98,7 @@ pub(crate) fn read(directory: &Path) -> Vec<Original> {
             path: note.path,
             kept,
             ingested: note.ingested,
+            at_ms: note.at_ms,
         });
     }
     originals.sort_by(|left, right| left.path.cmp(&right.path));
@@ -107,6 +118,7 @@ pub(crate) fn mark_ingested(directory: &Path, originals: &[&Original]) {
             }
             .to_string(),
             ingested: true,
+            at_ms: original.at_ms,
         };
         let path = directory.join(format!("{}.json", original.name));
         let temporary = directory.join(format!("{}.json.tmp", original.name));
@@ -128,19 +140,88 @@ pub(crate) fn mark_ingested(directory: &Path, originals: &[&Original]) {
 }
 
 /// Removes the notes of files that were read and are no longer `pending`: a
-/// later edit keeps them again. Notes of files that couldn't be kept stay.
-pub(crate) fn forget_resolved(directory: &Path, pending: impl Fn(&Path) -> bool) {
+/// later edit keeps them again. A note of a file that couldn't be kept goes
+/// when the file isn't `unrecorded` (listed by name) anymore.
+pub(crate) fn forget_resolved(
+    directory: &Path,
+    pending: impl Fn(&Path) -> bool,
+    unrecorded: impl Fn(&Path) -> bool,
+) {
     for original in read(directory) {
-        if !original.ingested || original.kept == Kept::Skipped || pending(&original.path) {
+        let wanted = if original.kept == Kept::Skipped {
+            unrecorded(&original.path)
+        } else {
+            pending(&original.path)
+        };
+        if !original.ingested || wanted {
             continue;
         }
-        let note = directory.join(format!("{}.json", original.name));
-        if let Err(error) = std::fs::remove_file(&note)
-            && error.kind() != std::io::ErrorKind::NotFound
-        {
-            log::warn!("failed to remove {note:?}: {error}");
-        }
+        remove_note(directory, &original);
     }
+}
+
+fn remove_note(directory: &Path, original: &Original) {
+    let note = directory.join(format!("{}.json", original.name));
+    if let Err(error) = std::fs::remove_file(&note)
+        && error.kind() != std::io::ErrorKind::NotFound
+    {
+        log::warn!("failed to remove {note:?}: {error}");
+    }
+    if let Kept::File(copy) = &original.kept {
+        std::fs::remove_file(copy).ok();
+    }
+}
+
+/// Turns the hook on for the terminal's folder: notes and copies from
+/// before (kept while nobody asked for them, or in an earlier life of the
+/// folder) go, and the switch says when it was turned on.
+pub(crate) fn enable(directory: &Path) {
+    if enabled_at(directory).is_some() {
+        return;
+    }
+    remove_all(directory);
+    let written = std::fs::create_dir_all(directory).and_then(|()| {
+        let now = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|elapsed| elapsed.as_millis())
+            .unwrap_or_default();
+        std::fs::write(directory.join(ENABLED_FILE), now.to_string())
+    });
+    if let Err(error) = written {
+        log::warn!("failed to turn on keeping originals in {directory:?}: {error}");
+    }
+}
+
+/// Turns the hook off, with everything it kept: the folder is snapshotted
+/// as a whole, or no folder of the terminal needs originals.
+pub(crate) fn disable(directory: &Path) {
+    if directory.exists() {
+        remove_all(directory);
+    }
+}
+
+/// When the hook was turned on, if it is.
+pub(crate) fn enabled_at(directory: &Path) -> Option<u64> {
+    std::fs::read_to_string(directory.join(ENABLED_FILE))
+        .ok()
+        .map(|text| text.trim().parse().unwrap_or(0))
+}
+
+/// The notes in `directory` that the hook made since it was turned on:
+/// older ones (from when the folder was snapshotted as a whole, say) aren't
+/// the accepted versions of anything. They're removed, so a later edit keeps
+/// the file again. Without the switch, none.
+pub(crate) fn read_since(directory: &Path) -> Vec<Original> {
+    let Some(enabled) = enabled_at(directory) else {
+        return Vec::new();
+    };
+    let (recent, stale): (Vec<Original>, Vec<Original>) = read(directory)
+        .into_iter()
+        .partition(|original| original.ingested || original.at_ms >= enabled);
+    for original in &stale {
+        remove_note(directory, original);
+    }
+    recent
 }
 
 /// Removes everything kept for a terminal.

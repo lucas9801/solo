@@ -38,7 +38,9 @@ use workspace::{
 };
 
 use super::diagnostics::{TurnDiagnostic, TurnDiagnostics};
-use super::pending::{self, PendingFile, Rejection, ReviewComment, Version, normalized_text};
+use super::pending::{
+    self, PendingFile, Rejection, ReviewComment, UnrecordedFile, Version, normalized_text,
+};
 use super::snapshot::{
     ChangedFile, FileChange, MAX_UNTRACKED_FILE_BYTES, PartlyRestored, SnapshotStore, TreeId,
     TreePin, WorkTreeChanged, changed_large_files, linked_ancestor,
@@ -549,7 +551,11 @@ impl AgentTurnReview {
         // SOLO: in a folder too big to snapshot, rolling back goes to what
         // each file was before the agent first edited it, in these turns.
         let befores = AgentTurns::try_global(cx)
-            .map(|turns| turns.read(cx).rollback_befores(self.terminal_id, number))
+            .map(|turns| {
+                turns
+                    .read(cx)
+                    .rollback_befores(self.terminal_id, number, turn.store.store_dir())
+            })
             .unwrap_or_default();
         self.load_task = cx.spawn_in(window, async move |this, cx| {
             let store = turn.store.clone();
@@ -1980,7 +1986,11 @@ impl AgentTurnReview {
         let store = turn.store.clone();
         let first_before = turn.before;
         let befores = AgentTurns::try_global(cx)
-            .map(|turns| turns.read(cx).rollback_befores(self.terminal_id, number))
+            .map(|turns| {
+                turns
+                    .read(cx)
+                    .rollback_befores(self.terminal_id, number, store.store_dir())
+            })
             .unwrap_or_default();
         // SOLO: what was pending, to put back if it's undone (G59).
         let previous = AgentTurns::try_global(cx).and_then(|turns| {
@@ -3224,7 +3234,17 @@ impl AgentTurnReview {
             .read(cx)
             .pending_changes(self.terminal_id)?
             .clone();
-        if changes.unrecorded.is_empty() {
+        // Rolling back to before a turn leaves alone what turns from it on
+        // changed; what earlier turns did isn't part of it.
+        let files: Vec<&UnrecordedFile> = changes
+            .unrecorded
+            .iter()
+            .filter(|file| match self.mode {
+                Mode::ConfirmRollback(number) => file.turn >= number,
+                _ => true,
+            })
+            .collect();
+        if files.is_empty() {
             return None;
         }
         let workspace = self.terminal_view.upgrade()?.read(cx).workspace.clone();
@@ -3234,8 +3254,7 @@ impl AgentTurnReview {
         } else {
             tr("No earlier version", "没有改动前的内容")
         };
-        let rows: Vec<AnyElement> = changes
-            .unrecorded
+        let rows: Vec<AnyElement> = files
             .iter()
             .enumerate()
             .map(|(ix, file)| {

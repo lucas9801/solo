@@ -549,15 +549,53 @@ fn record_originals(input: &str) {
     let Some(directory) = originals_directory() else {
         return;
     };
+    // Only for a folder Solo records files one by one in (it says so with
+    // this file): in a folder it snapshots as a whole, nothing is kept.
+    if !directory.join(ENABLED_FILE).exists() {
+        return;
+    }
     let result = std::panic::catch_unwind(|| {
         for path in edited_paths_of(input) {
             if let Err(error) = record_original(&directory, &path) {
-                eprintln!("solo-agent-hook: failed to keep {path:?} as it is: {error}");
+                log_failure(&directory, &format!("failed to keep {path:?} as it is: {error}"));
             }
         }
     });
     if result.is_err() {
-        eprintln!("solo-agent-hook: failed to keep the files as they are");
+        log_failure(&directory, "failed to keep the files as they are");
+    }
+}
+
+/// SOLO: The file in the originals folder whose presence tells the hook to
+/// keep files (Solo writes it for a folder it records files one by one in).
+const ENABLED_FILE: &str = "enabled";
+
+/// SOLO: Where failures are logged, next to stderr (which nobody sees).
+const LOG_FILE: &str = "hook.log";
+
+/// SOLO: The most `hook.log` holds: past this it starts over.
+const MAX_LOG_BYTES: u64 = 1024 * 1024;
+
+/// SOLO: Writes `message` to stderr and appends it to the log in
+/// `directory`, if that can be written.
+fn log_failure(directory: &std::path::Path, message: &str) {
+    use std::io::Write as _;
+
+    eprintln!("solo-agent-hook: {message}");
+    let path = directory.join(LOG_FILE);
+    let too_long = std::fs::metadata(&path).is_ok_and(|metadata| metadata.len() > MAX_LOG_BYTES);
+    let file = std::fs::OpenOptions::new()
+        .create(true)
+        .write(true)
+        .append(!too_long)
+        .truncate(too_long)
+        .open(&path);
+    if let Ok(mut file) = file {
+        let at_ms = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .map(|elapsed| elapsed.as_millis())
+            .unwrap_or_default();
+        file.write_all(format!("{at_ms} {message}\n").as_bytes()).ok();
     }
 }
 
@@ -595,13 +633,13 @@ fn record_original(directory: &std::path::Path, path: &std::path::Path) -> std::
             Ok(_) => "file",
             Err(error) => {
                 std::fs::remove_file(&copy).ok();
-                eprintln!("solo-agent-hook: failed to copy {path:?}: {error}");
+                log_failure(directory, &format!("failed to copy {path:?}: {error}"));
                 "skipped"
             }
         },
         Err(error) if error.kind() == std::io::ErrorKind::NotFound => "absent",
         Err(error) => {
-            eprintln!("solo-agent-hook: failed to read {path:?}: {error}");
+            log_failure(directory, &format!("failed to read {path:?}: {error}"));
             "skipped"
         }
     };
