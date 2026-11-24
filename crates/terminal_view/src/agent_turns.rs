@@ -811,7 +811,7 @@ impl AgentTurns {
             // the pending files; the files the agent edited are added as
             // the hook kept them before it did.
             let mut unrecorded_edits = Vec::new();
-            let started_ms = unix_ms(started_at) - CODEX_EDITS_SLACK_MS;
+            let started_ms = (unix_ms(started_at) - CODEX_EDITS_SLACK_MS).max(0) as u64;
             let started = if started.store.is_recorded() {
                 let prepared = cx
                     .background_spawn({
@@ -4835,7 +4835,7 @@ mod tests {
                 keep_original(&originals_directory, &x, "file");
                 std::fs::write(&x, "v1\n").unwrap();
             },
-            &[x.clone()],
+            std::slice::from_ref(&x),
             cx,
         );
         run_turn(
@@ -4844,7 +4844,7 @@ mod tests {
                 keep_original(&originals_directory, &x, "file");
                 std::fs::write(&x, "v2\n").unwrap();
             },
-            &[x.clone()],
+            std::slice::from_ref(&x),
             cx,
         );
         turns.read_with(cx, |turns, _| {
@@ -4870,7 +4870,7 @@ mod tests {
                 keep_original(&originals_directory, &x, "file");
                 std::fs::write(&x, "v3\n").unwrap();
             },
-            &[x.clone()],
+            std::slice::from_ref(&x),
             cx,
         );
         turns.read_with(cx, |turns, _| {
