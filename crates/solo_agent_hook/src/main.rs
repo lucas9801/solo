@@ -551,13 +551,15 @@ fn record_originals(input: &str) {
     };
     // Only for files in a folder Solo records files one by one in (it lists
     // them in this file): elsewhere, nothing is kept.
-    let roots = enabled_roots(&directory);
+    let (roots, excluded) = enabled_folders(&directory);
     if roots.is_empty() {
         return;
     }
     let result = std::panic::catch_unwind(|| {
         for path in edited_paths_of(input) {
-            if !roots.iter().any(|root| is_inside(&path, root)) {
+            if !roots.iter().any(|root| is_inside(&path, root))
+                || excluded.iter().any(|folder| is_inside(&path, folder))
+            {
                 continue;
             }
             if let Err(error) = record_original(&directory, &path) {
@@ -574,38 +576,63 @@ fn record_originals(input: &str) {
 /// keep files (Solo writes it for a folder it records files one by one in).
 const ENABLED_FILE: &str = "enabled";
 
-/// SOLO: The folders the switch lists: where the hook keeps files.
-fn enabled_roots(directory: &std::path::Path) -> Vec<std::path::PathBuf> {
+/// SOLO: The folders the switch lists: where the hook keeps files, and the
+/// folders below those where it keeps none.
+fn enabled_folders(
+    directory: &std::path::Path,
+) -> (Vec<std::path::PathBuf>, Vec<std::path::PathBuf>) {
     let Ok(contents) = std::fs::read(directory.join(ENABLED_FILE)) else {
-        return Vec::new();
+        return (Vec::new(), Vec::new());
     };
     let Ok(enabled) = serde_json::from_slice::<serde_json::Value>(&contents) else {
-        return Vec::new();
+        return (Vec::new(), Vec::new());
     };
-    enabled
-        .get("roots")
-        .and_then(|roots| roots.as_array())
-        .map(|roots| {
-            roots
-                .iter()
-                .filter_map(|root| root.as_str())
-                .map(std::path::PathBuf::from)
-                .collect()
-        })
-        .unwrap_or_default()
+    let folders = |name: &str| -> Vec<std::path::PathBuf> {
+        enabled
+            .get(name)
+            .and_then(|folders| folders.as_array())
+            .map(|folders| {
+                folders
+                    .iter()
+                    .filter_map(|folder| folder.as_str())
+                    .map(std::path::PathBuf::from)
+                    .collect()
+            })
+            .unwrap_or_default()
+    };
+    (folders("roots"), folders("excluded"))
 }
 
-/// SOLO: Whether `path` is `root` or below it (by whole path parts, and
-/// without telling letter case on Windows).
+/// SOLO: The parts of `path`, for telling whether one is below another: on
+/// Windows without letter case, with `/` as `\`, and without the `\\?\`
+/// prefix (`\\?\UNC\` is `\\`). Not canonicalized: that would follow links
+/// and ask the disk.
+fn path_parts(path: &std::path::Path) -> Vec<String> {
+    let text = path.to_string_lossy();
+    if !cfg!(windows) {
+        return text
+            .split('/')
+            .filter(|part| !part.is_empty())
+            .map(str::to_string)
+            .collect();
+    }
+    let mut text = text.replace('/', "\\").to_lowercase();
+    if let Some(unc) = text.strip_prefix("\\\\?\\unc\\") {
+        text = format!("\\\\{unc}");
+    } else if let Some(plain) = text.strip_prefix("\\\\?\\") {
+        text = plain.to_string();
+    }
+    text.split('\\')
+        .filter(|part| !part.is_empty())
+        .map(str::to_string)
+        .collect()
+}
+
+/// SOLO: Whether `path` is `root` or below it, by whole parts (`Engine2` is
+/// not in `Engine`).
 fn is_inside(path: &std::path::Path, root: &std::path::Path) -> bool {
-    let part = |part: std::path::Component| {
-        let text = part.as_os_str().to_string_lossy().into_owned();
-        if cfg!(windows) { text.to_lowercase() } else { text }
-    };
-    let mut path_parts = path.components().map(part);
-    root.components()
-        .map(part)
-        .all(|root_part| path_parts.next().as_deref() == Some(root_part.as_str()))
+    let (path, root) = (path_parts(path), path_parts(root));
+    path.len() >= root.len() && path[..root.len()] == root[..]
 }
 
 /// SOLO: Where failures are logged, next to stderr (which nobody sees).
@@ -1380,5 +1407,34 @@ mod tests {
             vec![std::path::Path::new(directory).join("n.ipynb")]
         );
         assert!(edited_paths_of("not json").is_empty());
+    }
+
+    /// SOLO: Whether a path is in a folder doesn't depend on how it's
+    /// spelled, and goes by whole parts.
+    #[test]
+    fn paths_are_inside_folders_by_whole_parts() {
+        use std::path::Path;
+        // The folder itself, below it, and a sibling whose name starts the same.
+        assert!(is_inside(Path::new("/repo/Engine"), Path::new("/repo/Engine")));
+        assert!(is_inside(Path::new("/repo/Engine/a.rs"), Path::new("/repo/Engine")));
+        assert!(!is_inside(Path::new("/repo/Engine2/a.rs"), Path::new("/repo/Engine")));
+        assert!(!is_inside(Path::new("/repo"), Path::new("/repo/Engine")));
+        if cfg!(windows) {
+            let inside = |path: &str, root: &str| is_inside(Path::new(path), Path::new(root));
+            // Letter case, and either slash.
+            assert!(inside(r"C:\Repo\ENGINE\a.rs", r"c:\repo\engine"));
+            assert!(inside("C:/repo/Engine/a.rs", r"C:\repo\Engine"));
+            assert!(inside(r"C:\repo\Engine\a.rs", "C:/repo/Engine/"));
+            // The verbatim prefix.
+            assert!(inside(r"\\?\C:\repo\Engine\a.rs", r"C:\repo\Engine"));
+            assert!(inside(r"C:\repo\Engine\a.rs", r"\\?\C:\repo\Engine"));
+            // Network shares, whichever way they're written.
+            assert!(inside(r"\\server\share\dir\a.rs", r"\\?\UNC\server\share\dir"));
+            assert!(inside("//server/share/dir/a.rs", r"\\server\share\dir"));
+            assert!(!inside(r"\\server\share2\dir\a.rs", r"\\server\share\dir"));
+            // Another drive.
+            assert!(!inside(r"D:\repo\Engine\a.rs", r"C:\repo\Engine"));
+            assert!(!inside(r"C:\repo\Engine2\a.rs", r"C:\repo\Engine"));
+        }
     }
 }

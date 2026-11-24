@@ -81,6 +81,30 @@ fn nothing_is_kept_without_the_switch() {
     assert!(names.iter().any(|name| name.ends_with(".orig")), "{names:?}");
 }
 
+/// A folder below one the hook keeps files in, that's snapshotted as a whole
+/// (a nested repository, say), is left out.
+#[test]
+fn excluded_folders_are_left_out() {
+    let temp = tempfile::tempdir().unwrap();
+    let originals = temp.path().join("originals");
+    std::fs::create_dir_all(&originals).unwrap();
+    let nested = temp.path().join("nested");
+    std::fs::create_dir_all(&nested).unwrap();
+    let inside = temp.path().join("a.txt");
+    let left_out = nested.join("b.txt");
+    std::fs::write(&inside, "a").unwrap();
+    std::fs::write(&left_out, "b").unwrap();
+    std::fs::write(
+        originals.join("enabled"),
+        serde_json::json!({ "roots": [temp.path()], "excluded": [&nested] }).to_string(),
+    )
+    .unwrap();
+    assert!(run_record(&originals, &left_out).success());
+    assert!(file_names(&originals).iter().all(|name| name == "enabled"));
+    assert!(run_record(&originals, &inside).success());
+    assert!(file_names(&originals).len() > 1);
+}
+
 /// Whatever goes wrong, the hook exits successfully, so the agent's edit
 /// isn't stopped; it logs why.
 #[test]

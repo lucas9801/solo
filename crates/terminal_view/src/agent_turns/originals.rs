@@ -31,12 +31,57 @@ const ENABLED_FILE: &str = "enabled";
 
 #[derive(Default, Serialize, Deserialize)]
 struct Enabled {
+    /// The folders the hook keeps files in.
     roots: Vec<PathBuf>,
+    /// Folders below those that are snapshotted as a whole (nested
+    /// repositories, say): nothing is kept in them.
+    #[serde(default)]
+    excluded: Vec<PathBuf>,
 }
 
-fn read_enabled(directory: &Path) -> Option<Enabled> {
-    let contents = std::fs::read(directory.join(ENABLED_FILE)).ok()?;
-    Some(serde_json::from_slice(&contents).unwrap_or_default())
+/// The switch, `None` if there is none. Any other failure to read it (it's
+/// locked, say) is an error: it says nothing about whether it's on.
+fn read_enabled(directory: &Path) -> std::io::Result<Option<Enabled>> {
+    match std::fs::read(directory.join(ENABLED_FILE)) {
+        Ok(contents) => Ok(Some(serde_json::from_slice(&contents).unwrap_or_default())),
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(None),
+        Err(error) => Err(error),
+    }
+}
+
+/// Writes the switch in one piece: the hook reads it at any time.
+fn write_enabled(directory: &Path, enabled: &Enabled) -> std::io::Result<()> {
+    std::fs::create_dir_all(directory)?;
+    let contents = serde_json::to_vec(enabled).map_err(std::io::Error::other)?;
+    let temporary = directory.join(format!("{ENABLED_FILE}.tmp"));
+    std::fs::write(&temporary, contents)?;
+    std::fs::rename(&temporary, directory.join(ENABLED_FILE))
+}
+
+/// The parts of a path, for comparing paths: without letter case on Windows,
+/// where `/` and `\` and the `\\?\` prefix don't tell paths apart either.
+fn path_parts(path: &Path) -> Vec<String> {
+    let text = path.to_string_lossy();
+    if !cfg!(windows) {
+        return text.split('/').filter(|part| !part.is_empty()).map(str::to_string).collect();
+    }
+    let mut text = text.replace('/', "\\").to_lowercase();
+    if let Some(unc) = text.strip_prefix("\\\\?\\unc\\") {
+        text = format!("\\\\{unc}");
+    } else if let Some(plain) = text.strip_prefix("\\\\?\\") {
+        text = plain.to_string();
+    }
+    text.split('\\').filter(|part| !part.is_empty()).map(str::to_string).collect()
+}
+
+fn same_path(left: &Path, right: &Path) -> bool {
+    path_parts(left) == path_parts(right)
+}
+
+/// Whether `path` is `root` or below it.
+pub(crate) fn is_under(path: &Path, root: &Path) -> bool {
+    let (path, root) = (path_parts(path), path_parts(root));
+    path.len() >= root.len() && path[..root.len()] == root[..]
 }
 
 #[derive(Serialize, Deserialize)]
@@ -187,13 +232,33 @@ fn remove_note(directory: &Path, original: &Original) {
     }
 }
 
-/// Removes the notes the hook made that Solo hasn't read, of files in a
+/// Removes the notes the hook made, between `from_ms` and `to_ms`
+/// (milliseconds since the epoch), that Solo hasn't read, of files `inside` a
 /// folder that's snapshotted as a whole: the hook keeps files in folders
 /// inside one that's recorded file by file, but nothing reads these, and a
-/// later read would take them for the accepted versions.
-pub(crate) fn forget_unread_in(directory: &Path, inside: impl Fn(&Path) -> bool) {
+/// later read would take them for the accepted versions. Notes of other
+/// turns are left for their own.
+pub(crate) fn forget_unread_in(
+    directory: &Path,
+    from_ms: u64,
+    to_ms: u64,
+    inside: impl Fn(&Path) -> bool,
+) {
     for original in read(directory) {
-        if !original.ingested && inside(&original.path) {
+        if !original.ingested
+            && (from_ms..=to_ms).contains(&original.at_ms)
+            && inside(&original.path)
+        {
+            remove_note(directory, &original);
+        }
+    }
+}
+
+/// Removes every note Solo hasn't read: they're from before this run of
+/// Solo, from turns that never ended or ended unseen.
+pub(crate) fn forget_unread(directory: &Path) {
+    for original in read(directory) {
+        if !original.ingested {
             remove_note(directory, &original);
         }
     }
@@ -202,38 +267,51 @@ pub(crate) fn forget_unread_in(directory: &Path, inside: impl Fn(&Path) -> bool)
 /// Turns the hook on for the files in `root` (a folder recorded file by
 /// file). If it wasn't on for any, what was kept before goes.
 pub(crate) fn enable(directory: &Path, root: &Path) {
-    let mut enabled = read_enabled(directory);
-    if enabled.as_ref().is_some_and(|enabled| enabled.roots.iter().any(|known| known == root)) {
+    let enabled = match read_enabled(directory) {
+        Ok(enabled) => enabled,
+        Err(error) => {
+            // Can't tell: leave it as it is.
+            log::warn!("failed to read the switch in {directory:?}: {error}");
+            return;
+        }
+    };
+    let mut enabled = match enabled {
+        Some(enabled) => enabled,
+        None => {
+            remove_all(directory);
+            Enabled::default()
+        }
+    };
+    let listed = enabled.roots.iter().any(|known| same_path(known, root));
+    // Folders below it that were snapshotted as a whole are part of what it
+    // records now.
+    let was_excluded = enabled.excluded.iter().any(|known| is_under(known, root));
+    if listed && !was_excluded {
         return;
     }
-    if enabled.is_none() {
-        remove_all(directory);
+    enabled.excluded.retain(|known| !is_under(known, root));
+    if !listed {
+        enabled.roots.push(root.to_path_buf());
     }
-    let roots = &mut enabled.get_or_insert_default().roots;
-    roots.push(root.to_path_buf());
-    let written = std::fs::create_dir_all(directory).and_then(|()| {
-        std::fs::write(
-            directory.join(ENABLED_FILE),
-            serde_json::to_vec(&Enabled {
-                roots: std::mem::take(roots),
-            })
-            .map_err(std::io::Error::other)?,
-        )
-    });
-    if let Err(error) = written {
+    if let Err(error) = write_enabled(directory, &enabled) {
         log::warn!("failed to turn on keeping originals in {directory:?}: {error}");
     }
 }
 
 /// Turns the hook off for the files in `root` (it's snapshotted as a whole,
-/// or can't be recorded): what it kept of them and Solo hasn't read goes.
-/// With no folder left, everything goes, the switch first.
+/// or can't be recorded). With no folder left, everything goes, the switch
+/// first.
 pub(crate) fn disable(directory: &Path, root: &Path) {
-    let Some(mut enabled) = read_enabled(directory) else {
-        return;
+    let mut enabled = match read_enabled(directory) {
+        Ok(Some(enabled)) => enabled,
+        Ok(None) => return,
+        Err(error) => {
+            log::warn!("failed to read the switch in {directory:?}: {error}");
+            return;
+        }
     };
     let before = enabled.roots.len();
-    enabled.roots.retain(|known| known != root);
+    enabled.roots.retain(|known| !same_path(known, root));
     if enabled.roots.is_empty() {
         let switch = directory.join(ENABLED_FILE);
         match std::fs::remove_file(&switch) {
@@ -245,14 +323,29 @@ pub(crate) fn disable(directory: &Path, root: &Path) {
         }
         return;
     }
-    if enabled.roots.len() != before {
-        let written = serde_json::to_vec(&enabled)
-            .map_err(std::io::Error::other)
-            .and_then(|contents| std::fs::write(directory.join(ENABLED_FILE), contents));
-        if let Err(error) = written {
-            log::warn!("failed to update {directory:?}: {error}");
-        }
-        forget_unread_in(directory, |path| path.starts_with(root));
+    if enabled.roots.len() != before
+        && let Err(error) = write_enabled(directory, &enabled)
+    {
+        log::warn!("failed to update {directory:?}: {error}");
+    }
+}
+
+/// Tells the hook to keep nothing in `path`, a folder snapshotted as a whole
+/// that's below one it keeps files in.
+pub(crate) fn exclude(directory: &Path, path: &Path) {
+    let Ok(Some(mut enabled)) = read_enabled(directory) else {
+        return;
+    };
+    let below_a_root = enabled
+        .roots
+        .iter()
+        .any(|root| is_under(path, root) && !same_path(path, root));
+    if !below_a_root || enabled.excluded.iter().any(|known| same_path(known, path)) {
+        return;
+    }
+    enabled.excluded.push(path.to_path_buf());
+    if let Err(error) = write_enabled(directory, &enabled) {
+        log::warn!("failed to update {directory:?}: {error}");
     }
 }
 
@@ -264,32 +357,36 @@ pub(crate) fn is_enabled(directory: &Path) -> bool {
 /// The folders the hook keeps files in.
 #[cfg(test)]
 pub(crate) fn enabled_roots(directory: &Path) -> Vec<PathBuf> {
-    read_enabled(directory).map(|enabled| enabled.roots).unwrap_or_default()
+    read_enabled(directory)
+        .ok()
+        .flatten()
+        .map(|enabled| enabled.roots)
+        .unwrap_or_default()
 }
 
-/// The notes in `directory` that count as originals for a turn that started
-/// at `started_ms` (milliseconds since the epoch, with some slack): those
-/// Solo read, and those the hook made since. An unread note from before (of
-/// a file `inside` the folder the turn is in; others aren't this turn's) is
-/// from a turn that never ended, or from a folder snapshotted as a whole:
-/// it's not what the user accepted of anything, so it's removed, and a later
-/// edit keeps the file again. Without the switch, none.
-pub(crate) fn read_since(
-    directory: &Path,
-    started_ms: u64,
-    inside: impl Fn(&Path) -> bool,
-) -> Vec<Original> {
+/// The folders the hook keeps nothing in, below those.
+#[cfg(test)]
+pub(crate) fn excluded_folders(directory: &Path) -> Vec<PathBuf> {
+    read_enabled(directory)
+        .ok()
+        .flatten()
+        .map(|enabled| enabled.excluded)
+        .unwrap_or_default()
+}
+
+/// The notes in `directory` that count as originals for a turn that ended at
+/// `ended_ms` (milliseconds since the epoch): those Solo read, and those the
+/// hook made until then. Later ones are the next turn's, whose edits may
+/// have started while this one's end was still being recorded; they stay.
+/// Without the switch, none.
+pub(crate) fn read_until(directory: &Path, ended_ms: u64) -> Vec<Original> {
     if !is_enabled(directory) {
         return Vec::new();
     }
-    let (recent, stale): (Vec<Original>, Vec<Original>) =
-        read(directory).into_iter().partition(|original| {
-            original.ingested || original.at_ms >= started_ms || !inside(&original.path)
-        });
-    for original in &stale {
-        remove_note(directory, original);
-    }
-    recent
+    read(directory)
+        .into_iter()
+        .filter(|original| original.ingested || original.at_ms <= ended_ms)
+        .collect()
 }
 
 /// Removes everything kept for a terminal.
@@ -307,6 +404,10 @@ pub(crate) fn remove_stale(storage_root: &Path) {
         return;
     };
     for entry in entries.flatten() {
+        // The hook's log is a file here too.
+        if !entry.file_type().is_ok_and(|file_type| file_type.is_dir()) {
+            continue;
+        }
         let stale = entry
             .metadata()
             .and_then(|metadata| metadata.modified())
