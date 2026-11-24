@@ -546,6 +546,7 @@ impl AgentTurns {
         terminal.offer_last_turn = false;
         let number = terminal.turns_started;
         let known_store = terminal.stores.get(&directory).cloned();
+        let first_in_folder = known_store.is_none();
         // SOLO: in a folder too big to snapshot, the files with changes the
         // user hasn't accepted are the ones that are snapshotted.
         let owner = terminal_id.as_u64();
@@ -589,6 +590,16 @@ impl AgentTurns {
                     // SOLO: a folder recorded for a turn that couldn't
                     // snapshot it is tried again.
                     store.forget_recording_for_turn();
+                    // SOLO: counting the files of a big folder takes a while,
+                    // and the agent may edit meanwhile: in the first turn in
+                    // a folder that isn't a repository, the hook keeps files
+                    // from the start. It's turned off (with what it kept)
+                    // if the snapshot works.
+                    if let Some(directory) = &originals_directory
+                        && (store.is_recorded() || (first_in_folder && !store.is_repository()))
+                    {
+                        originals::enable(directory);
+                    }
                     if store.is_recorded() {
                         store.set_tracked(owner, pending_paths.clone());
                     }
