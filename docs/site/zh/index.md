@@ -17,7 +17,7 @@ Solo 是一个给 AI agent 用的编辑器，基于 [Zed](https://github.com/zed
 - **待审改动。** agent 改的东西在你认可之前都是待审的，终端标签上显示"N 个文件待审"。点开后每个文件和你上次认可时的样子比，逐块保留或拒绝，在代码行上写意见，连同拒绝了哪些一次发回给 agent。[详细 →](features/review.md)
 - **诊断增量。** 一轮结束后，Solo 让语言服务器检查改过的文件，告诉你这一轮**新增**了几个错误和警告、修掉了几个。
 - **在审阅里跳转。** 审阅界面就是编辑器：跳到定义、查引用、搜索都能用，每个改动块上方写着它在哪个函数里。
-- **点开就看。** 终端输出里的文件路径点一下就打开：代码进编辑器，Markdown 进渲染好的预览，图片进图片查看器；agent 输出里的 Mermaid 代码块直接看图。外部网址、Solo 打不开的文件、同名文件猜不准、只在别的项目标签里的文件，点了先弹小菜单（设置 `terminal.link_menu`）。
+- **点开就看。** 终端输出里的文件路径点一下就打开：代码进编辑器，Markdown 进渲染好的预览，图片进图片查看器；agent 输出里的 Mermaid 代码块直接看图。外部网址、Solo 打不开的文件、同名文件猜不准、只在别的项目标签里的文件，点了先弹小菜单；HTML、CSV、SVG、PDF 文件也先弹菜单，第一项是预览（`Ctrl`+点击直接预览；设置 `terminal.link_menu`）。
 
   ![链接菜单：点 agent 输出里的外部网址，先弹出菜单：在浏览器或 Solo 里打开，或者复制链接](../../media/zh/link-menu.png)
 
@@ -34,7 +34,8 @@ Solo 是一个给 AI agent 用的编辑器，基于 [Zed](https://github.com/zed
 
 - **状态一目了然：** 终端标签上是 agent 的图标、会话名和红绿灯状态点（工作中、等你回复、做完待看、出错），以及上下文用量；悬停看到模型、token、首字时间和输出速度。Solo 在后台时，agent 等你回复会发桌面通知。
 - **工作区标签：** 一个项目一个标签，切换时终端、编辑器、文件树一起换；标签上显示这个项目里 agent 的状态，后台项目有 agent 在等你也看得到。
-- **agent 看板：** 左侧栏列出所有 agent 和任务，等你回复的排在最前面。
+- **发现和安装 agent：** + 菜单和空的终端栏列出你装了的 agent（Claude Code、Codex、Gemini CLI、Copilot CLI、OpenCode、Qwen Code 等）；**安装 agent…** 列出没装的，把安装命令填进新终端，由你按 Enter 运行。
+- **agent 看板：** 左侧栏列出所有 agent 和任务，等你回复的排在最前面；任务的 PR 会显示检查和新评论，有事要处理时通知你。
 - **agent 任务：** 一个任务一个 git worktree 和分支，互不干扰；做完合并、开 PR 或丢弃。工作区里有几个仓库时，一个任务可以同时横跨它们。[详细 →](features/parallel.md)
 - **内置浏览器：** 本机网页在终端旁边的标签页里打开；在页面上点选元素写批注，一次发给 agent，带上选择器、HTML 和截图。打开设置后，agent 也能在里面打开网页、点击、截图，你看着它操作。[详细 →](features/browser.md)
 - **agent 也能指挥 Solo：** 终端里的 agent 可以用 `solo-cli agent` 查看、等待、给别的 agent 发消息，或者新开一个任务。
@@ -52,4 +53,5 @@ Solo 是一个给 AI agent 用的编辑器，基于 [Zed](https://github.com/zed
 - **只有 Windows 版**，用 [GitHub 上的安装程序](https://github.com/lucas9801/solo/releases/latest)（未签名）安装，或者从 [Microsoft Store](https://get.microsoft.com/installer/download/9NBW452JVWN6)（[商店页面](https://apps.microsoft.com/detail/9NBW452JVWN6)）安装，都在 Solo 里更新。
 - **更新重启、甚至崩溃，都不打断 agent。** 每个终端的 shell 跑在一个小的后台进程里：Solo 更新重启，甚至崩溃，正在运行东西（agent、编译）的终端都会继续跑，Solo 再打开时自动连回去，画面和 agent 状态也都在。正常退出 Solo 时，有 agent 在跑会先问，确认后结束。空闲的 shell 还是随 Solo 一起结束。
 - 不用注册账号，不发送遥测。默认只会定期检查更新（可以关掉），其余网络访问都由你用到的功能触发，详见[隐私说明](../../guide/zh-CN.md#9-隐私与网络)。下载语言服务等工具前先问你，离线模式下只访问本机和局域网。
+- 语音输入（`Ctrl+Alt+M`）在本机识别，文字填在你正在输入的地方、不替你发送；模型先问再下载，声音不存盘、不上传。
 - 开源，GPL-3.0。

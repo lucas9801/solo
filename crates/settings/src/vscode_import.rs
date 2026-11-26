@@ -212,6 +212,7 @@ impl VsCodeSettings {
             // SOLO: offline mode and asking before downloads aren't imported.
             network: None,
             downloads: None,
+            voice_input: None,
             image_viewer: None,
             browser: None,
             markdown_preview: None,
@@ -993,6 +994,8 @@ impl VsCodeSettings {
             program_notifications: None,
             agent_input_notifications: None,
             agent_stopped_notifications: None,
+            check_pull_requests: None,
+            auto_send_pr_feedback: None,
             restore_contents: None,
             agent_commands: None,
             claude_code_hooks: None,

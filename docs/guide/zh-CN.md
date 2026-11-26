@@ -28,7 +28,7 @@ Solo 是一个以终端为中心的编辑器，基于 [Zed](https://github.com/z
 
 ## 3. 更新
 
-- Solo 启动 30 秒后检查一次有没有新版本，之后每 6 小时检查一次（只有稳定版会检查）：Solo Code 问 Microsoft Store；其他版本（GitHub 安装程序装的、从源码构建的）查 [GitHub Releases](https://github.com/lucas9801/solo/releases)。
+- Solo 启动 30 秒后检查一次有没有新版本，之后每小时检查一次（只有稳定版会检查）：Solo Code 问 Microsoft Store；其他版本（GitHub 安装程序装的、从源码构建的）查 [GitHub Releases](https://github.com/lucas9801/solo/releases)。
 - 有新版本时，标题栏最右边（窗口按钮左侧）出现“↑ 更新到 <版本>”按钮，不弹通知。点开是一句更新概要和“更新并重启”“退出时安装”“查看更新内容”“跳过此版本”；有 agent 在运行时会提示现在更新会结束哪些，并把“退出时安装”放在前面。下载进度、“退出时更新到 <版本>”和“更新失败”（菜单里写原因，可以“重试”）也显示在这个按钮上。跳过的版本不再提示，有更新的版本时按钮再出现。Solo 不会在你没同意的情况下安装任何东西。
 - 从 Microsoft Store 装的 Solo Code 也在 Solo 里更新，用同一个按钮，不打开商店：商店允许时（商店里开着“自动更新应用”、网络不按流量计费）先在后台静默下载；“更新并重启”交给商店安装，装完 Windows 会重新打开 Solo。商店不允许静默安装时，会弹出商店的小确认框。
 - **关于 Solo** 窗口显示版本、发布日期和提交号（点击可复制），是否已是最新，以及“检查更新”按钮；还有用户指南、本版本发行说明、GitHub 仓库和许可的链接。“复制”按钮复制版本、提交号和系统信息，方便报告问题。
@@ -121,7 +121,7 @@ Solo 不会在 agent 工作时自动打开它改的文件。
 ### agent 任务（git worktree）
 命令面板里运行 **新建 agent 任务**（`agent task: new agent task`）并给任务起个名字。Solo 会新建一个分支和对应的 git worktree（位置由 `git.worktree_directory` 决定，默认是 `../worktrees`），然后在里面打开一个终端，运行 `terminal.agent_task_command`（默认是 `claude`）。在工作区标签菜单的 **管理工作树…**（命令 `agent task: manage agent tasks`）里可以打开任务的终端、查看 diff、合并回原分支、开 PR 或删除任务。任务信息记在仓库的 git 配置里，重启后还在。只支持本地项目。
 
-终端栏 **+** 菜单（以及工作区标签菜单）里的 **在新工作树中新建终端…** 打开同一个弹窗：填名称（下面显示分支名 `agent/<名称>`），再选在终端里运行什么：不运行（只开 shell）、Claude Code 或 Codex（只列 `PATH` 里找得到的；默认按 `terminal.agent_task_command`）。同一个菜单里的 **运行工作流…**（Alt+Shift+T）列出你的工作流和项目任务：选工作流会新开一个终端，把命令填进输入框并选中第一个 `{{参数}}`，不自动运行；选项目任务和"启动任务"一样运行。
+终端栏 **+** 菜单（以及工作区标签菜单）里的 **在新工作树中新建终端…** 打开同一个弹窗：填名称（下面显示分支名 `agent/<名称>`），再选在终端里运行什么：不运行（只开 shell）、Claude Code、Codex 或 Solo 认识的其他已安装 agent（只列 `PATH` 里找得到的；默认按 `terminal.agent_task_command`）。同一个菜单里的 **运行工作流…**（Alt+Shift+T）列出你的工作流和项目任务：选工作流会新开一个终端，把命令填进输入框并选中第一个 `{{参数}}`，不自动运行；选项目任务和"启动任务"一样运行。
 
 - **跨仓库：** 工作区里有来自多个 git 仓库的文件夹时，新建任务时可以勾选同时在其他仓库里建。每个仓库都在同名的新分支上建一个工作树，放在以任务命名的同一个文件夹里，agent 在这个文件夹里启动，能看到所有仓库。每个仓库的部分分别合并、开 PR 或删除，最后一个删除时文件夹也一起删掉。这类任务不运行 `.solo/worktrees.json` 里的 setup 命令。
 - **信任：** 仓库 `.solo/worktrees.json` 里的 `setup`、`teardown` 命令和 `env` 变量，只有在你信任这个项目（Zed 的受限模式）之后才会使用；在此之前新建任务时不使用它们。
@@ -130,6 +130,10 @@ Solo 不会在 agent 工作时自动打开它改的文件。
 
 ### agent 看板
 左侧 dock 里的看板（`agent board: toggle focus`）列出所有跑过 agent 的终端和所有 agent 任务，显示每个的状态、分支、上一轮的改动、运行时长和最后一句话。需要你输入的排在最前面，点一下就跳到对应终端。
+
+有 PR 的任务多一行 PR 状态：号码加上 *检查中 3/7*、*检查失败 1 项*、*2 条新评论*（两样都有时写在一起）、*可以合并*、*已合并* 或 *已关闭* 之一。Solo 运行期间用 `gh`（GitHub 命令行，要装好并登录；没装或没登录就不查，也不显示；分支还没推送过的任务也不查）向 GitHub 查：有检查在跑时每 1 分钟一次，其余每 5 分钟一次，PR 合并或关闭后不再查。*可以合并* 的意思是检查都过了（或没有检查）、没有待处理的修改要求、GitHub 报告可合并。点这一行弹出菜单：把 PR 反馈发给 agent、在浏览器中打开 PR、复制链接。发给 agent 的只有新的：还没发过的失败检查（按检查名和提交）和评论，无论上次是用这个菜单、任务列表里的 **把 PR 反馈发给 agent** 还是自动发的；内容粘贴进任务的 agent，不按回车；有新的反馈时，这一行右边有 **发给 agent** 按钮。发过什么重启后还记得。
+
+PR 出现失败的检查、新的评论或者可以合并时，各发一次桌面通知（你正看着这个任务的终端时不发），点通知切到任务的终端。设置 > 终端 > PR 里有两项：`check_pull_requests`（默认 `true`；关掉后后台不再运行 `gh`）和 `auto_send_pr_feedback`（默认 `false`；打开后 agent 空闲时自动把新的失败检查和评论粘贴给它）。
 
 ### 标题栏工作区标签
 每个项目文件夹是一个工作区，在标题栏占一个标签，各有自己的终端、agent、编辑器和文件树。标签上会按红、黄、绿、蓝的顺序显示这个工作区里 agent 出现的状态（失败、等你回复、完成待看、工作中），每种状态只显示一个图标，不标数量，后台有 agent 在等你也能看到；标签菜单里列出各个终端。
@@ -154,8 +158,8 @@ Solo 不会在 agent 工作时自动打开它改的文件。
 ### 内置浏览器
 网页在编辑区的标签页里打开，放在终端旁边，用的是 Windows 11 自带的 Microsoft Edge WebView2 运行时（电脑上没有时，标签页里会提示并给出下载按钮）。
 
-- **打开网页**：在终端、Markdown 预览或时间线里 `ctrl`+点击链接。打开到哪里由 设置 › 浏览器 › **链接打开方式** 决定：默认本机地址（localhost、127.0.0.1、[::1]、*.localhost）用 Solo 浏览器，其他用系统浏览器；也可以都用 Solo 浏览器，或都用系统浏览器。`ctrl+shift`+点击换另一种方式打开。已经打开的同一网址会切过去，不会再开一个。命令面板里的 **浏览器: 打开浏览器** 打开一个空标签页。
-- **工具栏**：后退、前进、刷新（右键：不用缓存刷新）、地址栏（`5173` 和 `localhost:5173` 都等于 `http://localhost:5173/`；只打开 http、https 和本机的 HTML 文件）、视口（桌面、平板 768×1024、手机 390×844）、**选取**，以及 `⋯` 菜单：开发者工具（`f12`）、在页面中查找（`ctrl+f`）、在系统浏览器中打开、复制网址。
+- **打开网页**：在终端、Markdown 预览或时间线里 `ctrl`+点击链接。打开到哪里由 设置 › 浏览器 › **链接打开方式** 决定：默认本机地址（localhost、127.0.0.1、[::1]、*.localhost）用 Solo 浏览器，其他用系统浏览器；也可以都用 Solo 浏览器，或都用系统浏览器。`ctrl+shift`+点击换另一种方式打开。已经打开的同一网址会切过去，不会再开一个。编辑器窗格“+”菜单里的 **新建网页** 和命令面板里的 **浏览器: 新建网页** 都会打开一个空标签页。
+- **工具栏**：后退、前进、刷新（右键：不用缓存刷新）、地址栏（`5173` 和 `localhost:5173` 都等于 `http://localhost:5173/`；只打开 http、https 和本机的 HTML、PDF 文件）、视口（桌面、平板 768×1024、手机 390×844）、**选取**，以及 `⋯` 菜单：开发者工具（`f12`）、在页面中查找（`ctrl+f`）、在系统浏览器中打开、复制网址。
 - 网页里打开新窗口的链接在 Solo 里开新标签页。重启 Solo 后恢复打开的网页（只保存网址）。
 - 网页有焦点时，Solo 带 `ctrl`、`alt` 的快捷键和功能键照样有效，但网页编辑文字要用的留给网页：`ctrl+a/c/v/x/z/y`、按词移动和删除、`ctrl+b/i/u/k`、`ctrl+enter`。`esc` 和 `tab` 也留给网页。
 - Cookie 和网站数据存在 `%LOCALAPPDATA%\Solo\browser`。
@@ -188,10 +192,20 @@ shell 在提示符处等待输入时（需要 shell 集成），命令在终端�
 - **会发送什么**：请求本身、shell、系统和当前目录，再加上最近一条失败的命令和它输出的最后一部分（最多 4000 字符；`terminal.ai_command_include_last_failure`），所以 `# 修好刚才的错误` 能用。选中一个命令块按 `ctrl-i`（或右键菜单“带上这个命令块让 AI 生成命令”）也可以把它带上。要发送的命令块以小标签显示在输入框上方，点 × 可以去掉。这些内容会以你的账号发给你自己的 Claude Code 或 Codex，和你直接在里面输入一样。
 - Solo 不自动判断输入的是命令还是自然语言（Warp 的 Agent Mode 会这样做），请求要以 `#` 开头：Solo 的终端主要用来跑 agent，把命令误当成自然语言发给 AI 的代价比多打一个 `#` 大。
 
+### 语音输入
+按 `ctrl-alt-m`（或点输入框右边的麦克风）说话，Solo 在本机识别，把文字填在你正在输入的地方。它不会替你按回车。
+
+- **按一下，或按住说**：按一下开始、再按一下结束；也可以按住超过半秒，松开就结束。**Esc** 取消，什么都不填。听的时候输入框显示红点、音量、时间和“Esc 取消”。
+- **文字去哪**：底部输入框有焦点，插在光标处；终端里在跑程序（比如 agent），像粘贴一样发给它，落在它的输入框里，不会被发送；编辑器里插在光标处。识别时你换了焦点，文字仍然去开始说话时的位置。
+- **模型**在本机运行（transcribe.cpp，MIT），第一次用时先问再下载：SenseVoice Small（253 MB，中、英、日、韩、粤语，默认）、Whisper large-v3-turbo（886 MB）、Whisper tiny（46 MB），来自 `huggingface.co`，下载后按固定的 SHA-256 校验。存在 Solo 的数据目录（`voice_models`），设置 > 语音输入里能删除。离线模式或下载设成“从不”时不会下载。最后一次使用 5 分钟后模型从内存卸载。
+- **来源**：SenseVoice Small 来自阿里巴巴的 FunASR 项目（FunASR 模型开源协议 1.1），Whisper 模型来自 OpenAI（MIT、Apache-2.0），GGUF 文件是 handy-computer 转换的，引擎是 transcribe.cpp（MIT）。Solo 只在你同意后从发布方下载，不转发这些文件。
+- **麦克风**：系统默认，或设置 > 语音输入里选的（`voice_input.microphone`）。没有麦克风、或 Windows 没允许桌面应用使用时，Solo 会说明，并可以打开 Windows 的麦克风设置。声音只在你说话时放在内存里，不存盘、不上传，识别出的文字不写进日志。
+- 用 `"voice_input": {"enabled": false}` 关掉；`voice_input.model` 选模型（`sense_voice_small`、`whisper_large_v3_turbo`、`whisper_tiny`）。要改快捷键，在设置 > 语音输入里点快捷键、按新的键（会写进你的键位文件），或在键位里绑定 `voice_input::ToggleVoiceInput`；按住说话对任何键都适用。
+
 ### 其他
 - 关闭正在运行 agent 的终端或窗口前会先确认（`terminal.confirm_close`，默认 `"agents"`）。
 - 重启后，跑着 agent、但没能保留下来的终端会提示是否继续上次的会话（例如 `claude --continue`）。
-- 关掉最后一个终端后终端栏不收起，显示"新建终端"（Ctrl+Shift+`）、"新建 Claude Code / Codex 终端"（只列 `PATH` 里找得到的）和"查找文件"按钮。终端栏被收起（Ctrl+`）又没有打开文件时，编辑区显示同样的快捷入口。
+- 关掉最后一个终端后终端栏不收起，显示"新建终端"（Ctrl+Shift+`）、装了的前四个 agent 各一个"新建 X 终端"按钮（顺序：Claude Code、Codex、Gemini CLI、Copilot CLI、OpenCode、Qwen Code，之后是 Pi、oh-my-pi、Kilo Code CLI、Kimi Code CLI、MastraCode；一个都没装时写"没找到 agent"）、"安装 agent…"和"查找文件"按钮。终端栏被收起（Ctrl+`）又没有打开文件时，编辑区显示同样的快捷入口。
 - 终端栏标签条最右边的按钮隐藏终端栏（Ctrl+J），里面的终端和 agent 照常运行。点左边活动栏最上面的终端图标（或 Ctrl+J）显示回来；隐藏期间这个图标右下角显示需要你看一眼的 agent 数：红色失败、黄色等你回复、绿色完成待看。
 
 ### 大仓库里的语言服务
@@ -215,6 +229,11 @@ shell 在提示符处等待输入时（需要 shell 集成），命令在终端�
 - **只限本工作区。** 服务只监听 127.0.0.1。每个工作区有自己的随机 token，只有这个工作区的终端拿得到；工具只接受、只显示这个工作区里的文件（工作区外的文件、`.env` 这类私密文件都不行），也不会改任何东西。
 - **局限。** agent 在磁盘上改了文件后，诊断可能还没更新（比如 rust-analyzer 的 `cargo check` 要等 Solo 保存文件时才跑），所以最后还是要让 agent 编译或跑测试确认。Solo 重启后保留下来的终端拿的还是旧地址，新开一个终端就能再用。
 - 关闭方法：`"terminal": {"ide_tools": false}`（新开的终端不再带这些工具，已经开着的终端发来的请求也会被拒绝）。
+
+### 发现和安装 agent
+Solo 在后台到 `PATH` 里找它能接状态的 agent（第 7 节的表），并用 `--version` 读版本（超过 2 秒读不到就不显示版本）。终端栏 **+** 菜单里，**新建终端** 下面列出装了的 agent（带 logo），点一下开一个运行它的终端。远程项目里不列 agent。
+
+**安装 agent…**（**+** 菜单、空的终端栏，或命令面板里的"终端面板: 安装 agent"）打开一个窗口，列出 6 个常用 agent（点 **更多** 看另外 5 个）：装了的显示版本和 **新建终端**；没装的显示 **安装**，点它会开一个标题为"安装 <名称>"的终端，把该 agent 的安装命令填进输入框，下面提示"按 Enter 运行"，Solo 不替你运行。用 npm 装的 agent 在找不到 npm 时写"要先装 Node.js"，按钮打开 Node.js 下载页。你在那个终端里启动的命令结束后，Solo 会自动再检查一次；**再检查一次** 随时可以点。两种检查都先从注册表读最新的 `PATH`，因为安装程序改了 `PATH`，正在运行的 Solo 看不到。
 
 ## 7. 支持哪些 agent、支持到什么程度
 
@@ -262,11 +281,12 @@ shell 在提示符处等待输入时（需要 shell 集成），命令在终端�
 
 | 地址 | 用途 | 怎么关 |
 | --- | --- | --- |
-| Microsoft Store（Solo Code）或 `api.github.com`（其他版本） | 检查 Solo 更新（启动 30 秒后，之后每 6 小时） | `"auto_update": false` |
+| Microsoft Store（Solo Code）或 `api.github.com`（其他版本） | 检查 Solo 更新（启动 30 秒后，之后每小时） | `"auto_update": false` |
 
 **只在你用到某个功能时才访问：**
 
 - 下载更新：Microsoft Store（Solo Code），或 GitHub（`github.com` 和它的下载服务器，GitHub 安装版）；
+- 语音输入的识别模型（先问过你）：`huggingface.co` 及其下载服务器，不发送任何声音或文字；
 - Solo 自己下载的组件，先问过你（见下面的“下载前先询问”）：受信任项目的语言服务器（GitHub Releases、npm 源、`proxy.golang.org`、PyPI），系统里没有合适的 Node.js 时访问 `nodejs.org`，文件第一次格式化时装 Prettier，第一次调试时下载调试适配器，GitHub Copilot 的服务端；
 - 你自己配置的 AI 服务（Anthropic、OpenAI、Ollama 等）；
 - git blame 和提交详情里的头像：`avatars.githubusercontent.com`、GitHub API；
@@ -293,7 +313,7 @@ shell 在提示符处等待输入时（需要 shell 集成），命令在终端�
 
 **离线模式。** 点状态栏右侧的地球图标（或运行 `network: toggle offline mode`，或设置 `"network": { "offline": true }`）。之后 Solo 只连接本机和局域网（`localhost`、私有和链路本地地址、不带点的主机名、`.local`、`.lan`），所以本地模型（Ollama、LM Studio）、局域网里的服务和 SSH 照常可用。离线时什么都不下载，也不查版本：已经下载的语言服务器、Node.js、Prettier、调试适配器照常使用，缺的会提示“离线：未下载 X”。Copilot、云端 AI 服务、ACP agent 注册表、扩展商店和扩展更新、Solo 的自动检查更新和头像都会关闭。远程开发能用已经下载的远程服务端，但不会下载新的。终端里运行的 agent 不受影响。
 
-**远程开发暂时关闭：** SSH、WSL、Docker（开发容器）远程开发要在远端运行一个服务端。Solo 的 release 现在带有自己构建的 Linux 版（x86_64 和 aarch64），但还在测试中，所以这些入口仍然隐藏，触发时会提示暂不可用。在终端里用 `ssh`、`wsl` 照常可以。想试用的话，设置环境变量 `SOLO_REMOTE_DEVELOPMENT=1` 后重新启动 Solo：连接时会从 Solo 的 GitHub release 下载与当前版本对应的远程服务端（`github.com`，按 GitHub 提供的 SHA-256 校验），上传到远端，从 `~/.solo_server` 运行，数据放在 `~/.local/share/solo`，与 Zed 的分开。不会访问 Zed 的服务器。暂不支持 macOS 和 Windows 远端。
+**远程开发暂时关闭：** SSH、WSL、Docker（开发容器）远程开发要在远端运行一个服务端。Solo 的 release 现在带有自己构建的 Linux 版（x86_64 和 aarch64），但还在测试中，所以这些入口仍然隐藏，触发时会提示暂不可用。在终端里用 `ssh`、`wsl` 照常可以。想试用的话，设置环境变量 `SOLO_REMOTE_DEVELOPMENT=1` 后重新启动 Solo：连接时会从 Solo 的 GitHub release 下载与当前版本对应的远程服务端（`github.com`，按 GitHub 提供的 SHA-256 校验；和其他下载一样遵守离线模式和 `downloads.mode`，默认会先问，除非你在 `downloads.allowed` 里允许了 `remote-server`），上传到远端，从 `~/.solo_server` 运行，数据放在 `~/.local/share/solo`，与 Zed 的分开。不会访问 Zed 的服务器。暂不支持 macOS 和 Windows 远端。Solo 自己的功能是按本地项目写的：在远程项目里，终端预计没有命令块、agent 状态 hooks 和内置浏览器集成，终端不会在关窗口后保留，agent 任务会提示只支持本地项目。在远程项目里打开 localhost 链接时会提示打开的是本机的端口、不是远端的（WSL 不提示，因为它的端口会转发到本机）。这些还没有在真实主机上测过。
 
 ## 10. 故障排查
 
@@ -362,5 +382,12 @@ Solo 自己加的设置写在 `"terminal"` 下面：
 | `program_notifications` | `true` | 允许程序发桌面通知（OSC 9/777） |
 
 这些通知只在 Solo 处于后台时出现。四项也都可以在 设置 > 终端 > 通知 里改。
+
+agent 任务的 PR（见上面的 agent 看板），在 设置 > 终端 > PR 里：
+
+| 键 | 默认 | 作用 |
+| --- | --- | --- |
+| `check_pull_requests` | `true` | 用 `gh` 查 agent 任务的 PR，显示在 agent 看板上；检查失败、有新评论、可以合并时通知（你正看着这个任务的终端时不通知，不管 Solo 在不在后台） |
+| `auto_send_pr_feedback` | `false` | agent 空闲时，把任务 PR 上新的失败检查和评论粘贴给它 |
 
 不在 `"terminal"` 下的：`"ui_language"`（`"system"` / `"en"` / `"zh"`，也可以用环境变量 `SOLO_LANGUAGE` 覆盖）、`"auto_update"`、`"disable_ai"`、`"network": { "offline": false }`（离线模式）、`"downloads"`（`"mode": "ask"` / `"auto"` / `"never"`，`"allowed": {}`，`"check_updates": true`；见第 9 节）。`"disable_ai"`（以及 `"agent": { "enabled": false }`）只关闭 Zed 自己的 AI 功能（内联助手、编辑预测、提交信息生成），不影响工作区标签、终端和其中运行的 agent、按轮审阅。

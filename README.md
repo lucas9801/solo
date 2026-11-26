@@ -64,7 +64,7 @@ Each terminal's shell runs in a small background process. When Solo restarts for
 
 A file path in the terminal's output opens with a click: code in the editor, Markdown in a rendered preview (Mermaid diagrams and images included), images in the image viewer. When the agent says "changed src/app.ts:42", a click takes you to that line; when the output only has a line number (such as `(:120)`), Solo finds the file mentioned earlier that has that line and opens it.
 
-Links Solo shouldn't just open show a small menu instead: a web address outside this computer (open in the browser or in Solo, copy it), a file Solo can't open such as an `.apk` or `.dll` (open it with its program, show it in File Explorer, copy the path), a file name several files have when it isn't clear which one is meant (pick one), and a file only another project tab has (switch to that tab). `Ctrl`+click does the menu's first option, except that a file Solo can't open is only shown in File Explorer, never handed to a program; for programs and shortcuts (`.exe`, `.lnk`, ...) running it is the menu's last option. The `terminal.link_menu` setting (Settings › Terminal › "Menu When Clicking Links") turns the menu on for every link (`always`) or off (`never`).
+Links Solo shouldn't just open show a small menu instead: a web address outside this computer (open in the browser or in Solo, copy it), a file Solo can't open such as an `.apk` or `.dll` (open it with its program, show it in File Explorer, copy the path), a file name several files have when it isn't clear which one is meant (pick one), and a file only another project tab has (switch to that tab). Files Solo can preview ask too, with the preview first: an HTML file (open in Solo's browser, the source file, the default program), a CSV, TSV, PSV or SSV table (table preview) and an SVG image (image preview), and a PDF (open in Solo's browser). Markdown still opens its preview straight away. `Ctrl`+click does the menu's first option (for a file Solo can preview, the preview), except that a file whose first option would hand it to another program, such as one Solo can't open, is only shown in File Explorer; for programs and shortcuts (`.exe`, `.lnk`, ...) running it is the menu's last option. The `terminal.link_menu` setting (Settings › Terminal › "Menu When Clicking Links") turns the menu on for every link (`always`) or off (`never`).
 
 ![Links in the terminal: clicking a path in the agent's output opens the file in the editor at that line](docs/media/en/links.gif)
 
@@ -106,6 +106,10 @@ Before a language server, Node.js and the like is first downloaded, Solo asks on
 
 ![Offline mode: "Offline" at the right of the status bar, its tooltip saying Solo only connects to this computer and the local network](docs/media/en/offline.png)
 
+### Voice input
+
+Press `Ctrl+Alt+M` and say it: the text is recognized on your computer and filled in where you were typing, in the input box, in the agent running in the terminal, or in an editor, and never sent for you. The model (SenseVoice Small, 253 MB) is downloaded the first time, after asking. The sound isn't saved or uploaded.
+
 ### Updates inside Solo
 
 A newer version shows an update button at the right of the title bar, with no notification; its menu sums up the release and offers "Update and Restart", "Install When Solo Quits", the release notes or skipping the version.
@@ -130,7 +134,7 @@ A newer version shows an update button at the right of the title bar, with no no
 - More than twenty agents are recognized with no setup; other programs can be added with `agent_commands`, or report their own status through the [status protocol](docs/agent-status-protocol.md).
 - Terminal tabs: the agent's icon, its session name, a traffic-light status, and a context ring with its percentage; the hover card and the usage bar at the bottom of the terminal show the model, reasoning effort, tokens, turn time, time to first token and output speed.
 - Desktop notifications (with Solo in the background): when an agent needs your input, when a program asks for one, when a long command finishes, and (off by default) when an agent stops; each has its own switch.
-- **Agent board**: a sidebar listing every agent terminal and agent task, with its status, branch, last turn's changes, running time and last message; click one to go to its terminal.
+- **Agent board**: a sidebar listing every agent terminal and agent task, with its status, branch, last turn's changes, running time and last message; click one to go to its terminal. A task's pull request is followed with `gh`: its checks, new comments and whether it can be merged show on the board, you get a notification when something needs you, and what's new can be sent to the agent (automatically, if you like).
 - **Timeline** (Claude Code, Codex): each turn's prompt, the files read and changed, the commands run and the answer.
 - **Sending things to an agent**: in the editor, `Ctrl+Alt+K` sends the selection or the cursor position, and `Ctrl+Alt+Shift+M` sends the file's diagnostics.
 - **IDE tools for agents**: Claude Code and Codex in Solo's terminals can use the language servers Solo already runs: find symbols, go to definition, find references, see diagnostics; read-only, and only in that workspace (`terminal.ide_tools` turns them off).
@@ -172,6 +176,7 @@ A newer version shows an update button at the right of the title bar, with no no
 **Built-in browser**
 
 - Web links in the terminal, Markdown previews and the timeline: local addresses open in Solo by default and the rest in the system browser (`browser.open_links` changes it); `Ctrl+Shift`+click opens a link the other way.
+- **New Web Page** in the editor's **+** menu opens an empty tab with the cursor in the address bar.
 - Toolbar: back and forward, the address bar, desktop/tablet/phone viewports, developer tools, find in page.
 - **Pick**: click page elements to comment on them, numbered on the page; "Send to Agent" pastes them into the agent's prompt (without sending it).
 - **Letting agents use the browser** (`browser.allow_agent_control`, off by default): Claude Code and Codex get Playwright MCP (Node.js needed) to open pages, read them, click and take screenshots in Solo's browser.
@@ -181,7 +186,8 @@ A newer version shows an update button at the right of the title bar, with no no
 - **Agent tasks**: each task gets a branch and a git worktree, with a terminal there running an agent; when done, merge it into the branch it started from, open a pull request or delete it; with uncommitted changes, the agent can be asked to commit them.
 - A task can span several repositories in a workspace.
 - A repository's `.solo/worktrees.json` sets where worktrees go, which ignored files they get a copy of (such as `.env`), the commands to run before and after, and a port for each task.
-- "New Terminal in New Worktree…" in the + menu opens an empty shell, Claude Code or Codex in a new worktree.
+- "New Terminal in New Worktree…" in the + menu opens an empty shell or any installed agent in a new worktree.
+- **Install Agents…** (the + menu, the empty terminal column, the command palette) lists the 11 agents Solo can follow: the installed ones with their versions, and an **Install** button for the rest that fills the install command into a new terminal's input without running it. The + menu lists the installed agents.
 - **`solo-cli agent`**: an agent in a terminal can list the other terminals, send them messages, wait for them to finish, read their answers, or start a new task ([details](docs/agent-cli.md)); the `agent_control` setting limits how far it can go.
 
 **Terminals that keep running**
@@ -200,6 +206,7 @@ A newer version shows an update button at the right of the title bar, with no no
 - The settings page covers the terminal, notifications, language servers and more; settings and data live in Solo's own folders, apart from Zed's.
 - No account, no telemetry; by default Solo only checks for updates.
 - **Asking before downloading**: before a language server, Node.js, Prettier, a debug adapter and the like is first downloaded, Solo asks once, naming where it comes from; you can allow and remember it, skip it for now or point to a local copy (`downloads.mode`).
+- **Voice input**: `Ctrl+Alt+M` or the microphone on the input box; recognized on this computer (`voice_input`), filled in at the cursor or pasted into the program, never sent for you.
 - **Offline mode**: the button at the right of the status bar, or `network.offline`; Solo then only connects to this computer and the local network and installs nothing, while what's already installed keeps working.
 
 **In development**
