@@ -5160,6 +5160,79 @@ mod tests {
         assert_eq!(changes.unrecorded, vec![file(5)]);
     }
 
+    /// SOLO: Rolling back deletes a file the agent created only as the page
+    /// that asked to confirm showed it: if the user changed it since, nothing
+    /// is deleted; and what's deleted can be got back with the rollback's undo.
+    #[gpui::test]
+    async fn test_rolling_back_a_new_file_is_checked_and_undoable(cx: &mut TestAppContext) {
+        crate::tests::init_test(cx).await;
+        cx.executor().allow_parking();
+        let temp = tempfile::tempdir().unwrap();
+        let folder = temp.path().join("big");
+        std::fs::create_dir_all(&folder).unwrap();
+        for name in ["a.txt", "b.txt", "c.txt", "d.txt"] {
+            std::fs::write(folder.join(name), "v0\n").unwrap();
+        }
+        let storage = temp.path().join("storage");
+        const KEY: &str = "t5555555";
+        let originals_directory = originals::directory(&storage, KEY);
+        let terminal_view = display_terminal(cx);
+        let terminal_id = terminal_view.entity_id();
+        let turns = cx.update(|cx| AgentTurns::global(cx));
+        turns.update(cx, |turns, _| {
+            turns.storage_root = Some(storage.clone());
+            turns.max_files_outside_repository = Some(2);
+            turns.terminals.entry(terminal_id).or_default().key = Some(KEY.to_string());
+        });
+        turns.update(cx, |turns, cx| {
+            turns.start_turn(
+                terminal_view.clone(),
+                Some(folder.clone()),
+                None,
+                WeakEntity::new_invalid(),
+                DiagnosticsBefore::default(),
+                cx,
+            )
+        });
+        cx.run_until_parked();
+        keep_original(&originals_directory, &folder.join("new.txt"), "absent");
+        std::fs::write(folder.join("new.txt"), "agent wrote this\n").unwrap();
+        turns.update(cx, |turns, cx| {
+            turns.file_edited(terminal_id, folder.join("new.txt"), cx)
+        });
+        turns.update(cx, |turns, cx| {
+            turns.end_turn(terminal_view.clone(), None, cx)
+        });
+        cx.run_until_parked();
+
+        let turn = turns.read_with(cx, |turns, _| turns.turn(terminal_id, 1).cloned().unwrap());
+        let store = turn.store.clone();
+        let befores = turns.read_with(cx, |turns, _| {
+            turns.rollback_befores(terminal_id, 1, store.store_dir())
+        });
+        let target = store.rollback_tree(&befores).unwrap();
+        // What the confirmation page shows.
+        let (shown, _) = store.snapshot_with_large_files().unwrap();
+        // The user edits the file before confirming: nothing is deleted.
+        std::fs::write(folder.join("new.txt"), "the user's words\n").unwrap();
+        let error = store.restore_if_unchanged(&target, &shown).unwrap_err();
+        assert!(error.downcast_ref::<snapshot::WorkTreeChanged>().is_some());
+        assert_eq!(
+            std::fs::read_to_string(folder.join("new.txt")).unwrap(),
+            "the user's words\n"
+        );
+        // Confirmed again with what's there: it's deleted, and undoing the
+        // rollback brings it back with the user's words.
+        let (shown, _) = store.snapshot_with_large_files().unwrap();
+        let restored = store.restore_if_unchanged(&target, &shown).unwrap();
+        assert!(!folder.join("new.txt").exists());
+        store.restore(&restored.undo).unwrap();
+        assert_eq!(
+            std::fs::read_to_string(folder.join("new.txt")).unwrap(),
+            "the user's words\n"
+        );
+    }
+
     #[test]
     fn test_changed_files_leave_out_removed_directories() {
         let files = BTreeMap::from_iter([
