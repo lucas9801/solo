@@ -46,7 +46,7 @@ use diagnostics::{DiagnosticsBefore, TurnDiagnostics};
 use pending::{PendingFile, RecordedTurn, Rejection, ReviewComment, Unsent, UnrecordedFile};
 pub(crate) use review::AgentTurnReview;
 use snapshot::{
-    ChangedFile, FileChange, LargeFile, SnapshotStore, SnapshotUnavailable, TreeId,
+    ChangedFile, FileChange, LargeFile, RollbackTurns, SnapshotStore, SnapshotUnavailable, TreeId,
     changed_large_files,
 };
 
@@ -1364,11 +1364,22 @@ impl AgentTurns {
         terminal: EntityId,
         number: usize,
         store_dir: &Path,
-    ) -> Vec<(TreeId, TreeId)> {
-        self.turns(terminal)
-            .filter(|turn| turn.number >= number && turn.store.store_dir() == store_dir)
-            .map(|turn| (turn.before.clone(), turn.after.clone()))
-            .collect()
+    ) -> RollbackTurns {
+        let in_store = |turn: &&AgentTurn| turn.store.store_dir() == store_dir;
+        RollbackTurns {
+            turns: self
+                .turns(terminal)
+                .filter(|turn| turn.number >= number)
+                .filter(in_store)
+                .map(|turn| (turn.before.clone(), turn.after.clone()))
+                .collect(),
+            previous_after: self
+                .turns(terminal)
+                .filter(|turn| turn.number < number)
+                .filter(in_store)
+                .last()
+                .map(|turn| turn.after.clone()),
+        }
     }
 
     fn live_trees(&self, store_dir: &Path) -> Vec<TreeId> {
@@ -4485,7 +4496,7 @@ mod tests {
         let befores = turns.read_with(cx, |turns, _| {
             turns.rollback_befores(terminal_id, 1, first.store.store_dir())
         });
-        assert_eq!(befores.len(), 2);
+        assert_eq!(befores.turns.len(), 2);
         let store = first.store;
         let target = store.rollback_tree(&befores).unwrap();
         store.restore(&target).unwrap();
@@ -5125,8 +5136,8 @@ mod tests {
             let in_first = turns.turn(terminal_id, 1).unwrap().store.store_dir().to_path_buf();
             let in_second = turns.turn(terminal_id, 2).unwrap().store.store_dir().to_path_buf();
             assert_ne!(in_first, in_second);
-            assert_eq!(turns.rollback_befores(terminal_id, 1, &in_first).len(), 1);
-            assert_eq!(turns.rollback_befores(terminal_id, 1, &in_second).len(), 1);
+            assert_eq!(turns.rollback_befores(terminal_id, 1, &in_first).turns.len(), 1);
+            assert_eq!(turns.rollback_befores(terminal_id, 1, &in_second).turns.len(), 1);
         });
     }
 

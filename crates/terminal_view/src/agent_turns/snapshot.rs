@@ -280,6 +280,17 @@ pub(crate) struct Restored {
     pub large_files: Vec<String>,
 }
 
+/// SOLO: The snapshots a rollback to before a turn goes by (see
+/// [`SnapshotStore::rollback_tree`]).
+#[derive(Clone, Debug, Default)]
+pub(crate) struct RollbackTurns {
+    /// The first and last snapshots of the turns from that one on, oldest
+    /// first.
+    pub turns: Vec<(TreeId, TreeId)>,
+    /// The last snapshot of the turn before it, in the same store.
+    pub previous_after: Option<TreeId>,
+}
+
 #[derive(Debug)]
 pub(crate) struct SnapshotStore {
     work_tree: PathBuf,
@@ -1460,11 +1471,12 @@ impl SnapshotStore {
     /// files one by one, also the files only later ones have, as they were
     /// when the agent first edited them. Rolling back to it is rolling back
     /// to the first turn.
-    pub(crate) fn rollback_tree(&self, turns: &[(TreeId, TreeId)]) -> Result<TreeId> {
+    pub(crate) fn rollback_tree(&self, rollback: &RollbackTurns) -> Result<TreeId> {
+        let turns = &rollback.turns;
         let Some((first, _)) = turns.first() else {
             return Err(anyhow!("no snapshot to roll back to"));
         };
-        if !self.is_recorded() || turns.len() == 1 {
+        if !self.is_recorded() {
             return Ok(first.clone());
         }
         let mut entries: Vec<(String, String)> = Vec::new();
@@ -1479,11 +1491,27 @@ impl SnapshotStore {
             }
             seen.extend(self.tree_entries(after)?.into_iter().map(|(path, _)| path));
         }
+        // A turn can start before the one before it is recorded, so its first
+        // snapshot lacks what that one changed. Those files aren't new: they
+        // stay as they are now, whatever turns and the user did since.
+        let lock = self.lock()?;
+        if let Some(previous) = &rollback.previous_after {
+            let taken: HashSet<&String> = entries.iter().map(|(path, _)| path).collect();
+            let mut left_alone = Vec::new();
+            for (path, _) in self.tree_entries(previous)? {
+                if !taken.contains(&path) && self.abs_path(&path).is_file() {
+                    left_alone.push(path);
+                }
+            }
+            let files: Vec<PathBuf> = left_alone.iter().map(|path| self.abs_path(path)).collect();
+            let blobs = self.hash_files_locked(&files)?;
+            entries.extend(left_alone.into_iter().zip(blobs));
+        }
         self.set_tracked(
             ROLLBACK_OWNER,
             entries.iter().map(|(path, _)| path.clone()),
         );
-        self.lock()?.write_tree(&entries)
+        lock.write_tree(&entries)
     }
 
     /// SOLO: `path` as a path in the work tree (relative, with `/`), if it's

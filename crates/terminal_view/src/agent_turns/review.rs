@@ -562,7 +562,7 @@ impl AgentTurnReview {
             let before = turn.before.clone();
             let loaded = cx
                 .background_spawn(async move {
-                    let before = if confirming && !befores.is_empty() {
+                    let before = if confirming && !befores.turns.is_empty() {
                         store.rollback_tree(&befores)?
                     } else {
                         before
@@ -2005,7 +2005,7 @@ impl AgentTurnReview {
                 .background_spawn({
                     let store = store.clone();
                     async move {
-                        let target = if befores.is_empty() {
+                        let target = if befores.turns.is_empty() {
                             first_before
                         } else {
                             store.rollback_tree(&befores)?
