@@ -288,8 +288,8 @@ Local projects only.
 **New Terminal in New Worktree…** in the terminal column's **+** menu (and in
 the workspace tab menu) opens the same dialog: give it a name (the branch, `agent/<name>`, shows below it)
 and choose what runs in the terminal: nothing (just a shell), Claude Code or
-Codex (the ones on the `PATH`; `terminal.agent_task_command` picks the
-default). The menu's **Run Workflow…** (alt-shift-t) lists your workflows and
+Codex, or any other agent Solo knows that is installed (found on the `PATH`;
+`terminal.agent_task_command` picks the default). The menu's **Run Workflow…** (alt-shift-t) lists your workflows and
 the project's tasks: a workflow fills a new terminal's input with its first
 `{{argument}}` selected, without running it; a task runs as Spawn Task runs
 it.
@@ -318,6 +318,30 @@ The board in the left dock (`agent board: toggle focus`) lists every terminal
 that runs or ran an agent and every agent task, with its status, branch, last
 turn's changes, running time and last message. Agents that need input come
 first; click one to go to its terminal.
+
+A task with a pull request has one more row: its number and state, which is
+one of *Checking 3/7*, *1 check failed*, *2 new comments* (both are written
+together when both apply), *Ready to merge*, *Merged* or *Closed*. Solo asks
+GitHub for it with `gh` (GitHub's CLI, which has to be installed and logged
+in; without it nothing is checked and nothing is shown; nor is a branch that was
+never pushed) while it runs: every
+minute while checks run, every five minutes otherwise, and not any more once
+the pull request is merged or closed. *Ready to merge* means the checks passed
+(or there are none), no changes are requested and GitHub says it can be
+merged. Clicking the row opens a menu: send the pull request's feedback to the
+agent, open the pull request in the browser, copy its link. The feedback sent
+is only what's new: failed checks (by name and commit) and comments that
+weren't sent to the agent yet, by this menu, by **Send PR Feedback to Agent**
+in the task list, or automatically; it's pasted into the task's agent without
+pressing Enter, and the board shows a **Send to Agent** button on the row while
+there's something new. Which were sent is remembered across restarts.
+
+When a pull request gets a failed check or a new comment, or can be merged, you
+get one desktop notification (not while you're looking at the task's terminal);
+clicking it shows the task's terminal. Two settings under Settings > Terminal >
+Pull Requests: `check_pull_requests` (default `true`; off: `gh` isn't run in
+the background at all) and `auto_send_pr_feedback` (default `false`: paste new
+failed checks and comments into the agent as soon as it's idle).
 
 ### Workspace tabs in the title bar
 Each project folder is a workspace with its own tab in the title bar, holding
@@ -394,11 +418,12 @@ without it, the tab says so and offers the download).
   In**: local addresses (localhost, 127.0.0.1, [::1], *.localhost) in Solo and
   the rest in the system browser by default, or all in Solo, or all in the
   system browser. `ctrl-shift`-click opens a link the other way. A page that
-  is already open is switched to rather than opened again. The command
-  palette's **browser: open browser** opens an empty tab.
+  is already open is switched to rather than opened again. The editor
+  pane's **+** menu (**New Web Page**) and the command palette's
+  **browser: open browser** open an empty tab.
 - **Toolbar**: back, forward, reload (right-click: reload without the cache),
   the address (`5173` and `localhost:5173` both mean
-  `http://localhost:5173/`; only http, https and local HTML files open), the
+  `http://localhost:5173/`; only http, https and local HTML and PDF files open), the
   viewport (desktop, tablet 768 x 1024, phone 390 x 844), **Pick**, and the
   `...` menu: developer tools (`f12`), find in page (`ctrl-f`), open in the
   system browser, copy address.
@@ -510,14 +535,52 @@ typed in an editor at the bottom of the terminal.
   run agents, and sending a command to an AI by mistake costs more than
   typing `#`.
 
+### Voice input
+Press `ctrl-alt-m` (or click the microphone at the right of the input box) and
+say what you want; Solo recognizes it on this computer and fills the text in
+where you were typing. It never presses Enter for you.
+
+- **Tap or hold.** Tap once to start and once to stop, or hold the keys for
+  more than half a second and let go to stop. **Esc** cancels and fills in
+  nothing. While listening, the input shows a red dot, the volume, the time
+  and "Esc to cancel".
+- **Where the text goes.** The bottom input box: at the cursor. A program
+  running in the terminal (an agent): pasted into it, like a paste, so it
+  lands in its input and isn't sent. An editor: at the cursor. If you move
+  the focus meanwhile, the text still goes where you started.
+- **The model** runs on this computer (transcribe.cpp, MIT) and is downloaded
+  the first time, after asking: SenseVoice Small (253 MB, Chinese, English,
+  Japanese, Korean, Cantonese; the default), Whisper large-v3-turbo (886 MB)
+  or Whisper tiny (46 MB), from `huggingface.co`, checked against a pinned
+  SHA-256. It is kept in Solo's data folder (`voice_models`), and Settings >
+  Voice Input can delete it. Offline mode, or downloads set to "never",
+  stop the download. The model leaves memory five minutes after its last use.
+- **Credits.** SenseVoice Small is a model of Alibaba's FunASR project (FunASR
+  Model Open Source License 1.1); Whisper models are OpenAI's (MIT, Apache-2.0);
+  the GGUF files are handy-computer's conversions; the engine is transcribe.cpp
+  (MIT). Solo downloads them from their publisher when you ask and doesn't
+  redistribute them.
+- **Microphone.** The system default, or the one chosen in Settings >
+  Voice Input (`voice_input.microphone`). Without a microphone, or when Windows hasn't let
+  desktop apps use it, Solo says so and opens Windows' microphone settings on
+  request. The sound is only held in memory while you speak; it isn't saved or
+  uploaded, and what was recognized isn't logged.
+- Turn it off with `"voice_input": {"enabled": false}`; choose the model with
+  `voice_input.model` (`sense_voice_small`, `whisper_large_v3_turbo`,
+  `whisper_tiny`). To change the shortcut, click it in Settings > Voice Input and press
+  the new keys (it is written to your keymap), or bind
+  `voice_input::ToggleVoiceInput` there; holding to talk works with any key.
+
 ### Also
 - Closing a terminal or a window while an agent runs asks first
   (`terminal.confirm_close`, `"agents"` by default).
 - After a restart, a terminal that was running an agent and couldn't be kept
   offers to continue its session (for example `claude --continue`).
 - Closing the last terminal keeps the terminal column open, with buttons for a
-  new terminal (Ctrl+Shift+`), one running Claude Code or Codex (whichever is
-  on the `PATH`) and the file finder. With the column hidden (Ctrl+`) and no
+  new terminal (Ctrl+Shift+`), one for each of the first four agents installed
+  (in the order Claude Code, Codex, Gemini CLI, Copilot CLI, OpenCode, Qwen
+  Code, then Pi, oh-my-pi, Kilo Code CLI, Kimi Code CLI and MastraCode; "No
+  agents found" when none is), **Install Agents…** and the file finder. With the column hidden (Ctrl+`) and no
   files open, the editor area shows the same shortcuts.
 - The button at the right end of the terminal column's tab bar hides the
   column (Ctrl+J); its terminals and agents keep running. The terminal icon
@@ -608,6 +671,26 @@ if it isn't running yet.
   restart keeps the old address; open a new terminal to get the tools again.
 - To turn them off: `"terminal": {"ide_tools": false}` (new terminals don't
   get them, and older ones are refused).
+
+### Finding and installing agents
+Solo looks for the agents it can follow (the table in section 7) on the
+`PATH`, in the background, and reads each one's version with `--version` (a
+version that takes more than 2 seconds stays blank). The terminal column's
+**+** menu lists the installed ones with their logos, after **New Terminal**;
+a click opens a terminal running that agent. In a remote project no agents are
+listed.
+
+**Install Agents…** (the **+** menu, the empty terminal column, or **terminal
+panel: install agents** in the command palette) opens a window with the six
+common agents (**More** shows the other five): an installed one shows its
+version and **New Terminal**; one that isn't shows **Install**, which opens a
+terminal titled "Install <name>" with the agent's install command in its
+input and "Press Enter to run" below it. Solo does not run it for you. Agents
+installed with npm say "Install Node.js first" when npm isn't found, with a
+button to Node.js's download page. When a command you started in that
+terminal finishes, Solo looks again; **Check Again** does it any time. Both
+read the `PATH` from the registry first, because an installer changes it
+where the running Solo can't see.
 
 ## 7. Supported agents
 
@@ -769,6 +852,7 @@ collaboration and Zed's own auto-update are off or hidden.
   releases, the npm registry, `proxy.golang.org`, PyPI), `nodejs.org` if no
   suitable Node.js is installed, Prettier on a file's first format, debug
   adapters on the first debug session, GitHub Copilot's server;
+- the recognition model of voice input, after asking: `huggingface.co` and its download servers (no sound or text is sent);
 - AI providers you set up yourself (Anthropic, OpenAI, Ollama, ...);
 - avatars in git blame and commit details: `avatars.githubusercontent.com` and
   the GitHub API;
@@ -834,10 +918,16 @@ those entries stay hidden, and using one says it isn't available yet. `ssh`
 and `wsl` in the terminal work as usual. To try it, set the environment
 variable `SOLO_REMOTE_DEVELOPMENT=1` and start Solo again: connecting then
 downloads the remote server of your Solo version from Solo's GitHub release
-(`github.com`, checked against the SHA-256 GitHub reports), uploads it to the
+(`github.com`, checked against the SHA-256 GitHub reports; like other
+downloads it follows offline mode and `downloads.mode`, so it asks first
+unless you allowed `remote-server`), uploads it to the
 remote host, which runs it from `~/.solo_server`, and keeps its data in
 `~/.local/share/solo`, apart from Zed's. Zed's servers are never contacted.
-Remote macOS and Windows hosts aren't supported.
+Remote macOS and Windows hosts aren't supported. Solo's own features are
+written for local projects: in a remote project, expect no command blocks,
+agent status hooks or built-in browser integration in its terminals, terminals
+that don't outlive the window, and agent tasks that say they only work in local
+projects. Opening a localhost link from a remote project says that it opens the port on this computer, not on the remote machine (not for WSL, which forwards its ports to this computer). This hasn't been tested on real hosts yet.
 
 ## 10. Troubleshooting
 
@@ -938,6 +1028,14 @@ Solo's own settings, under `"terminal"`:
 
 These notifications only show while Solo is in the background. All four are
 also in Settings > Terminal > Notifications.
+
+The pull requests of agent tasks (see the agent board above), in Settings >
+Terminal > Pull Requests:
+
+| Key | Default | What it does |
+| --- | --- | --- |
+| `check_pull_requests` | `true` | check agent tasks' pull requests with `gh` and show them on the agent board; notify about failed checks, new comments and when one can be merged (not while you're looking at the task's terminal, in the background or not) |
+| `auto_send_pr_feedback` | `false` | paste new failed checks and comments of a task's pull request into its agent when the agent is idle |
 
 Outside `"terminal"`: `"ui_language"` (`"system"`, `"en"` or `"zh"`; the
 environment variable `SOLO_LANGUAGE` overrides it), `"auto_update"`,
