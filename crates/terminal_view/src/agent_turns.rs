@@ -1375,9 +1375,7 @@ impl AgentTurns {
                 .collect(),
             previous_after: self
                 .turns(terminal)
-                .filter(|turn| turn.number < number)
-                .filter(in_store)
-                .last()
+                .rfind(|turn| turn.number < number && in_store(&turn))
                 .map(|turn| turn.after.clone()),
         }
     }
@@ -4775,7 +4773,7 @@ mod tests {
             .into_iter()
             .map(|note| note.path)
             .collect();
-        assert_eq!(left, vec![file.clone()]);
+        assert_eq!(left, vec![file]);
         // Every unread note goes with a restart.
         originals::forget_unread(&directory);
         assert!(originals::read(&directory).is_empty());
@@ -5217,7 +5215,7 @@ mod tests {
         cx.run_until_parked();
 
         let turn = turns.read_with(cx, |turns, _| turns.turn(terminal_id, 1).cloned().unwrap());
-        let store = turn.store.clone();
+        let store = turn.store;
         let befores = turns.read_with(cx, |turns, _| {
             turns.rollback_befores(terminal_id, 1, store.store_dir())
         });
