@@ -1972,6 +1972,15 @@ impl AgentTurnReview {
         vec![editor::Anchor::Min..editor::Anchor::Max]
     }
 
+    /// SOLO: The confirmation page couldn't work out what rolling back would
+    /// discard (the turns can't be rolled back together, say): there's
+    /// nothing to confirm, only the reason in the status.
+    fn rollback_refused(&self) -> bool {
+        matches!(self.mode, Mode::ConfirmRollback(_))
+            && !self.loading
+            && self.confirmed_tree.is_none()
+    }
+
     fn confirm_rollback(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         let Mode::ConfirmRollback(number) = self.mode else {
             return;
@@ -2908,7 +2917,15 @@ impl AgentTurnReview {
                 }
                 Mode::ConfirmRollback(number) => {
                     let count = self.files.len() + self.skipped_files;
-                    let title = if is_chinese() {
+                    let refused = self.rollback_refused();
+                    let title = if refused {
+                        // SOLO: nothing to confirm: only why.
+                        if is_chinese() {
+                            format!("无法回滚到第 {number} 轮开始之前")
+                        } else {
+                            format!("Can't roll back to before turn {number}")
+                        }
+                    } else if is_chinese() {
                         format!("回滚到第 {number} 轮开始之前，将丢弃下面 {count} 个文件的改动")
                     } else {
                         format!(
@@ -2924,14 +2941,16 @@ impl AgentTurnReview {
                                 }),
                             ),
                         )
-                        .child(
-                            Button::new("confirm-rollback", tr("Roll Back", "回滚"))
-                                .style(ButtonStyle::Tinted(ui::TintColor::Error))
-                                .disabled(self.loading)
-                                .on_click(cx.listener(|this, _, window, cx| {
-                                    this.confirm_rollback(window, cx)
-                                })),
-                        )
+                        .when(!refused, |actions| {
+                            actions.child(
+                                Button::new("confirm-rollback", tr("Roll Back", "回滚"))
+                                    .style(ButtonStyle::Tinted(ui::TintColor::Error))
+                                    .disabled(self.loading)
+                                    .on_click(cx.listener(|this, _, window, cx| {
+                                        this.confirm_rollback(window, cx)
+                                    })),
+                            )
+                        })
                         .into_any_element();
                     (title, None, false, actions)
                 }
@@ -4127,7 +4146,10 @@ impl Render for AgentTurnReview {
             .child(if empty {
                 let message = if self.loading {
                     tr("Loading…", "正在加载…")
-                } else if matches!(self.mode, Mode::RolledBack { .. }) || any_unrecorded {
+                } else if matches!(self.mode, Mode::RolledBack { .. })
+                    || any_unrecorded
+                    || self.rollback_refused()
+                {
                     ""
                 } else if any_locked {
                     tr(
@@ -5618,6 +5640,7 @@ mod tests {
             assert!(status.starts_with(expected), "{status}");
             assert!(review.confirmed_tree.is_none());
         });
+        review.read_with(test.cx, |review, _| assert!(review.rollback_refused()));
         // Confirming says it again, and changes nothing on disk.
         review.update_in(test.cx, |review, window, cx| {
             review.status = None;
