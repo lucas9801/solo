@@ -43,7 +43,7 @@ use super::pending::{
 };
 use super::snapshot::{
     ChangedFile, FileChange, MAX_UNTRACKED_FILE_BYTES, PartlyRestored, SnapshotStore, TreeId,
-    TreePin, WorkTreeChanged, changed_large_files, linked_ancestor,
+    MixedRollback, TreePin, WorkTreeChanged, changed_large_files, linked_ancestor,
 };
 use super::{AgentTurn, AgentTurns, locked_files};
 use crate::TerminalView;
@@ -600,7 +600,7 @@ impl AgentTurnReview {
                 Err(error) => {
                     this.update(cx, |this, cx| {
                         this.loading = false;
-                        this.status = Some(format!("{error:#}").into());
+                        this.status = Some(refusal_message(&error));
                         cx.notify();
                     })
                     .ok();
@@ -1977,10 +1977,32 @@ impl AgentTurnReview {
             return;
         };
         let Some(turn) = self.turn(number, cx) else {
+            self.status = Some(tr("This turn is no longer available.", "这一轮已不可用。").into());
+            cx.notify();
             return;
         };
-        // SOLO: only what the page shows: not before it's loaded.
+        // SOLO: only what the page shows: not before it's loaded. Said, not
+        // silently ignored: the page has no list of changes to confirm when
+        // it couldn't work out what rolling back would do.
         let Some(shown) = self.confirmed_tree.clone() else {
+            if self.loading {
+                self.status = Some(
+                    tr(
+                        "Nothing was rolled back yet: the page is still working out what rolling back would discard.",
+                        "还没有回滚：页面还在计算回滚会丢弃哪些改动。",
+                    )
+                    .into(),
+                );
+            } else if self.status.is_none() {
+                self.status = Some(
+                    tr(
+                        "Nothing was rolled back: the page couldn't work out what rolling back would discard.",
+                        "没有回滚：页面无法确定回滚会丢弃哪些改动。",
+                    )
+                    .into(),
+                );
+            }
+            cx.notify();
             return;
         };
         let store = turn.store.clone();
@@ -2088,8 +2110,7 @@ impl AgentTurnReview {
                     );
                 }
                 Err(error) => {
-                    this.status =
-                        Some(format!("{}: {error:#}", tr("Rollback failed", "回滚失败")).into());
+                    this.status = Some(refusal_message(&error));
                     cx.notify();
                 }
             })
@@ -3650,6 +3671,29 @@ fn diagnostics_message(diagnostics: &[TurnDiagnostic], directory: &std::path::Pa
 
 /// The text files among `changed`, with their contents before `before` and
 /// in `after`; and how many weren't text.
+/// SOLO: Why nothing was rolled back, for the page: in the UI's language.
+fn refusal_message(error: &anyhow::Error) -> SharedString {
+    if error.downcast_ref::<MixedRollback>().is_some() {
+        tr(
+            "Nothing was rolled back: these turns were recorded in different ways (the folder was too big to snapshot for some), so they can't be rolled back together. Roll back the turns one at a time.",
+            "没有回滚：这些轮的记录方式不同（有的轮文件夹太大无法整体快照），不能一起回滚。请逐轮回滚。",
+        )
+        .into()
+    } else if error.downcast_ref::<WorkTreeChanged>().is_some() {
+        tr(
+            "Files changed since this page was shown, so nothing was rolled back. Check the changes below and confirm again.",
+            "这个页面显示之后又有文件改动，所以没有回滚。请检查下面的改动后再确认。",
+        )
+        .into()
+    } else {
+        format!(
+            "{}: {error:#}",
+            tr("Nothing was rolled back. Rollback failed", "没有回滚。回滚失败")
+        )
+        .into()
+    }
+}
+
 fn load_bases(
     store: &SnapshotStore,
     before: &str,
@@ -5542,6 +5586,51 @@ mod tests {
         assert_eq!(
             test.fs.load(&test.repository.join("a.txt")).await.unwrap(),
             ten_lines(&[(2, "TWO")])
+        );
+    }
+
+    /// SOLO: A rollback that's refused says why on the page, and the button
+    /// doesn't just do nothing: turns recorded in different ways can't be
+    /// rolled back together.
+    #[gpui::test]
+    async fn test_a_refused_rollback_says_why(cx: &mut TestAppContext) {
+        let mut test = mirrored(cx, &[("a.txt", "before\n")]).await;
+        test.start_turn();
+        test.write("a.txt", "one\n").await;
+        test.end_turn();
+        test.start_turn();
+        test.write("a.txt", "two\n").await;
+        test.end_turn();
+        let terminal_id = test.terminal_view.entity_id();
+        // The first turn was recorded file by file, the second as a whole.
+        test.turns.update(test.cx, |turns, _| {
+            let terminal = turns.terminals.get_mut(&terminal_id).unwrap();
+            terminal.turns.front_mut().unwrap().recorded = true;
+        });
+        let review = test.open_review();
+        review.update_in(test.cx, |review, window, cx| {
+            review.set_mode(Mode::ConfirmRollback(1), window, cx)
+        });
+        test.cx.run_until_parked();
+        let expected = "Nothing was rolled back: these turns were recorded in different ways";
+        review.read_with(test.cx, |review, _| {
+            let status = review.status.clone().unwrap_or_default();
+            assert!(status.starts_with(expected), "{status}");
+            assert!(review.confirmed_tree.is_none());
+        });
+        // Confirming says it again, and changes nothing on disk.
+        review.update_in(test.cx, |review, window, cx| {
+            review.status = None;
+            review.confirm_rollback(window, cx)
+        });
+        test.cx.run_until_parked();
+        review.read_with(test.cx, |review, _| {
+            let status = review.status.clone().unwrap_or_default();
+            assert!(status.starts_with("Nothing was rolled back"), "{status}");
+        });
+        assert_eq!(
+            std::fs::read_to_string(test.repository.join("a.txt")).unwrap(),
+            "two\n"
         );
     }
 
