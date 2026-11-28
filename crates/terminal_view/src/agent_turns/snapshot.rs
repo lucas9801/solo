@@ -148,9 +148,12 @@ struct StoreState {
     /// The order those were remembered in, oldest first: the oldest go when
     /// there are too many.
     rollback_order: std::collections::VecDeque<TreeId>,
-    /// SOLO: The files a snapshot of named files couldn't read (locked, say):
-    /// left out of it, for the turn to list by name.
-    unreadable: HashMap<TreeId, Vec<String>>,
+    /// SOLO: The files a terminal's turns still ending have registered (see
+    /// [`SnapshotStore::mark_ending`]): the next turn's start keeps them.
+    ending: HashMap<u64, BTreeSet<String>>,
+    /// SOLO: Terminals that are gone: nothing is registered for them again
+    /// (a turn of theirs can still be ending).
+    released: HashSet<u64>,
     /// Trees of files recorded one by one whose files were forgotten for
     /// being too many: a rollback to one is refused, not compared with the
     /// whole folder.
@@ -430,10 +433,56 @@ impl SnapshotStore {
         self.recorded_for_turn.store(false, Ordering::SeqCst);
     }
 
-    /// SOLO: Stops snapshotting for `owner` (a terminal that's gone).
+    /// SOLO: Stops snapshotting for `owner` (a terminal that's gone), and
+    /// registers nothing for it again: a turn of its that's still ending
+    /// would.
     pub(crate) fn forget_tracked(&self, owner: u64) {
         with_state(&self.store_dir, |state| {
             state.tracked.remove(&owner);
+            state.ending.remove(&owner);
+            state.released.insert(owner);
+        });
+    }
+
+    /// SOLO: What a turn starts snapshotting: the files with pending changes,
+    /// and those turns of `owner` still ending have registered, whose
+    /// pending changes aren't there yet. Not more: the files of turns that
+    /// are done and not pending go.
+    pub(crate) fn start_tracking(&self, owner: u64, pending: impl IntoIterator<Item = String>) {
+        with_state(&self.store_dir, |state| {
+            if state.released.contains(&owner) {
+                return;
+            }
+            let mut paths: BTreeSet<String> = pending.into_iter().collect();
+            if let Some(ending) = state.ending.get(&owner) {
+                paths.extend(ending.iter().cloned());
+            }
+            state.tracked.insert(owner, paths);
+        });
+    }
+
+    /// SOLO: A turn of `owner` registered these files and is still ending:
+    /// the next turn's start keeps them (see [`Self::start_tracking`]) until
+    /// [`Self::finish_ending`].
+    pub(crate) fn mark_ending(&self, owner: u64, paths: impl IntoIterator<Item = String>) {
+        with_state(&self.store_dir, |state| {
+            if state.released.contains(&owner) {
+                return;
+            }
+            let paths: Vec<String> = paths.into_iter().collect();
+            state
+                .tracked
+                .entry(owner)
+                .or_default()
+                .extend(paths.iter().cloned());
+            state.ending.entry(owner).or_default().extend(paths);
+        });
+    }
+
+    /// SOLO: The end of `owner`'s turn is done (recorded, or given up).
+    pub(crate) fn finish_ending(&self, owner: u64) {
+        with_state(&self.store_dir, |state| {
+            state.ending.remove(&owner);
         });
     }
 
@@ -474,14 +523,18 @@ impl SnapshotStore {
     /// (a terminal) has snapshotted, in place of the ones it had.
     pub(crate) fn set_tracked(&self, owner: u64, paths: impl IntoIterator<Item = String>) {
         with_state(&self.store_dir, |state| {
-            state.tracked.insert(owner, paths.into_iter().collect());
+            if !state.released.contains(&owner) {
+                state.tracked.insert(owner, paths.into_iter().collect());
+            }
         });
     }
 
     /// SOLO: [`Self::set_tracked`], adding to the files `owner` has.
     pub(crate) fn track(&self, owner: u64, paths: impl IntoIterator<Item = String>) {
         with_state(&self.store_dir, |state| {
-            state.tracked.entry(owner).or_default().extend(paths);
+            if !state.released.contains(&owner) {
+                state.tracked.entry(owner).or_default().extend(paths);
+            }
         });
     }
 
@@ -795,27 +848,17 @@ impl SnapshotStore {
         if let Err(error) = std::fs::write(self.store_dir.join(LAST_USED_FILE), b"") {
             log::warn!("failed to mark {:?} as used: {error}", self.store_dir);
         }
-        let mut unreadable = Vec::new();
         let (tree, large_files) = match mode {
-            SnapshotMode::Files(paths) => {
-                let (tree, large_files, skipped) = self.write_tracked_snapshot(paths)?;
-                unreadable = skipped;
-                (tree, large_files)
-            }
+            SnapshotMode::Files(paths) => self.write_tracked_snapshot(paths)?,
             SnapshotMode::Whole => self.snapshot_and_retry()?,
             SnapshotMode::Auto if self.is_recorded() => {
-                let (tree, large_files, skipped) = self.write_tracked_snapshot(self.tracked())?;
-                unreadable = skipped;
-                (tree, large_files)
+                self.write_tracked_snapshot(self.tracked())?
             }
             SnapshotMode::Auto => self.snapshot_and_retry()?,
         };
         // SOLO: remembered for rolling back, and kept until the next
         // collection at least (G51).
         let trees = with_state(&self.store_dir, |state| {
-            if !unreadable.is_empty() {
-                state.unreadable.insert(tree.clone(), unreadable.clone());
-            }
             if !large_files.is_empty() {
                 let known = state.large_files.entry(tree.clone()).or_default();
                 for file in &large_files {
@@ -1555,20 +1598,7 @@ impl SnapshotStore {
     /// records files one by one. A file over the size snapshots take isn't in
     /// it, but listed, so a rollback leaves it alone. The store's locks are
     /// held.
-    /// SOLO: The files `tree`'s snapshot couldn't read, which it left out.
-    pub(crate) fn take_unreadable(&self, tree: &str) -> Vec<String> {
-        with_state(&self.store_dir, |state| {
-            state.unreadable.remove(tree).unwrap_or_default()
-        })
-    }
-
-    /// The tree of the named files, the large ones apart, and those that
-    /// couldn't be read (one locked file doesn't fail the snapshot).
-    fn write_tracked_snapshot(
-        &self,
-        tracked: Vec<String>,
-    ) -> Result<(TreeId, Vec<LargeFile>, Vec<String>)> {
-        let mut unreadable = Vec::new();
+    fn write_tracked_snapshot(&self, tracked: Vec<String>) -> Result<(TreeId, Vec<LargeFile>)> {
         let mut paths = Vec::new();
         let mut files = Vec::new();
         let mut large_files = Vec::new();
@@ -1590,34 +1620,19 @@ impl SnapshotStore {
                 }
                 Ok(_) => continue,
                 Err(error) if error.kind() == std::io::ErrorKind::NotFound => continue,
+                // A file that can't be read fails the snapshot as a whole: a
+                // tree without it would say it isn't there.
                 Err(error) => {
-                    log::warn!("can't read {abs_path:?} for a snapshot: {error}");
-                    unreadable.push(path);
-                    continue;
+                    return Err(error).with_context(|| format!("reading {abs_path:?}"));
                 }
             }
             paths.push(path);
             files.push(abs_path);
         }
         large_files.sort_by(|a, b| a.path.cmp(&b.path));
-        let mut entries: Vec<(String, String)> = Vec::new();
-        match self.hash_files_locked(&files) {
-            Ok(blobs) => entries.extend(paths.into_iter().zip(blobs)),
-            // One of them can't be read: the others still are.
-            Err(error) => {
-                log::warn!("hashing the files of a snapshot failed, one by one: {error:#}");
-                for (path, file) in paths.into_iter().zip(files) {
-                    match self.hash_files_locked(std::slice::from_ref(&file)) {
-                        Ok(blobs) => {
-                            entries.extend(blobs.into_iter().map(|blob| (path.clone(), blob)))
-                        }
-                        Err(_) => unreadable.push(path),
-                    }
-                }
-            }
-        }
-        unreadable.sort();
-        Ok((self.write_tree_locked(&entries)?, large_files, unreadable))
+        let blobs = self.hash_files_locked(&files)?;
+        let entries: Vec<(String, String)> = paths.into_iter().zip(blobs).collect();
+        Ok((self.write_tree_locked(&entries)?, large_files))
     }
 
     /// SOLO: Stores the files at `abs_paths` as blobs, byte for byte: the
@@ -3679,7 +3694,6 @@ mod tests {
             &Default::default(),
             &[],
             &[],
-            0,
         )
         .unwrap();
         // Kept through a collection, and read back.
@@ -3692,33 +3706,52 @@ mod tests {
 
     /// SOLO: Recording many pending files, as quitting with many terminals
     /// does: how long it takes (G59).
-    /// A file that can't be read (locked by another program) is left out of
-    /// a snapshot of named files and named, instead of failing the snapshot.
+    /// A file that can't be read (locked by another program) fails the
+    /// snapshot as a whole: a tree without it would say it isn't there.
     #[cfg(windows)]
     #[test]
-    fn test_a_locked_file_is_left_out_of_a_snapshot() {
+    fn test_a_locked_file_fails_the_snapshot() {
         use std::os::windows::fs::OpenOptionsExt;
         let (_temp, repository, storage) = repository();
         std::fs::write(repository.join("locked.txt"), "x\n").unwrap();
         std::fs::write(repository.join("free.txt"), "y\n").unwrap();
         let store = SnapshotStore::open(&repository, &storage).unwrap();
-        let _lock = std::fs::OpenOptions::new()
+        let lock = std::fs::OpenOptions::new()
             .read(true)
             .write(true)
             .share_mode(0)
             .open(repository.join("locked.txt"))
             .unwrap();
-        let (tree, _) = store
-            .snapshot_files(vec!["locked.txt".to_string(), "free.txt".to_string()])
-            .unwrap();
-        let entries: Vec<String> = store
-            .tree_entries(&tree)
-            .unwrap()
-            .into_iter()
-            .map(|(path, _)| path)
-            .collect();
-        assert_eq!(entries, vec!["free.txt".to_string()]);
-        assert_eq!(store.take_unreadable(&tree), vec!["locked.txt".to_string()]);
+        let paths = vec!["locked.txt".to_string(), "free.txt".to_string()];
+        assert!(store.snapshot_files(paths.clone()).is_err());
+        drop(lock);
+        let (tree, _) = store.snapshot_files(paths).unwrap();
+        assert_eq!(store.tree_entries(&tree).unwrap().len(), 2);
+    }
+
+    /// What a turn starts snapshotting includes the files turns of the
+    /// terminal still ending have registered, and nothing a done turn did;
+    /// nothing is registered for a terminal that's gone.
+    #[test]
+    fn test_a_start_keeps_the_files_of_turns_still_ending() {
+        let (_temp, repository, storage) = repository();
+        let store = SnapshotStore::open(&repository, &storage).unwrap();
+        store.set_tracked(7, ["old.txt".to_string()]);
+        store.mark_ending(7, ["a.txt".to_string()]);
+        store.start_tracking(7, ["pending.txt".to_string()]);
+        assert_eq!(
+            store.tracked_of(7),
+            vec!["a.txt".to_string(), "pending.txt".to_string()]
+        );
+        // Once it's done, the next start drops what isn't pending.
+        store.finish_ending(7);
+        store.start_tracking(7, ["pending.txt".to_string()]);
+        assert_eq!(store.tracked_of(7), vec!["pending.txt".to_string()]);
+        // A terminal that's gone: a turn of its still ending registers nothing.
+        store.forget_tracked(7);
+        store.mark_ending(7, ["late.txt".to_string()]);
+        store.track(7, ["late.txt".to_string()]);
+        assert!(store.tracked_of(7).is_empty());
     }
 
     /// A rollback to a tree recorded file by file whose files were forgotten
@@ -3813,7 +3846,6 @@ mod tests {
                 &Default::default(),
                 &[],
                 &[],
-                0,
             )
             .unwrap();
         }

@@ -204,6 +204,9 @@ pub(crate) struct AgentTurnReview {
     /// SOLO: The files rolling back leaves alone because another terminal's
     /// agent has them too (the confirmation lists them).
     other_terminal_files: Vec<String>,
+    /// SOLO: Undoing the rollback was refused (the files it covered aren't
+    /// remembered): there's no button for it.
+    undo_refused: bool,
     /// SOLO: Large untracked files that changed, which no snapshot has: not
     /// shown, and not rolled back (G51).
     large_files: Vec<String>,
@@ -420,6 +423,7 @@ impl AgentTurnReview {
             files: Vec::new(),
             skipped_files: 0,
             other_terminal_files: Vec::new(),
+            undo_refused: false,
             large_files: Vec::new(),
             mode: Mode::Pending,
             loading: false,
@@ -475,6 +479,9 @@ impl AgentTurnReview {
         self.mode = mode;
         self.status = None;
         self.show_history = false;
+        if matches!(self.mode, Mode::RolledBack { .. }) {
+            self.undo_refused = false;
+        }
         if reset {
             self.set_files(Vec::new(), 0, cx);
             self.shown = None;
@@ -2185,6 +2192,7 @@ impl AgentTurnReview {
                             )
                         )
                     } else if error.downcast_ref::<RollbackForgotten>().is_some() {
+                        this.undo_refused = true;
                         refusal_undo_message()
                     } else {
                         format!("{}: {error:#}", tr("Undo failed", "撤销失败"))
@@ -2987,12 +2995,14 @@ impl AgentTurnReview {
                     };
                     let actions = h_flex()
                         .gap_1()
-                        .child(
-                            Button::new("undo-rollback", tr("Undo Rollback", "撤销回滚"))
-                                .on_click(cx.listener(|this, _, window, cx| {
-                                    this.undo_rollback(window, cx)
-                                })),
-                        )
+                        .when(!self.undo_refused, |actions| {
+                            actions.child(
+                                Button::new("undo-rollback", tr("Undo Rollback", "撤销回滚"))
+                                    .on_click(cx.listener(|this, _, window, cx| {
+                                        this.undo_rollback(window, cx)
+                                    })),
+                            )
+                        })
                         .child(
                             Button::new("back-to-pending", tr("Back to Pending", "返回待审"))
                                 .on_click(cx.listener(|this, _, window, cx| {
@@ -3331,17 +3341,17 @@ impl AgentTurnReview {
         }
         // Only the first rows are built: this is rendered every frame.
         let (shown, more) = unrecorded_rows_shown(entries.len());
-        // With those dropped for being too many.
-        let more = more + changes.unrecorded_dropped;
+        // At the cap of the list, there are more files than it has.
+        let capped = if rolling_back {
+            changes.unrecorded_history.len() >= super::MAX_UNRECORDED_HISTORY
+        } else {
+            changes.unrecorded.len() >= super::MAX_UNRECORDED
+        };
         entries.truncate(shown);
         let workspace = self.terminal_view.upgrade()?.read(cx).workspace.clone();
         let colors = cx.theme().colors();
         let more_row = (more > 0).then(|| {
-            let text = if is_chinese() {
-                format!("另外还有 {more} 个文件")
-            } else {
-                format!("and {more} more files")
-            };
+            let text = unrecorded_more_text(more, capped);
             h_flex()
                 .w_full()
                 .h(rems_from_px(32_f32))
@@ -3742,6 +3752,16 @@ fn refusal_undo_message() -> String {
         "无法再撤销这次回滚：Solo 已不记得它涉及哪些文件（之后打开过太多次回滚）。没有改动任何文件。",
     )
     .to_string()
+}
+
+/// SOLO: The line after the rows of files listed by name, for the rest.
+fn unrecorded_more_text(more: usize, capped: bool) -> String {
+    match (is_chinese(), capped) {
+        (true, false) => format!("另外还有 {more} 个文件"),
+        (true, true) => format!("另外至少还有 {more} 个文件（列表有上限）"),
+        (false, false) => format!("and {more} more files"),
+        (false, true) => format!("and at least {more} more files (the list is capped)"),
+    }
 }
 
 /// SOLO: How many rows of files listed by name the page builds.
@@ -5692,6 +5712,13 @@ mod tests {
 
     /// SOLO: The files listed by name are built a screenful at a time, with
     /// a line for the rest.
+    #[test]
+    fn test_the_more_line_says_when_the_list_is_capped() {
+        assert_eq!(unrecorded_more_text(7, false), "and 7 more files");
+        assert!(unrecorded_more_text(7, true).starts_with("and at least 7 more files"));
+    }
+
+    /// SOLO: As above.
     #[test]
     fn test_unrecorded_rows_are_capped() {
         assert_eq!(unrecorded_rows_shown(3), (3, 0));

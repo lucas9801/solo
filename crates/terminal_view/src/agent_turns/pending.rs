@@ -554,9 +554,6 @@ pub(crate) struct Record {
     /// turn leaves alone, however the list above has been cleared since.
     #[serde(default)]
     pub unrecorded_history: Vec<UnrecordedFile>,
-    /// SOLO: How many files listed by name were dropped for being too many.
-    #[serde(default)]
-    pub unrecorded_dropped: usize,
 }
 
 /// SOLO: A file the agent changed that nothing was kept of from before the
@@ -607,7 +604,6 @@ pub(crate) fn save(
     unsent: &Unsent,
     unrecorded: &[UnrecordedFile],
     unrecorded_history: &[UnrecordedFile],
-    unrecorded_dropped: usize,
 ) -> Result<Vec<TreeId>> {
     // A file's blob that's gone (collected before a record named it) is
     // stored again from the file, if it's still as it was.
@@ -721,7 +717,6 @@ pub(crate) fn save(
         recorded_by_file: store.is_recorded(),
         unrecorded: unrecorded.to_vec(),
         unrecorded_history: unrecorded_history.to_vec(),
-        unrecorded_dropped,
     };
     lock.write_record(key, &serde_json::to_vec(&record)?)?;
     let binary: Vec<String> = entries
