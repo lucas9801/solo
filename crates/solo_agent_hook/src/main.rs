@@ -609,23 +609,35 @@ fn enabled_folders(
 /// and ask the disk.
 fn path_parts(path: &std::path::Path) -> Vec<String> {
     let text = path.to_string_lossy();
-    if !cfg!(windows) {
-        return text
-            .split('/')
+    let parts: Vec<String> = if !cfg!(windows) {
+        text.split('/')
             .filter(|part| !part.is_empty())
             .map(str::to_string)
-            .collect();
+            .collect()
+    } else {
+        let mut text = text.replace('/', "\\").to_lowercase();
+        if let Some(unc) = text.strip_prefix("\\\\?\\unc\\") {
+            text = format!("\\\\{unc}");
+        } else if let Some(plain) = text.strip_prefix("\\\\?\\") {
+            text = plain.to_string();
+        }
+        text.split('\\')
+            .filter(|part| !part.is_empty())
+            .map(str::to_string)
+            .collect()
+    };
+    // `.` and `..` are resolved by their text, not the disk's links.
+    let mut resolved: Vec<String> = Vec::new();
+    for part in parts {
+        match part.as_str() {
+            "." => {}
+            ".." => {
+                resolved.pop();
+            }
+            _ => resolved.push(part),
+        }
     }
-    let mut text = text.replace('/', "\\").to_lowercase();
-    if let Some(unc) = text.strip_prefix("\\\\?\\unc\\") {
-        text = format!("\\\\{unc}");
-    } else if let Some(plain) = text.strip_prefix("\\\\?\\") {
-        text = plain.to_string();
-    }
-    text.split('\\')
-        .filter(|part| !part.is_empty())
-        .map(str::to_string)
-        .collect()
+    resolved
 }
 
 /// SOLO: Whether `path` is `root` or below it, by whole parts (`Engine2` is
@@ -668,16 +680,26 @@ fn log_failure(directory: &std::path::Path, message: &str) {
 /// SOLO: The name the original of `path` is kept under: FNV-1a of the path
 /// (lowercase on Windows, whose paths are case-insensitive).
 fn original_name(path: &std::path::Path) -> String {
-    let text = path.to_string_lossy();
-    let text = if cfg!(windows) {
-        text.to_lowercase().replace('/', "\\")
-    } else {
-        text.into_owned()
-    };
+    let text = path_parts(path).join("/");
     let hash = text.bytes().fold(0xcbf29ce484222325u64, |hash, byte| {
         (hash ^ byte as u64).wrapping_mul(0x100000001b3)
     });
     format!("{hash:016x}")
+}
+
+/// SOLO: The copy of a read-only file is read-only too, which would keep it
+/// from being deleted later.
+#[allow(
+    clippy::permissions_set_readonly_false,
+    reason = "a private copy in Solo's folder, and Windows has no other bits"
+)]
+fn make_writable(path: &std::path::Path) -> std::io::Result<()> {
+    let mut permissions = std::fs::metadata(path)?.permissions();
+    if permissions.readonly() {
+        permissions.set_readonly(false);
+        std::fs::set_permissions(path, permissions)?;
+    }
+    Ok(())
 }
 
 /// SOLO: `<name>.json` tells what became of the file (`file`: its copy is
@@ -695,8 +717,8 @@ fn record_original(directory: &std::path::Path, path: &std::path::Path) -> std::
     let copy = directory.join(format!("{name}.{}.tmp", std::process::id()));
     let state = match std::fs::metadata(path) {
         Ok(metadata) if metadata.is_dir() || metadata.len() > MAX_ORIGINAL_BYTES => "skipped",
-        Ok(_) => match std::fs::copy(path, &copy) {
-            Ok(_) => "file",
+        Ok(_) => match std::fs::copy(path, &copy).and_then(|_| make_writable(&copy)) {
+            Ok(()) => "file",
             Err(error) => {
                 std::fs::remove_file(&copy).ok();
                 log_failure(directory, &format!("failed to copy {path:?}: {error}"));
@@ -1350,6 +1372,28 @@ mod tests {
         assert_eq!(note["ingested"], false);
     }
 
+    /// SOLO: The copy of a read-only file can be removed, as Solo does once
+    /// it has read it.
+    #[test]
+    fn copies_of_read_only_files_can_be_removed() {
+        let directory = tempfile::tempdir().unwrap();
+        let originals = directory.path().join("originals");
+        let file = directory.path().join("locked.txt");
+        std::fs::write(&file, b"v0").unwrap();
+        let mut permissions = std::fs::metadata(&file).unwrap().permissions();
+        permissions.set_readonly(true);
+        std::fs::set_permissions(&file, permissions).unwrap();
+        record_original(&originals, &file).unwrap();
+        let copy = originals.join(format!("{}.orig", original_name(&file)));
+        assert!(!std::fs::metadata(&copy).unwrap().permissions().readonly());
+        std::fs::remove_file(&copy).unwrap();
+        // Let the temporary folder go.
+        let mut permissions = std::fs::metadata(&file).unwrap().permissions();
+        #[allow(clippy::permissions_set_readonly_false, reason = "a test file")]
+        permissions.set_readonly(false);
+        std::fs::set_permissions(&file, permissions).unwrap();
+    }
+
     /// SOLO: A file that isn't there yet is noted as absent, and one that
     /// can't be kept as skipped, so a later edit doesn't keep it as it was.
     #[test]
@@ -1419,6 +1463,14 @@ mod tests {
         assert!(is_inside(Path::new("/repo/Engine/a.rs"), Path::new("/repo/Engine")));
         assert!(!is_inside(Path::new("/repo/Engine2/a.rs"), Path::new("/repo/Engine")));
         assert!(!is_inside(Path::new("/repo"), Path::new("/repo/Engine")));
+        assert!(is_inside(Path::new("/repo/Engine/../Engine/a.rs"), Path::new("/repo/Engine")));
+        assert!(is_inside(Path::new("/repo/Engine/./a.rs"), Path::new("/repo/Engine/")));
+        assert!(!is_inside(Path::new("/repo/Engine/../Other/a.rs"), Path::new("/repo/Engine")));
+        // The same file is kept under one name, however it's spelled.
+        assert_eq!(
+            original_name(Path::new("/repo/Engine/a.rs")),
+            original_name(Path::new("/repo/Other/../Engine/./a.rs"))
+        );
         if cfg!(windows) {
             let inside = |path: &str, root: &str| is_inside(Path::new(path), Path::new(root));
             // Letter case, and either slash.
@@ -1432,6 +1484,10 @@ mod tests {
             assert!(inside(r"\\server\share\dir\a.rs", r"\\?\UNC\server\share\dir"));
             assert!(inside("//server/share/dir/a.rs", r"\\server\share\dir"));
             assert!(!inside(r"\\server\share2\dir\a.rs", r"\\server\share\dir"));
+            // Dots are resolved by their text.
+            assert!(inside(r"C:\repo\Engine\..\Engine\a.rs", r"C:\repo\Engine"));
+            assert!(inside(r"C:\repo\Engine\.\a.rs", r"C:\repo\Engine"));
+            assert!(!inside(r"C:\repo\Engine\..\Other\a.rs", r"C:\repo\Engine"));
             // Another drive.
             assert!(!inside(r"D:\repo\Engine\a.rs", r"C:\repo\Engine"));
             assert!(!inside(r"C:\repo\Engine2\a.rs", r"C:\repo\Engine"));

@@ -62,16 +62,35 @@ fn write_enabled(directory: &Path, enabled: &Enabled) -> std::io::Result<()> {
 /// where `/` and `\` and the `\\?\` prefix don't tell paths apart either.
 fn path_parts(path: &Path) -> Vec<String> {
     let text = path.to_string_lossy();
-    if !cfg!(windows) {
-        return text.split('/').filter(|part| !part.is_empty()).map(str::to_string).collect();
+    let parts: Vec<String> = if !cfg!(windows) {
+        text.split('/')
+            .filter(|part| !part.is_empty())
+            .map(str::to_string)
+            .collect()
+    } else {
+        let mut text = text.replace('/', "\\").to_lowercase();
+        if let Some(unc) = text.strip_prefix("\\\\?\\unc\\") {
+            text = format!("\\\\{unc}");
+        } else if let Some(plain) = text.strip_prefix("\\\\?\\") {
+            text = plain.to_string();
+        }
+        text.split('\\')
+            .filter(|part| !part.is_empty())
+            .map(str::to_string)
+            .collect()
+    };
+    // `.` and `..` are resolved by their text, not the disk's links.
+    let mut resolved: Vec<String> = Vec::new();
+    for part in parts {
+        match part.as_str() {
+            "." => {}
+            ".." => {
+                resolved.pop();
+            }
+            _ => resolved.push(part),
+        }
     }
-    let mut text = text.replace('/', "\\").to_lowercase();
-    if let Some(unc) = text.strip_prefix("\\\\?\\unc\\") {
-        text = format!("\\\\{unc}");
-    } else if let Some(plain) = text.strip_prefix("\\\\?\\") {
-        text = plain.to_string();
-    }
-    text.split('\\').filter(|part| !part.is_empty()).map(str::to_string).collect()
+    resolved
 }
 
 fn same_path(left: &Path, right: &Path) -> bool {
@@ -254,11 +273,12 @@ pub(crate) fn forget_unread_in(
     }
 }
 
-/// Removes every note Solo hasn't read: they're from before this run of
-/// Solo, from turns that never ended or ended unseen.
-pub(crate) fn forget_unread(directory: &Path) {
+/// Removes the notes Solo hasn't read that the hook made before `before_ms`:
+/// they're from before this run of Solo, from turns that never ended or
+/// ended unseen. Later ones are the turn that's starting.
+pub(crate) fn forget_unread_before(directory: &Path, before_ms: u64) {
     for original in read(directory) {
-        if !original.ingested {
+        if !original.ingested && original.at_ms < before_ms {
             remove_note(directory, &original);
         }
     }

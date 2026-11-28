@@ -516,6 +516,9 @@ pub(crate) struct RecordedTurn {
     pub diagnostics: Option<TurnDiagnostics>,
     #[serde(default)]
     pub large_files: Vec<String>,
+    /// SOLO: The files the agent created (see `AgentTurn::created`).
+    #[serde(default)]
+    pub created: Vec<String>,
 }
 
 /// How a terminal's pending changes are recorded, to be there after a

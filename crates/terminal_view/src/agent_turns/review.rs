@@ -570,7 +570,7 @@ impl AgentTurnReview {
                     // Rolling back discards everything since the turn started,
                     // not only what the turn changed.
                     let (after, changed, large_files) = if confirming {
-                        let (now, now_large) = store.snapshot_with_large_files()?;
+                        let (now, now_large) = store.snapshot_for_rollback(&before)?;
                         let changed = store.changed_files(&before, &now)?;
                         // SOLO: and the large files it can't restore (G51).
                         let large_files = changed_large_files(&turn.before_large, &now_large);
@@ -3230,10 +3230,19 @@ impl AgentTurnReview {
         {
             return None;
         }
-        let changes = AgentTurns::try_global(cx)?
-            .read(cx)
-            .pending_changes(self.terminal_id)?
-            .clone();
+        // The folder shown: that of the turn rolled back, or of the pending
+        // changes page.
+        let store_dir = match self.mode {
+            Mode::ConfirmRollback(number) => self
+                .turn(number, cx)
+                .map(|turn| turn.store.store_dir().to_path_buf()),
+            _ => self.store_dir.clone(),
+        };
+        let turns = AgentTurns::try_global(cx)?.read(cx);
+        let changes = match &store_dir {
+            Some(store_dir) => turns.pending_changes_in(self.terminal_id, store_dir)?,
+            None => turns.pending_changes(self.terminal_id)?,
+        };
         // Rolling back to before a turn leaves alone what turns from it on
         // changed; what earlier turns did isn't part of it.
         let files: Vec<&UnrecordedFile> = changes
