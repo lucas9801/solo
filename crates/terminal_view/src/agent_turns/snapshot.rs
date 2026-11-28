@@ -145,6 +145,35 @@ struct StoreState {
     /// store that records files one by one: those of the tree, and the ones
     /// the turns it undoes created. Nothing else is touched.
     rollback_paths: HashMap<TreeId, Vec<String>>,
+    /// The order those were remembered in, oldest first: the oldest go when
+    /// there are too many.
+    rollback_order: std::collections::VecDeque<TreeId>,
+}
+
+/// SOLO: How many rollbacks' files a store remembers.
+const MAX_ROLLBACK_PATHS: usize = 256;
+
+impl StoreState {
+    fn remember_rollback_paths(&mut self, tree: TreeId, paths: Vec<String>) {
+        if self.rollback_paths.insert(tree.clone(), paths).is_none() {
+            self.rollback_order.push_back(tree);
+        }
+        while self.rollback_order.len() > MAX_ROLLBACK_PATHS {
+            if let Some(oldest) = self.rollback_order.pop_front() {
+                self.rollback_paths.remove(&oldest);
+            }
+        }
+    }
+}
+
+/// SOLO: What a snapshot is of.
+enum SnapshotMode {
+    /// The whole work tree.
+    Whole,
+    /// These files only, as a store that records files one by one does.
+    Files(Vec<String>),
+    /// As the store is set up now.
+    Auto,
 }
 
 fn with_state<R>(store_dir: &Path, f: impl FnOnce(&mut StoreState) -> R) -> R {
@@ -292,7 +321,26 @@ pub(crate) struct RollbackTurns {
     pub previous_after: Option<TreeId>,
     /// The files those turns created: what rolling back deletes.
     pub created: Vec<String>,
+    /// For each of those turns, whether it was recorded file by file (not
+    /// snapshotted as a whole).
+    pub recorded: Vec<bool>,
 }
+
+/// SOLO: A rollback over turns some of which were recorded file by file and
+/// some snapshotted as a whole: their snapshots can't be compared.
+#[derive(Debug)]
+pub(crate) struct MixedRollback;
+
+impl std::fmt::Display for MixedRollback {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(
+            f,
+            "these turns were recorded in different ways (the folder was too big to snapshot for some), so they can't be rolled back together"
+        )
+    }
+}
+
+impl std::error::Error for MixedRollback {}
 
 #[derive(Debug)]
 pub(crate) struct SnapshotStore {
@@ -359,6 +407,17 @@ impl SnapshotStore {
         if self.recorded_for_turn.swap(false, Ordering::SeqCst) {
             self.recorded.store(false, Ordering::SeqCst);
         }
+    }
+
+    /// Sets how the store records, as the folder growing or shrinking
+    /// between turns would.
+    #[cfg(test)]
+    pub(crate) fn set_recorded_for_test(&self, recorded: bool) {
+        if !recorded && let Ok(mut stores) = RECORDED_STORES.lock() {
+            stores.remove(&self.store_dir);
+        }
+        self.recorded.store(recorded, Ordering::SeqCst);
+        self.recorded_for_turn.store(false, Ordering::SeqCst);
     }
 
     /// SOLO: Whether the store records the files the agent edits one by
@@ -601,6 +660,7 @@ impl SnapshotStore {
     }
 
     /// SOLO: [`Self::snapshot`], with the large untracked files it left out.
+    #[cfg(test)]
     pub(crate) fn snapshot_with_large_files(&self) -> Result<(TreeId, Vec<LargeFile>)> {
         let _lock = GIT_LOCK
             .lock()
@@ -612,15 +672,22 @@ impl SnapshotStore {
     /// SOLO: A snapshot for a turn of the terminal `owner`: in a store that
     /// records files one by one, of the files that terminal has recorded,
     /// not those of others using the folder.
-    pub(crate) fn snapshot_owned(&self, owner: u64) -> Result<(TreeId, Vec<LargeFile>)> {
+    ///
+    /// `recorded` is how the turn is recorded, which doesn't change with the
+    /// store's setting while the turn is under way.
+    pub(crate) fn snapshot_owned(
+        &self,
+        owner: u64,
+        recorded: bool,
+    ) -> Result<(TreeId, Vec<LargeFile>)> {
         let _lock = GIT_LOCK
             .lock()
             .map_err(|_| anyhow!("snapshot lock poisoned"))?;
         let _store_lock = self.lock_store()?;
-        if self.is_recorded() {
-            self.snapshot_locked_for(Some(self.tracked_of(owner)))
+        if recorded {
+            self.snapshot_locked_for(SnapshotMode::Files(self.tracked_of(owner)))
         } else {
-            self.snapshot_locked()
+            self.snapshot_locked_for(SnapshotMode::Whole)
         }
     }
 
@@ -640,21 +707,16 @@ impl SnapshotStore {
         &self,
         target: &str,
     ) -> Result<((TreeId, Vec<LargeFile>), Option<Vec<String>>)> {
-        if !self.is_recorded() {
-            return Ok((self.snapshot_locked()?, None));
-        }
+        // By the target, not by how the store is set up now: a rollback to a
+        // whole snapshot compares with a whole one, one to what was recorded
+        // file by file only looks at those files.
         let registered = with_state(&self.store_dir, |state| {
             state.rollback_paths.get(target).cloned()
         });
-        let paths = match registered {
-            Some(paths) => paths,
-            None => self
-                .tree_entries(target)?
-                .into_iter()
-                .map(|(path, _)| path)
-                .collect(),
+        let Some(paths) = registered else {
+            return Ok((self.snapshot_locked_for(SnapshotMode::Whole)?, None));
         };
-        let snapshot = self.snapshot_locked_for(Some(paths.clone()))?;
+        let snapshot = self.snapshot_locked_for(SnapshotMode::Files(paths.clone()))?;
         Ok((snapshot, Some(paths)))
     }
 
@@ -671,19 +733,20 @@ impl SnapshotStore {
     }
 
     fn snapshot_locked(&self) -> Result<(TreeId, Vec<LargeFile>)> {
-        self.snapshot_locked_for(None)
+        self.snapshot_locked_for(SnapshotMode::Auto)
     }
 
-    /// [`Self::snapshot_locked`]; in a store that records files one by one,
-    /// of `paths` (the files all terminals recorded when `None`).
-    fn snapshot_locked_for(&self, paths: Option<Vec<String>>) -> Result<(TreeId, Vec<LargeFile>)> {
+    fn snapshot_locked_for(&self, mode: SnapshotMode) -> Result<(TreeId, Vec<LargeFile>)> {
         if let Err(error) = std::fs::write(self.store_dir.join(LAST_USED_FILE), b"") {
             log::warn!("failed to mark {:?} as used: {error}", self.store_dir);
         }
-        let (tree, large_files) = if self.is_recorded() {
-            self.write_tracked_snapshot(paths.unwrap_or_else(|| self.tracked()))?
-        } else {
-            self.snapshot_and_retry()?
+        let (tree, large_files) = match mode {
+            SnapshotMode::Files(paths) => self.write_tracked_snapshot(paths)?,
+            SnapshotMode::Whole => self.snapshot_and_retry()?,
+            SnapshotMode::Auto if self.is_recorded() => {
+                self.write_tracked_snapshot(self.tracked())?
+            }
+            SnapshotMode::Auto => self.snapshot_and_retry()?,
         };
         // SOLO: remembered for rolling back, and kept until the next
         // collection at least (G51).
@@ -1226,10 +1289,7 @@ impl SnapshotStore {
         // Its undo looks at the same files.
         if let Some(covered) = covered {
             with_state(&self.store_dir, |state| {
-                if state.rollback_paths.len() > 64 {
-                    state.rollback_paths.clear();
-                }
-                state.rollback_paths.insert(current.clone(), covered);
+                state.remember_rollback_paths(current.clone(), covered);
             });
         }
         if shown.is_some_and(|shown| shown != current) {
@@ -1558,7 +1618,12 @@ impl SnapshotStore {
         let Some((first, _)) = turns.first() else {
             return Err(anyhow!("no snapshot to roll back to"));
         };
-        if !self.is_recorded() {
+        let recorded = rollback.recorded.iter().filter(|recorded| **recorded).count();
+        if recorded != 0 && recorded != rollback.recorded.len() {
+            return Err(MixedRollback.into());
+        }
+        // Whole snapshots: the first is what to go back to.
+        if recorded == 0 {
             return Ok(first.clone());
         }
         let mut entries: Vec<(String, String)> = Vec::new();
@@ -1600,10 +1665,7 @@ impl SnapshotStore {
         }
         let tree = lock.write_tree(&entries)?;
         with_state(&self.store_dir, |state| {
-            if state.rollback_paths.len() > 64 {
-                state.rollback_paths.clear();
-            }
-            state.rollback_paths.insert(tree.clone(), covered);
+            state.remember_rollback_paths(tree.clone(), covered);
         });
         Ok(tree)
     }
@@ -3406,6 +3468,7 @@ mod tests {
             &[],
             &Default::default(),
             &[],
+            &[],
         )
         .unwrap();
         // Kept through a collection, and read back.
@@ -3454,6 +3517,7 @@ mod tests {
                 &files,
                 &[],
                 &Default::default(),
+                &[],
                 &[],
             )
             .unwrap();

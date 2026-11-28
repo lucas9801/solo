@@ -519,6 +519,10 @@ pub(crate) struct RecordedTurn {
     /// SOLO: The files the agent created (see `AgentTurn::created`).
     #[serde(default)]
     pub created: Vec<String>,
+    /// SOLO: Whether the turn was recorded file by file (see
+    /// `AgentTurn::recorded`).
+    #[serde(default)]
+    pub recorded: bool,
 }
 
 /// How a terminal's pending changes are recorded, to be there after a
@@ -544,6 +548,10 @@ pub(crate) struct Record {
     /// they changed: listed, with no diff.
     #[serde(default)]
     pub unrecorded: Vec<UnrecordedFile>,
+    /// SOLO: Every file listed by name since: what a rollback to before a
+    /// turn leaves alone, however the list above has been cleared since.
+    #[serde(default)]
+    pub unrecorded_history: Vec<UnrecordedFile>,
 }
 
 /// SOLO: A file the agent changed that nothing was kept of from before the
@@ -593,6 +601,7 @@ pub(crate) fn save(
     turns: &[RecordedTurn],
     unsent: &Unsent,
     unrecorded: &[UnrecordedFile],
+    unrecorded_history: &[UnrecordedFile],
 ) -> Result<Vec<TreeId>> {
     // A file's blob that's gone (collected before a record named it) is
     // stored again from the file, if it's still as it was.
@@ -705,6 +714,7 @@ pub(crate) fn save(
         unsent: unsent.clone(),
         recorded_by_file: store.is_recorded(),
         unrecorded: unrecorded.to_vec(),
+        unrecorded_history: unrecorded_history.to_vec(),
     };
     lock.write_record(key, &serde_json::to_vec(&record)?)?;
     let binary: Vec<String> = entries

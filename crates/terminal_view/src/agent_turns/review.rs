@@ -3245,14 +3245,14 @@ impl AgentTurnReview {
         };
         // Rolling back to before a turn leaves alone what turns from it on
         // changed; what earlier turns did isn't part of it.
-        let files: Vec<&UnrecordedFile> = changes
-            .unrecorded
-            .iter()
-            .filter(|file| match self.mode {
-                Mode::ConfirmRollback(number) => file.turn >= number,
-                _ => true,
-            })
-            .collect();
+        let files: Vec<&UnrecordedFile> = match self.mode {
+            Mode::ConfirmRollback(number) => changes
+                .unrecorded_history
+                .iter()
+                .filter(|file| file.turn >= number)
+                .collect(),
+            _ => changes.unrecorded.iter().collect(),
+        };
         if files.is_empty() {
             return None;
         }

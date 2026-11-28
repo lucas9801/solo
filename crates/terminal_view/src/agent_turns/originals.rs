@@ -285,7 +285,8 @@ pub(crate) fn forget_unread_before(directory: &Path, before_ms: u64) {
 }
 
 /// Turns the hook on for the files in `root` (a folder recorded file by
-/// file). If it wasn't on for any, what was kept before goes.
+/// file). What was kept before isn't touched: a turn only takes what the hook
+/// made during it (see [`read_between`]).
 pub(crate) fn enable(directory: &Path, root: &Path) {
     let enabled = match read_enabled(directory) {
         Ok(enabled) => enabled,
@@ -295,13 +296,7 @@ pub(crate) fn enable(directory: &Path, root: &Path) {
             return;
         }
     };
-    let mut enabled = match enabled {
-        Some(enabled) => enabled,
-        None => {
-            remove_all(directory);
-            Enabled::default()
-        }
-    };
+    let mut enabled = enabled.unwrap_or_default();
     let listed = enabled.roots.iter().any(|known| same_path(known, root));
     // Folders below it that were snapshotted as a whole are part of what it
     // records now.
@@ -319,8 +314,8 @@ pub(crate) fn enable(directory: &Path, root: &Path) {
 }
 
 /// Turns the hook off for the files in `root` (it's snapshotted as a whole,
-/// or can't be recorded). With no folder left, everything goes, the switch
-/// first.
+/// or can't be recorded). With no folder left, the switch goes. What the hook
+/// kept stays: the turn before may not have read it yet.
 pub(crate) fn disable(directory: &Path, root: &Path) {
     let mut enabled = match read_enabled(directory) {
         Ok(Some(enabled)) => enabled,
@@ -335,10 +330,9 @@ pub(crate) fn disable(directory: &Path, root: &Path) {
     if enabled.roots.is_empty() {
         let switch = directory.join(ENABLED_FILE);
         match std::fs::remove_file(&switch) {
-            Ok(()) => remove_all(directory),
-            Err(error) if error.kind() == std::io::ErrorKind::NotFound => remove_all(directory),
-            // Still there (the hook has it open, say): the rest stays until
-            // the next time, so notes don't outlive what they were kept for.
+            Ok(()) => {}
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+            // Still there (the hook has it open, say): tried again next time.
             Err(error) => log::warn!("failed to turn off keeping originals in {directory:?}: {error}"),
         }
         return;
@@ -394,19 +388,33 @@ pub(crate) fn excluded_folders(directory: &Path) -> Vec<PathBuf> {
         .unwrap_or_default()
 }
 
-/// The notes in `directory` that count as originals for a turn that ended at
-/// `ended_ms` (milliseconds since the epoch): those Solo read, and those the
-/// hook made until then. Later ones are the next turn's, whose edits may
-/// have started while this one's end was still being recorded; they stay.
-/// Without the switch, none.
-pub(crate) fn read_until(directory: &Path, ended_ms: u64) -> Vec<Original> {
+/// The notes in `directory` that count as originals for a turn that started
+/// at `started_ms` and ended at `ended_ms` (milliseconds since the epoch):
+/// those Solo read, and those the hook made during the turn. Later ones are
+/// the next turn's, whose edits may have started while this one's end was
+/// still being recorded; they stay. An unread note from before the turn, of
+/// a file `inside` the folder the turn is in, is from a turn that never ended
+/// or from a time the folder was snapshotted as a whole: it's not what the
+/// user accepted of anything, so it's removed, and a later edit keeps the
+/// file again. Without the switch, none.
+pub(crate) fn read_between(
+    directory: &Path,
+    started_ms: u64,
+    ended_ms: u64,
+    inside: impl Fn(&Path) -> bool,
+) -> Vec<Original> {
     if !is_enabled(directory) {
         return Vec::new();
     }
-    read(directory)
-        .into_iter()
-        .filter(|original| original.ingested || original.at_ms <= ended_ms)
-        .collect()
+    let mut recent = Vec::new();
+    for original in read(directory) {
+        if original.ingested || original.at_ms >= started_ms && original.at_ms <= ended_ms {
+            recent.push(original);
+        } else if original.at_ms < started_ms && inside(&original.path) {
+            remove_note(directory, &original);
+        }
+    }
+    recent
 }
 
 /// Removes everything kept for a terminal.

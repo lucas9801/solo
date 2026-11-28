@@ -79,6 +79,19 @@ fn nothing_is_kept_without_the_switch() {
     let names = file_names(&originals);
     assert!(names.iter().any(|name| name.ends_with(".json")), "{names:?}");
     assert!(names.iter().any(|name| name.ends_with(".orig")), "{names:?}");
+    // What Solo reads (`terminal_view`'s originals): the note names the file,
+    // says what became of it and when, and isn't read yet; the copy is the
+    // file as it was. Solo's tests write notes of this shape by hand, so the
+    // real program's is checked here.
+    let note = names.iter().find(|name| name.ends_with(".json")).unwrap();
+    let note: serde_json::Value =
+        serde_json::from_slice(&std::fs::read(originals.join(note)).unwrap()).unwrap();
+    assert_eq!(note["path"], serde_json::json!(file));
+    assert_eq!(note["state"], "file");
+    assert_eq!(note["ingested"], false);
+    assert!(note["at_ms"].as_u64().is_some_and(|at_ms| at_ms > 1_500_000_000_000));
+    let copy = names.iter().find(|name| name.ends_with(".orig")).unwrap();
+    assert_eq!(std::fs::read(originals.join(copy)).unwrap(), b"before");
 }
 
 /// A folder below one the hook keeps files in, that's snapshotted as a whole

@@ -65,6 +65,8 @@ const MAX_TURNS: usize = 20;
 /// SOLO: Files listed by name (nothing was kept of them from before they
 /// changed) at most, per folder.
 const MAX_UNRECORDED: usize = 500;
+/// SOLO: And in the history that rollbacks go by.
+const MAX_UNRECORDED_HISTORY: usize = 5_000;
 /// Files noted per turn that can't be snapshotted; more are only counted as
 /// "more".
 const MAX_WATCHED_FILES: usize = 10_000;
@@ -213,6 +215,10 @@ pub(crate) struct AgentTurn {
     /// the turn (nothing was there before). Rolling back deletes these, and
     /// only these, of the files it didn't record.
     pub created: Vec<String>,
+    /// SOLO: Whether the turn was recorded file by file (its snapshots hold
+    /// only the files the agent edited) or snapshotted as a whole. A folder
+    /// can be either from one turn to the next.
+    pub recorded: bool,
 }
 
 /// A finished turn whose directory couldn't be snapshotted: only which files
@@ -235,6 +241,9 @@ struct StartedTurn {
     /// SOLO: The files the agent created in the turn (see
     /// [`AgentTurn::created`]).
     created: Vec<String>,
+    /// SOLO: Whether the turn is recorded file by file, whatever the store is
+    /// set to by the time it ends.
+    recorded: bool,
 }
 
 /// A turn's snapshot, or why there's none.
@@ -345,6 +354,10 @@ pub(crate) struct PendingChanges {
     /// that nothing was kept of from before the change (by a command or a
     /// build, say). Listed on the review page by name, with no diff.
     pub unrecorded: Vec<UnrecordedFile>,
+    /// SOLO: Every file listed by name that way since, by its latest turn: a
+    /// rollback to before a turn leaves alone those of the turns it covers,
+    /// whatever has cleared the list above.
+    pub unrecorded_history: Vec<UnrecordedFile>,
 }
 
 /// SOLO: A turn under way or ending, whose files are locked (G59).
@@ -619,7 +632,7 @@ impl AgentTurns {
                     if store.is_recorded() {
                         store.set_tracked(owner, pending_paths.clone());
                     }
-                    let (before, before_large) = match store.snapshot_owned(owner) {
+                    let (before, before_large) = match store.snapshot_owned(owner, store.is_recorded()) {
                         Ok(snapshot) => snapshot,
                         // SOLO: a folder too big to snapshot (or one that
                         // can't be): the files the agent edits are recorded
@@ -642,12 +655,14 @@ impl AgentTurns {
                                 store.record_for_turn();
                             }
                             store.set_tracked(owner, pending_paths);
-                            store.snapshot_owned(owner)?
+                            store.snapshot_owned(owner, true)?
                         }
                         Err(error) => return Err(error),
                     };
+                    // How this turn is recorded, for as long as it lasts.
+                    let recorded = store.is_recorded();
                     if let Some(directory) = &originals_directory {
-                        if store.is_recorded() {
+                        if recorded {
                             originals::enable(directory, store.work_tree());
                         } else {
                             originals::disable(directory, store.work_tree());
@@ -664,6 +679,7 @@ impl AgentTurns {
                         before,
                         before_large: Arc::new(before_large),
                         created: Vec::new(),
+                        recorded,
                     }))
                 }
             })
@@ -837,7 +853,7 @@ impl AgentTurns {
             // the hook kept them before it did.
             let mut unrecorded_edits = Vec::new();
             let started_ms = (unix_ms(started_at) - CODEX_EDITS_SLACK_MS).max(0) as u64;
-            let started = if started.store.is_recorded() {
+            let started = if started.recorded {
                 let prepared = cx
                     .background_spawn({
                         let started = started.clone();
@@ -848,7 +864,7 @@ impl AgentTurns {
                                 &started,
                                 &edited,
                                 originals_directory.as_deref(),
-                                ended_ms,
+                                (started_ms, ended_ms),
                                 terminal_id.as_u64(),
                             )
                         }
@@ -862,6 +878,7 @@ impl AgentTurns {
                             before,
                             before_large: Arc::new(Vec::new()),
                             created,
+                            recorded: true,
                         })
                     }
                     Err(error) => {
@@ -892,15 +909,35 @@ impl AgentTurns {
                 .background_spawn({
                     let started = started.clone();
                     async move {
-                        let (after, after_large) = started.store.snapshot_owned(owner)?;
+                        let (after, after_large) =
+                            started.store.snapshot_owned(owner, started.recorded)?;
                         let changed = started.store.changed_files(&started.before, &after)?;
                         let large_files = changed_large_files(&started.before_large, &after_large);
-                        anyhow::Ok((after, changed, large_files))
+                        // A file the hook saw absent before an edit that
+                        // didn't happen (the user said no, or it failed) isn't
+                        // one the agent created.
+                        let created = if started.created.is_empty() {
+                            Vec::new()
+                        } else {
+                            let present: HashSet<String> = started
+                                .store
+                                .tree_entries(&after)?
+                                .into_iter()
+                                .map(|(path, _)| path)
+                                .collect();
+                            started
+                                .created
+                                .iter()
+                                .filter(|path| present.contains(*path))
+                                .cloned()
+                                .collect()
+                        };
+                        anyhow::Ok((after, changed, large_files, created))
                     }
                 })
                 .await
                 .log_err();
-            let Some((after, changed, large_files)) = after else {
+            let Some((after, changed, large_files, created)) = after else {
                 this.update(cx, |this, cx| this.turn_ended(terminal_id, number, cx))
                     .ok();
                 return;
@@ -997,7 +1034,8 @@ impl AgentTurns {
                         edited_before_snapshot: pending.edited_before_snapshot,
                         diagnostics: TurnDiagnostics::Checking,
                         large_files,
-                        created: started.created.clone(),
+                        created,
+                        recorded: started.recorded,
                     });
                     if terminal.turns.len() > MAX_TURNS {
                         terminal.turns.pop_front();
@@ -1039,7 +1077,7 @@ impl AgentTurns {
             }
             // SOLO: the files changed that nothing was kept of from before
             // are listed by name.
-            if started.store.is_recorded() {
+            if started.recorded {
                 let store = started.store.clone();
                 let unrecorded = cx
                     .background_spawn(async move {
@@ -1265,6 +1303,7 @@ impl AgentTurns {
                             save_error: None,
                             unsent: Unsent::default(),
                             unrecorded: Vec::new(),
+                unrecorded_history: Vec::new(),
                         });
                     }
                 }
@@ -1277,8 +1316,6 @@ impl AgentTurns {
         .detach();
     }
 
-    /// SOLO: The trees of `store_dir`'s store that turns of any terminal
-    /// still need (G51).
     /// SOLO: The files a turn changed in a folder too big to snapshot that
     /// nothing was kept of from before: listed by name. What an earlier turn
     /// left there goes, unless a review is open.
@@ -1323,6 +1360,7 @@ impl AgentTurns {
                     save_error: None,
                     unsent: Unsent::default(),
                     unrecorded: Vec::new(),
+                unrecorded_history: Vec::new(),
                 });
                 terminal.changes.len() - 1
             }
@@ -1380,26 +1418,29 @@ impl AgentTurns {
         store_dir: &Path,
     ) -> RollbackTurns {
         let in_store = |turn: &&AgentTurn| turn.store.store_dir() == store_dir;
+        let later: Vec<&AgentTurn> = self
+            .turns(terminal)
+            .filter(|turn| turn.number >= number)
+            .filter(in_store)
+            .collect();
         RollbackTurns {
-            created: self
-                .turns(terminal)
-                .filter(|turn| turn.number >= number)
-                .filter(in_store)
-                .flat_map(|turn| turn.created.iter().cloned())
-                .collect(),
-            turns: self
-                .turns(terminal)
-                .filter(|turn| turn.number >= number)
-                .filter(in_store)
+            created: later.iter().flat_map(|turn| turn.created.iter().cloned()).collect(),
+            recorded: later.iter().map(|turn| turn.recorded).collect(),
+            turns: later
+                .iter()
                 .map(|turn| (turn.before.clone(), turn.after.clone()))
                 .collect(),
+            // What the turn before left, if it was recorded file by file too.
             previous_after: self
                 .turns(terminal)
                 .rfind(|turn| turn.number < number && in_store(&turn))
+                .filter(|turn| turn.recorded)
                 .map(|turn| turn.after.clone()),
         }
     }
 
+    /// SOLO: The trees of `store_dir`'s store that turns of any terminal
+    /// still need (G51).
     fn live_trees(&self, store_dir: &Path) -> Vec<TreeId> {
         let mut trees = Vec::new();
         for terminal in self.terminals.values() {
@@ -1541,6 +1582,7 @@ impl AgentTurns {
                         turns: recorded_turns,
                         unsent,
                         unrecorded,
+                        unrecorded_history,
                     } = record;
                     if restore_turns {
                         turns.extend(
@@ -1558,6 +1600,7 @@ impl AgentTurns {
                     if let Some(changes) = terminal.changes_in_mut(store.store_dir()) {
                         merge_restored(changes, files, unsent);
                         merge_unrecorded(changes, unrecorded);
+                        merge_history(changes, unrecorded_history);
                         continue;
                     }
                     log::info!(
@@ -1577,6 +1620,7 @@ impl AgentTurns {
                         save_error: None,
                         unsent,
                         unrecorded,
+                        unrecorded_history,
                     });
                 }
                 if !turns.is_empty() {
@@ -1625,9 +1669,15 @@ impl AgentTurns {
                 // Newer than its record, which its restoring would read.
                 other_terminal.handed_over = true;
                 for changes in changes {
+                    // The files it snapshots are the new view's now.
+                    changes.store.forget_tracked(terminal_id.as_u64());
+                    changes
+                        .store
+                        .set_tracked(other.as_u64(), changes.files.keys().cloned());
                     match other_terminal.changes_in_mut(changes.store.store_dir()) {
                         Some(existing) => {
                             merge_unrecorded(existing, changes.unrecorded);
+                            merge_history(existing, changes.unrecorded_history);
                             merge_restored(existing, changes.files, changes.unsent)
                         }
                         None => other_terminal.changes.push(changes),
@@ -1861,6 +1911,7 @@ impl AgentTurns {
                 save_error: None,
                 unsent: Unsent::default(),
                 unrecorded: Vec::new(),
+                unrecorded_history: Vec::new(),
             }),
         }
         self.save_pending(terminal_id, cx);
@@ -2359,22 +2410,38 @@ fn forget_resolved_originals(key: &str, changes: &PendingChanges) {
 /// SOLO: `unrecorded` files of a restored record, next to those of the
 /// changes in the same folder.
 fn merge_unrecorded(changes: &mut PendingChanges, unrecorded: Vec<UnrecordedFile>) {
+    merge_history(changes, unrecorded.clone());
     for file in unrecorded {
-        if changes.files.contains_key(&file.path) {
-            continue;
-        }
-        // The latest turn that changed a file is the one it's listed by.
-        match changes
-            .unrecorded
-            .iter_mut()
-            .find(|known| known.path == file.path)
-        {
-            Some(known) if file.turn >= known.turn => *known = file,
-            Some(_) => {}
-            None => changes.unrecorded.push(file),
+        if !changes.files.contains_key(&file.path) {
+            merge_file(&mut changes.unrecorded, file);
         }
     }
-    changes.unrecorded.truncate(MAX_UNRECORDED);
+    keep_newest(&mut changes.unrecorded, MAX_UNRECORDED);
+}
+
+/// SOLO: Notes `files` in the history of the files listed by name.
+fn merge_history(changes: &mut PendingChanges, files: Vec<UnrecordedFile>) {
+    for file in files {
+        merge_file(&mut changes.unrecorded_history, file);
+    }
+    keep_newest(&mut changes.unrecorded_history, MAX_UNRECORDED_HISTORY);
+}
+
+/// The latest turn that changed a file is the one it's listed by.
+fn merge_file(list: &mut Vec<UnrecordedFile>, file: UnrecordedFile) {
+    match list.iter_mut().find(|known| known.path == file.path) {
+        Some(known) if file.turn >= known.turn => *known = file,
+        Some(_) => {}
+        None => list.push(file),
+    }
+}
+
+/// At most `max` files, the latest ones: the oldest go.
+fn keep_newest(list: &mut Vec<UnrecordedFile>, max: usize) {
+    if list.len() > max {
+        list.sort_by_key(|file| file.turn);
+        list.drain(..list.len() - max);
+    }
 }
 
 /// SOLO: Records each folder's pending changes for the terminal `key`:
@@ -2401,6 +2468,7 @@ fn save_all(
                 &turns,
                 &changes.unsent,
                 &changes.unrecorded,
+                &changes.unrecorded_history,
             )
             .inspect(|_| forget_resolved_originals(key, &changes))
             .map_err(|error| {
@@ -2434,6 +2502,7 @@ struct RestoredRecord {
     turns: Vec<RecordedTurn>,
     unsent: Unsent,
     unrecorded: Vec<UnrecordedFile>,
+    unrecorded_history: Vec<UnrecordedFile>,
 }
 
 /// SOLO: The pending changes recorded for the terminal `key`, in each
@@ -2497,6 +2566,7 @@ fn restore_pending(storage_root: &Path, key: &str) -> Vec<RestoredRecord> {
                     turns,
                     unsent: record.unsent,
                     unrecorded: record.unrecorded,
+                    unrecorded_history: record.unrecorded_history,
                 });
             }
             Err(error) => {
@@ -2630,6 +2700,7 @@ impl AgentTurn {
             diagnostics: Some(self.diagnostics.clone()),
             large_files: self.large_files.clone(),
             created: self.created.clone(),
+            recorded: self.recorded,
         }
     }
 
@@ -2660,6 +2731,7 @@ impl AgentTurn {
             },
             large_files: turn.large_files,
             created: turn.created,
+            recorded: turn.recorded,
         })
     }
 }
@@ -2782,8 +2854,6 @@ fn watch_changes(
     }
 }
 
-/// The files of a turn's noted changes: removed directories, which removed
-/// files inside them, left out.
 /// SOLO: Whether a folder that couldn't be snapshotted is to have the files
 /// its agent edits recorded one by one instead: any folder that can be
 /// snapshotted in principle (not a drive, a home folder or a network share).
@@ -2803,12 +2873,16 @@ fn prepare_recorded_turn(
     started: &StartedTurn,
     edited: &[PathBuf],
     originals_directory: Option<&Path>,
-    ended_ms: u64,
+    (started_ms, ended_ms): (u64, u64),
     owner: u64,
 ) -> anyhow::Result<(TreeId, Vec<PathBuf>, Vec<String>)> {
     let store = &started.store;
     let originals = originals_directory
-        .map(|directory| originals::read_until(directory, ended_ms))
+        .map(|directory| {
+            originals::read_between(directory, started_ms, ended_ms, |path| {
+                store.relative_path(path).is_some()
+            })
+        })
         .unwrap_or_default();
     let mut copies = Vec::new();
     let mut recorded = Vec::new();
@@ -2832,17 +2906,18 @@ fn prepare_recorded_turn(
         taken.push(original);
     }
     let (before, _) = store.tree_with_files(&started.before, &copies)?;
+    let at_start: Vec<String> = store
+        .tree_entries(&started.before)?
+        .into_iter()
+        .map(|(path, _)| path)
+        .collect();
+    // Only now: if anything above failed, the originals are still there for
+    // the next try.
     if let Some(directory) = originals_directory {
         originals::mark_ingested(directory, &taken);
     }
     store.track(owner, recorded);
-    store.track(
-        owner,
-        store
-            .tree_entries(&started.before)?
-            .into_iter()
-            .map(|(path, _)| path),
-    );
+    store.track(owner, at_start);
     let tracked: HashSet<String> = store.tracked_of(owner).into_iter().collect();
     let unrecorded = edited
         .iter()
@@ -2897,6 +2972,8 @@ fn unrecorded_files(
         .collect()
 }
 
+/// The files of a turn's noted changes: removed directories, which removed
+/// files inside them, left out.
 fn changed_files(files: BTreeMap<PathBuf, FileChange>) -> Vec<(PathBuf, FileChange)> {
     let mut changed: Vec<(PathBuf, FileChange)> = files.into_iter().collect();
     // Sorted by path, so a directory comes right before what was in it.
@@ -4073,6 +4150,7 @@ mod tests {
             save_error: None,
             unsent: Unsent::default(),
             unrecorded: Vec::new(),
+                unrecorded_history: Vec::new(),
         };
         let restored = BTreeMap::from_iter([
             ("a.txt".to_string(), file("a0\n", "a1\n")),
@@ -4322,6 +4400,11 @@ mod tests {
     }
 
     fn keep_original(directory: &Path, path: &Path, state: &str) {
+        keep_original_at(directory, path, state, now_ms());
+    }
+
+    /// [`keep_original`] as the hook did it at `at_ms`; the note's path.
+    fn keep_original_at(directory: &Path, path: &Path, state: &str, at_ms: u64) -> PathBuf {
         let name = format!(
             "{:x}",
             path.to_string_lossy()
@@ -4331,22 +4414,23 @@ mod tests {
         std::fs::create_dir_all(directory).unwrap();
         let note = directory.join(format!("{name}.json"));
         if note.exists() {
-            return;
+            return note;
         }
         if state == "file" {
             std::fs::copy(path, directory.join(format!("{name}.orig"))).unwrap();
         }
         std::fs::write(
-            note,
+            &note,
             serde_json::json!({
                 "path": path,
                 "state": state,
                 "ingested": false,
-                "at_ms": now_ms(),
+                "at_ms": at_ms,
             })
             .to_string(),
         )
         .unwrap();
+        note
     }
 
     /// SOLO: A folder too big to snapshot: the agent's edits are recorded
@@ -4427,6 +4511,9 @@ mod tests {
                 std::fs::write(folder.join("a.txt"), "a.txt one\n").unwrap();
                 keep_original(&originals_directory, &folder.join("new.txt"), "absent");
                 std::fs::write(folder.join("new.txt"), "new\n").unwrap();
+                // The hook runs before the user says yes: this write never
+                // happens.
+                keep_original(&originals_directory, &folder.join("ghost.txt"), "absent");
                 std::fs::write(folder.join("b.txt"), "b.txt by a command\n").unwrap();
                 keep_original(&originals_directory, &folder.join("c.txt"), "skipped");
                 std::fs::write(folder.join("c.txt"), "c.txt two\n").unwrap();
@@ -4463,9 +4550,12 @@ mod tests {
                 ),
             ]
         );
+        // Only what's there at the end is created, not the ghost.
+        let created = turns.read_with(cx, |turns, _| turns.turn(terminal_id, 1).unwrap().created.clone());
+        assert_eq!(created, vec!["new.txt".to_string()]);
         // The copy is in the store now, and the note says so.
         let notes = originals::read(&originals_directory);
-        assert_eq!(notes.len(), 3);
+        assert_eq!(notes.len(), 4, "with the ghost's");
         assert!(notes.iter().all(|note| note.ingested));
 
         // Turn 2, with the review open (so turn 1's changes stay pending):
@@ -4709,8 +4799,9 @@ mod tests {
             cx,
         );
         assert!(!originals_directory.join("enabled").exists());
-        keep_original(&originals_directory, &folder.join("a.txt"), "file");
-        keep_original(&originals_directory, &folder.join("b.txt"), "file");
+        let long_ago = now_ms() - 3_600_000;
+        keep_original_at(&originals_directory, &folder.join("a.txt"), "file", long_ago);
+        keep_original_at(&originals_directory, &folder.join("b.txt"), "file", long_ago);
         run_turn(
             &|| std::fs::write(folder.join("a.txt"), "v2\n").unwrap(),
             &["a.txt"],
@@ -4746,21 +4837,24 @@ mod tests {
         assert!(originals_directory.join("enabled").exists());
         turns.read_with(cx, |turns, _| {
             let changes = turns.pending_changes(terminal_id).unwrap();
-            // a.txt: what was kept just now (v2), not v0 from the old hook.
-            assert_eq!(
-                changes.files["a.txt"].accepted,
-                pending::Version::Text("v2\n".into())
-            );
-            // b.txt: nothing kept before the edit: only listed.
-            assert!(!changes.files.contains_key("b.txt"));
-            assert_eq!(changes.unrecorded.len(), 1);
-            assert_eq!(changes.unrecorded[0].path, "b.txt");
+            // The old hook's notes are old (the hook sees them and keeps
+            // nothing, as in life) and aren't taken for what was accepted: v0
+            // is never an accepted version. The files are only listed.
+            assert!(changes.files.is_empty(), "{:?}", changes.files.keys().collect::<Vec<_>>());
+            let mut listed: Vec<&str> = changes
+                .unrecorded
+                .iter()
+                .map(|file| file.path.as_str())
+                .collect();
+            listed.sort();
+            assert_eq!(listed, vec!["a.txt", "b.txt"]);
         });
     }
 
     /// SOLO: The switch lists folders, tells the hook which are left out, and
-    /// is written in one piece; the notes a turn takes are those made until it
-    /// ended, so the next turn's stay for it.
+    /// is written in one piece; a turn takes the notes the hook made during
+    /// it, and removes older unread ones of its folder, but never what the
+    /// turn before may not have read yet.
     #[test]
     fn test_old_notes_are_not_originals() {
         let temp = tempfile::tempdir().unwrap();
@@ -4769,22 +4863,33 @@ mod tests {
         std::fs::create_dir_all(&root).unwrap();
         let file = root.join("a.txt");
         std::fs::write(&file, "v0").unwrap();
+        let inside = |path: &Path| path.starts_with(&root);
         // Without the switch, nothing counts.
         keep_original(&directory, &file, "file");
-        assert!(originals::read_until(&directory, u64::MAX).is_empty());
-        // Turning it on clears what was there, and leaves no half-written
-        // switch behind.
+        assert!(originals::read_between(&directory, 0, u64::MAX, inside).is_empty());
+        // Turning it on touches nothing that was kept: the turn before may
+        // not have read it. And leaves no half-written switch behind.
         originals::enable(&directory, &root);
-        assert!(originals::read(&directory).is_empty());
+        assert_eq!(originals::read(&directory).len(), 1);
         assert_eq!(originals::enabled_roots(&directory), vec![root.clone()]);
         assert!(!directory.join("enabled.tmp").exists());
-        // A note made after a turn ended is the next turn's.
-        let ended = now_ms();
-        std::thread::sleep(Duration::from_millis(20));
-        keep_original(&directory, &file, "file");
-        assert!(originals::read_until(&directory, ended).is_empty());
+        let made = originals::read(&directory)[0].at_ms;
+        // A turn that ended before the note was made: it's the next turn's.
+        assert!(originals::read_between(&directory, 0, made - 1, inside).is_empty());
         assert_eq!(originals::read(&directory).len(), 1, "it stays");
-        assert_eq!(originals::read_until(&directory, now_ms()).len(), 1);
+        // A turn that started after it: the note is old, and removed (for a
+        // file of the turn's folder only).
+        assert!(originals::read_between(&directory, made + 1, u64::MAX, |_| false).is_empty());
+        assert_eq!(originals::read(&directory).len(), 1, "another folder's stays");
+        assert!(originals::read_between(&directory, made + 1, u64::MAX, inside).is_empty());
+        assert!(originals::read(&directory).is_empty());
+        // One made during the turn counts.
+        keep_original(&directory, &file, "file");
+        let made = originals::read(&directory)[0].at_ms;
+        assert_eq!(
+            originals::read_between(&directory, made - 1, made + 1, inside).len(),
+            1
+        );
         // What was made during a whole snapshot's turn is removed, nothing
         // else: not what came before it, nor after.
         let before = now_ms();
@@ -4831,9 +4936,14 @@ mod tests {
         originals::disable(&directory, &root);
         assert!(!originals::enabled_roots(&directory).contains(&root));
         assert!(originals::enabled_roots(&directory).contains(&second));
-        // With no folder left, everything goes.
+        // With no folder left the switch goes, and an unread note stays: the
+        // turn before may not have read it.
+        keep_original(&directory, &file, "file");
         originals::disable(&directory, &second);
         originals::disable(&directory, &nested);
+        assert!(!directory.join("enabled").exists());
+        assert_eq!(originals::read(&directory).len(), 1);
+        originals::remove_all(&directory);
         assert!(!directory.exists());
     }
 
@@ -5193,6 +5303,7 @@ mod tests {
             save_error: None,
             unsent: Unsent::default(),
             unrecorded: vec![file(1)],
+            unrecorded_history: Vec::new(),
         };
         merge_unrecorded(&mut changes, vec![file(5)]);
         assert_eq!(changes.unrecorded, vec![file(5)]);
@@ -5425,6 +5536,251 @@ mod tests {
             std::fs::read_to_string(folder.join("a.txt")).unwrap(),
             "a file that is far too big\n"
         );
+    }
+
+    /// SOLO: How a folder is recorded can change between turns, and each turn
+    /// keeps the way it was: a turn that started recorded file by file ends
+    /// that way even if the store is set to snapshot whole by then, and a
+    /// rollback over turns of both ways is refused instead of comparing a
+    /// partial snapshot with a whole one (which would delete the folder).
+    #[gpui::test]
+    async fn test_a_turn_keeps_how_it_was_recorded(cx: &mut TestAppContext) {
+        crate::tests::init_test(cx).await;
+        cx.executor().allow_parking();
+        let temp = tempfile::tempdir().unwrap();
+        let folder = temp.path().join("big");
+        std::fs::create_dir_all(&folder).unwrap();
+        for name in ["a.txt", "b.txt", "c.txt", "d.txt"] {
+            std::fs::write(folder.join(name), "v0\n").unwrap();
+        }
+        let storage = temp.path().join("storage");
+        const KEY: &str = "t7777777";
+        let originals_directory = originals::directory(&storage, KEY);
+        let terminal_view = display_terminal(cx);
+        let terminal_id = terminal_view.entity_id();
+        let turns = cx.update(|cx| AgentTurns::global(cx));
+        turns.update(cx, |turns, _| {
+            turns.storage_root = Some(storage.clone());
+            turns.max_files_outside_repository = Some(2);
+            turns.terminals.entry(terminal_id).or_default().key = Some(KEY.to_string());
+        });
+        let start = |cx: &mut TestAppContext| {
+            turns.update(cx, |turns, cx| {
+                turns.start_turn(
+                    terminal_view.clone(),
+                    Some(folder.clone()),
+                    None,
+                    WeakEntity::new_invalid(),
+                    DiagnosticsBefore::default(),
+                    cx,
+                )
+            });
+            cx.run_until_parked();
+        };
+        let edit = |name: &str, text: &str, cx: &mut TestAppContext| {
+            keep_original(&originals_directory, &folder.join(name), "file");
+            std::fs::write(folder.join(name), text).unwrap();
+            turns.update(cx, |turns, cx| {
+                turns.file_edited(terminal_id, folder.join(name), cx)
+            });
+        };
+        let end = |cx: &mut TestAppContext| {
+            turns.update(cx, |turns, cx| turns.end_turn(terminal_view.clone(), None, cx));
+            cx.run_until_parked();
+        };
+
+        // Turn 1 is recorded file by file. The store is set to snapshot
+        // whole while it's under way, as if the next turn had started.
+        start(cx);
+        let store = turns.read_with(cx, |turns, _| {
+            turns.terminals[&terminal_id].stores.values().next().unwrap().clone()
+        });
+        edit("a.txt", "a1\n", cx);
+        store.set_recorded_for_test(false);
+        end(cx);
+        let first = turns.read_with(cx, |turns, _| turns.turn(terminal_id, 1).cloned().unwrap());
+        assert!(first.recorded);
+        assert_eq!(
+            first.changed.iter().map(|file| file.path.as_str()).collect::<Vec<_>>(),
+            vec!["a.txt"],
+            "its end is still recorded file by file"
+        );
+
+        // The folder shrinks: turn 2 is snapshotted whole.
+        turns.update(cx, |turns, _| turns.max_files_outside_repository = Some(20_000));
+        store.set_recorded_for_test(false);
+        turns.update(cx, |turns, _| {
+            turns.terminals.get_mut(&terminal_id).unwrap().stores.clear();
+        });
+        std::fs::remove_file(store.store_dir().join("index")).ok();
+        start(cx);
+        std::fs::write(folder.join("b.txt"), "b1\n").unwrap();
+        end(cx);
+        let second = turns.read_with(cx, |turns, _| turns.turn(terminal_id, 2).cloned().unwrap());
+        assert!(!second.recorded);
+
+        // Rolling back over both is refused; nothing is deleted. Rolling back
+        // the whole-snapshot turn alone works.
+        let both = turns.read_with(cx, |turns, _| {
+            turns.rollback_befores(terminal_id, 1, store.store_dir())
+        });
+        let error = store.rollback_tree(&both).unwrap_err();
+        assert!(error.downcast_ref::<snapshot::MixedRollback>().is_some(), "{error:#}");
+        for name in ["a.txt", "b.txt", "c.txt", "d.txt"] {
+            assert!(folder.join(name).exists());
+        }
+        let last = turns.read_with(cx, |turns, _| {
+            turns.rollback_befores(terminal_id, 2, store.store_dir())
+        });
+        let target = second.store.rollback_tree(&last).unwrap();
+        let (shown, _) = second.store.snapshot_for_rollback(&target).unwrap();
+        second.store.restore_if_unchanged(&target, &shown).unwrap();
+        assert_eq!(std::fs::read_to_string(folder.join("b.txt")).unwrap(), "v0\n");
+        assert_eq!(std::fs::read_to_string(folder.join("a.txt")).unwrap(), "a1\n");
+        assert!(folder.join("c.txt").exists() && folder.join("d.txt").exists());
+    }
+
+    /// SOLO: What the hook kept in a folder before a turn started isn't an
+    /// original for it, whichever turn is the terminal's first: a note of a
+    /// file edited by an earlier turn (in another folder, say) must not
+    /// become what the user accepted of the file after they've changed it.
+    #[gpui::test]
+    async fn test_a_turn_only_takes_notes_from_after_it_started(cx: &mut TestAppContext) {
+        crate::tests::init_test(cx).await;
+        cx.executor().allow_parking();
+        let temp = tempfile::tempdir().unwrap();
+        let folder = temp.path().join("big");
+        std::fs::create_dir_all(&folder).unwrap();
+        for name in ["a.txt", "b.txt", "c.txt", "d.txt"] {
+            std::fs::write(folder.join(name), "v0\n").unwrap();
+        }
+        let storage = temp.path().join("storage");
+        const KEY: &str = "t8888888";
+        let originals_directory = originals::directory(&storage, KEY);
+        let terminal_view = display_terminal(cx);
+        let terminal_id = terminal_view.entity_id();
+        let turns = cx.update(|cx| AgentTurns::global(cx));
+        turns.update(cx, |turns, _| {
+            turns.storage_root = Some(storage.clone());
+            turns.max_files_outside_repository = Some(2);
+            turns.terminals.entry(terminal_id).or_default().key = Some(KEY.to_string());
+        });
+        let run_turn = |edit: &dyn Fn(), name: &str, cx: &mut TestAppContext| {
+            turns.update(cx, |turns, cx| {
+                turns.start_turn(
+                    terminal_view.clone(),
+                    Some(folder.clone()),
+                    None,
+                    WeakEntity::new_invalid(),
+                    DiagnosticsBefore::default(),
+                    cx,
+                )
+            });
+            cx.run_until_parked();
+            edit();
+            turns.update(cx, |turns, cx| {
+                turns.file_edited(terminal_id, folder.join(name), cx)
+            });
+            turns.update(cx, |turns, cx| turns.end_turn(terminal_view.clone(), None, cx));
+            cx.run_until_parked();
+        };
+        // The terminal's first turn is over: this isn't about the sweep a
+        // restart does.
+        run_turn(
+            &|| {
+                keep_original(&originals_directory, &folder.join("c.txt"), "file");
+                std::fs::write(folder.join("c.txt"), "c1\n").unwrap();
+            },
+            "c.txt",
+            cx,
+        );
+        // An old note of a.txt, from the hook in an earlier turn of an agent
+        // elsewhere (v0), and the user has changed the file since.
+        let a_note = keep_original_at(
+            &originals_directory,
+            &folder.join("a.txt"),
+            "file",
+            now_ms() - 3_600_000,
+        );
+        std::fs::write(folder.join("a.txt"), "v2 by the user\n").unwrap();
+        run_turn(
+            &|| {
+                // The hook sees a note already (the old one) and keeps nothing.
+                keep_original(&originals_directory, &folder.join("a.txt"), "file");
+                std::fs::write(folder.join("a.txt"), "v3 by the agent\n").unwrap();
+            },
+            "a.txt",
+            cx,
+        );
+        turns.read_with(cx, |turns, _| {
+            let changes = turns.pending_changes(terminal_id).unwrap();
+            // Not v0: nothing was kept of a.txt in this turn, so it's listed.
+            assert!(
+                changes.files.get("a.txt").is_none(),
+                "{:?}",
+                changes.files.get("a.txt")
+            );
+            assert!(changes.unrecorded.iter().any(|file| file.path == "a.txt"));
+        });
+        assert!(!a_note.exists(), "the old note is removed");
+    }
+
+    /// SOLO: A file listed by name stays in the history a rollback goes by
+    /// after the list of the next turn replaces it.
+    #[gpui::test]
+    async fn test_files_listed_by_name_are_kept_for_rollbacks(cx: &mut TestAppContext) {
+        crate::tests::init_test(cx).await;
+        cx.executor().allow_parking();
+        let temp = tempfile::tempdir().unwrap();
+        let folder = temp.path().join("big");
+        std::fs::create_dir_all(&folder).unwrap();
+        for name in ["a.txt", "b.txt", "c.txt", "d.txt"] {
+            std::fs::write(folder.join(name), "v0\n").unwrap();
+        }
+        let terminal_view = display_terminal(cx);
+        let terminal_id = terminal_view.entity_id();
+        let turns = cx.update(|cx| AgentTurns::global(cx));
+        turns.update(cx, |turns, _| {
+            turns.storage_root = Some(temp.path().join("storage"));
+            turns.max_files_outside_repository = Some(2);
+        });
+        let run_turn = |name: &str, cx: &mut TestAppContext| {
+            turns.update(cx, |turns, cx| {
+                turns.start_turn(
+                    terminal_view.clone(),
+                    Some(folder.clone()),
+                    None,
+                    WeakEntity::new_invalid(),
+                    DiagnosticsBefore::default(),
+                    cx,
+                )
+            });
+            cx.run_until_parked();
+            std::fs::write(folder.join(name), "changed by a command\n").unwrap();
+            // Reported, with nothing kept: listed by name.
+            turns.update(cx, |turns, cx| {
+                turns.file_edited(terminal_id, folder.join(name), cx)
+            });
+            turns.update(cx, |turns, cx| turns.end_turn(terminal_view.clone(), None, cx));
+            cx.run_until_parked();
+        };
+        run_turn("a.txt", cx);
+        run_turn("b.txt", cx);
+        turns.read_with(cx, |turns, _| {
+            let changes = turns.pending_changes(terminal_id).unwrap();
+            // Without a review open, the second turn's list replaced the first.
+            assert_eq!(
+                changes.unrecorded.iter().map(|file| file.path.as_str()).collect::<Vec<_>>(),
+                vec!["b.txt"]
+            );
+            let mut history: Vec<(&str, usize)> = changes
+                .unrecorded_history
+                .iter()
+                .map(|file| (file.path.as_str(), file.turn))
+                .collect();
+            history.sort();
+            assert_eq!(history, vec![("a.txt", 1), ("b.txt", 2)]);
+        });
     }
 
     #[test]
