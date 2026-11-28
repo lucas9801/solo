@@ -406,6 +406,18 @@ pub(crate) fn read_between(
     if !is_enabled(directory) {
         return Vec::new();
     }
+    read_window(directory, started_ms, ended_ms, inside)
+}
+
+/// [`read_between`] whether or not the switch is on: for a turn in a folder
+/// that was snapshotted as a whole, where the hook may have kept files in
+/// the time before the snapshot turned it off.
+pub(crate) fn read_window(
+    directory: &Path,
+    started_ms: u64,
+    ended_ms: u64,
+    inside: impl Fn(&Path) -> bool,
+) -> Vec<Original> {
     let mut recent = Vec::new();
     for original in read(directory) {
         if original.ingested || original.at_ms >= started_ms && original.at_ms <= ended_ms {

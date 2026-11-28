@@ -1608,6 +1608,30 @@ impl SnapshotStore {
         Ok((tree, taken))
     }
 
+    /// SOLO: `base` with `files` as they are in the copies, replacing what
+    /// `base` has of them: for a snapshot taken while the agent was already
+    /// editing, with what the hook kept before its first edit.
+    pub(crate) fn tree_with_originals(
+        &self,
+        base: &str,
+        files: &[(String, PathBuf)],
+    ) -> Result<TreeId> {
+        if files.is_empty() {
+            return Ok(base.to_string());
+        }
+        let mut entries = self.tree_entries(base)?;
+        let sources: Vec<PathBuf> = files.iter().map(|(_, source)| source.clone()).collect();
+        let lock = self.lock()?;
+        let blobs = self.hash_files_locked(&sources)?;
+        for ((path, _), blob) in files.iter().zip(blobs) {
+            match entries.iter_mut().find(|(known, _)| known == path) {
+                Some(entry) => entry.1 = blob,
+                None => entries.push((path.clone(), blob)),
+            }
+        }
+        lock.write_tree(&entries)
+    }
+
     /// SOLO: What the work tree was at the start of the earliest of `trees`
     /// (turns' first and last snapshots, oldest first): for a store that records
     /// files one by one, also the files only later ones have, as they were
