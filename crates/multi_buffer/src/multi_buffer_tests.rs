@@ -1065,6 +1065,55 @@ fn test_ranges_grouped_by_excerpt_path_skips_stale_ranges(cx: &mut App) {
     );
 }
 
+/// Paths to remove can come in any order, and twice: the review of an
+/// agent's changes shows files in the order they were opened.
+#[gpui::test]
+fn test_remove_excerpts_for_paths_in_any_order(cx: &mut App) {
+    let buffers = (0u64..4)
+        .map(|index| {
+            cx.new(|cx| Buffer::local(sample_text(4, 4, (b'a' + index as u8 * 4) as char), cx))
+        })
+        .collect::<Vec<_>>();
+    let build = |cx: &mut App| {
+        let multibuffer = cx.new(|_| MultiBuffer::new(Capability::ReadWrite));
+        multibuffer.update(cx, |multibuffer, cx| {
+            for (index, buffer) in buffers.iter().enumerate() {
+                multibuffer.set_excerpts_for_path(
+                    PathKey::sorted(index as u64),
+                    buffer.clone(),
+                    vec![Point::new(1, 0)..Point::new(1, 3)],
+                    1,
+                    cx,
+                );
+            }
+        });
+        multibuffer
+    };
+    for paths_to_remove in [vec![3, 1, 2], vec![2, 0], vec![1, 1, 3], vec![3, 0, 3, 1]] {
+        let unordered = build(cx);
+        let sequential = build(cx);
+        unordered.update(cx, |multibuffer, cx| {
+            multibuffer.remove_excerpts_for_paths(
+                paths_to_remove
+                    .iter()
+                    .map(|index| PathKey::sorted(*index))
+                    .collect(),
+                cx,
+            );
+        });
+        sequential.update(cx, |multibuffer, cx| {
+            for index in &paths_to_remove {
+                multibuffer.remove_excerpts(PathKey::sorted(*index), cx);
+            }
+        });
+        assert_eq!(
+            unordered.read(cx).snapshot(cx).text(),
+            sequential.read(cx).snapshot(cx).text(),
+            "removing {paths_to_remove:?}"
+        );
+    }
+}
+
 #[gpui::test]
 fn test_remove_excerpts_for_paths(cx: &mut App) {
     let buffers = (0u64..4)

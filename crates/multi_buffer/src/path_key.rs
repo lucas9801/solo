@@ -728,8 +728,11 @@ impl MultiBuffer {
         self.remove_excerpts(path, cx);
     }
 
-    pub fn remove_excerpts_for_paths(&mut self, paths: Vec<PathKey>, cx: &mut Context<Self>) {
-        debug_assert!(paths.is_sorted(), "paths must be in ascending order");
+    pub fn remove_excerpts_for_paths(&mut self, mut paths: Vec<PathKey>, cx: &mut Context<Self>) {
+        // The cursor below only moves forward: paths in any other order, or
+        // twice, would make it seek backward.
+        paths.sort();
+        paths.dedup();
         assert_eq!(self.history.transaction_depth(), 0);
         self.sync_mut(cx);
 
