@@ -2184,6 +2184,8 @@ impl AgentTurnReview {
                                 "一部分文件已恢复，一部分没有。请关掉打开着这些文件的程序，再点一次“撤销回滚”。",
                             )
                         )
+                    } else if error.downcast_ref::<RollbackForgotten>().is_some() {
+                        refusal_undo_message()
                     } else {
                         format!("{}: {error:#}", tr("Undo failed", "撤销失败"))
                     };
@@ -3329,6 +3331,8 @@ impl AgentTurnReview {
         }
         // Only the first rows are built: this is rendered every frame.
         let (shown, more) = unrecorded_rows_shown(entries.len());
+        // With those dropped for being too many.
+        let more = more + changes.unrecorded_dropped;
         entries.truncate(shown);
         let workspace = self.terminal_view.upgrade()?.read(cx).workspace.clone();
         let colors = cx.theme().colors();
@@ -3731,6 +3735,15 @@ fn diagnostics_message(diagnostics: &[TurnDiagnostic], directory: &std::path::Pa
 
 /// The text files among `changed`, with their contents before `before` and
 /// in `after`; and how many weren't text.
+/// SOLO: Why a rollback can't be undone anymore.
+fn refusal_undo_message() -> String {
+    tr(
+        "The rollback can no longer be undone: Solo no longer remembers which files it covered (too many rollbacks were opened since). Nothing was changed.",
+        "无法再撤销这次回滚：Solo 已不记得它涉及哪些文件（之后打开过太多次回滚）。没有改动任何文件。",
+    )
+    .to_string()
+}
+
 /// SOLO: How many rows of files listed by name the page builds.
 const MAX_UNRECORDED_ROWS: usize = 200;
 
@@ -5668,6 +5681,13 @@ mod tests {
             test.fs.load(&test.repository.join("a.txt")).await.unwrap(),
             ten_lines(&[(2, "TWO")])
         );
+    }
+
+    /// SOLO: Undoing a rollback whose files aren't remembered says that it
+    /// can't be done, in the UI's language.
+    #[test]
+    fn test_the_undo_refusal_says_it_cant_be_done() {
+        assert!(refusal_undo_message().contains("can no longer be undone"));
     }
 
     /// SOLO: The files listed by name are built a screenful at a time, with

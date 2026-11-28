@@ -135,6 +135,15 @@ pub(crate) struct Original {
     pub at_ms: u64,
 }
 
+/// SOLO: How long a note without its copy is waited for.
+const STUCK_NOTE_MS: u64 = 10 * 60 * 1000;
+
+fn now_ms() -> u64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map_or(0, |elapsed| elapsed.as_millis() as u64)
+}
+
 /// The notes in `directory` that are complete: with their copy, if they have
 /// one.
 pub(crate) fn read(directory: &Path) -> Vec<Original> {
@@ -165,7 +174,14 @@ pub(crate) fn read(directory: &Path) -> Vec<Original> {
             "file" if copy.exists() => Kept::File(copy),
             // Its copy is in the store by then.
             "file" if note.ingested => Kept::File(copy),
-            "file" => continue,
+            // Its copy never came (the hook was killed): not worth waiting
+            // for once it's been a while.
+            "file" => {
+                if note.at_ms + STUCK_NOTE_MS < now_ms() {
+                    std::fs::remove_file(&path).ok();
+                }
+                continue;
+            }
             "absent" => Kept::Absent,
             _ => Kept::Skipped,
         };

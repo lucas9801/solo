@@ -148,6 +148,9 @@ struct StoreState {
     /// The order those were remembered in, oldest first: the oldest go when
     /// there are too many.
     rollback_order: std::collections::VecDeque<TreeId>,
+    /// SOLO: The files a snapshot of named files couldn't read (locked, say):
+    /// left out of it, for the turn to list by name.
+    unreadable: HashMap<TreeId, Vec<String>>,
     /// Trees of files recorded one by one whose files were forgotten for
     /// being too many: a rollback to one is refused, not compared with the
     /// whole folder.
@@ -792,17 +795,27 @@ impl SnapshotStore {
         if let Err(error) = std::fs::write(self.store_dir.join(LAST_USED_FILE), b"") {
             log::warn!("failed to mark {:?} as used: {error}", self.store_dir);
         }
+        let mut unreadable = Vec::new();
         let (tree, large_files) = match mode {
-            SnapshotMode::Files(paths) => self.write_tracked_snapshot(paths)?,
+            SnapshotMode::Files(paths) => {
+                let (tree, large_files, skipped) = self.write_tracked_snapshot(paths)?;
+                unreadable = skipped;
+                (tree, large_files)
+            }
             SnapshotMode::Whole => self.snapshot_and_retry()?,
             SnapshotMode::Auto if self.is_recorded() => {
-                self.write_tracked_snapshot(self.tracked())?
+                let (tree, large_files, skipped) = self.write_tracked_snapshot(self.tracked())?;
+                unreadable = skipped;
+                (tree, large_files)
             }
             SnapshotMode::Auto => self.snapshot_and_retry()?,
         };
         // SOLO: remembered for rolling back, and kept until the next
         // collection at least (G51).
         let trees = with_state(&self.store_dir, |state| {
+            if !unreadable.is_empty() {
+                state.unreadable.insert(tree.clone(), unreadable.clone());
+            }
             if !large_files.is_empty() {
                 let known = state.large_files.entry(tree.clone()).or_default();
                 for file in &large_files {
@@ -1542,7 +1555,20 @@ impl SnapshotStore {
     /// records files one by one. A file over the size snapshots take isn't in
     /// it, but listed, so a rollback leaves it alone. The store's locks are
     /// held.
-    fn write_tracked_snapshot(&self, tracked: Vec<String>) -> Result<(TreeId, Vec<LargeFile>)> {
+    /// SOLO: The files `tree`'s snapshot couldn't read, which it left out.
+    pub(crate) fn take_unreadable(&self, tree: &str) -> Vec<String> {
+        with_state(&self.store_dir, |state| {
+            state.unreadable.remove(tree).unwrap_or_default()
+        })
+    }
+
+    /// The tree of the named files, the large ones apart, and those that
+    /// couldn't be read (one locked file doesn't fail the snapshot).
+    fn write_tracked_snapshot(
+        &self,
+        tracked: Vec<String>,
+    ) -> Result<(TreeId, Vec<LargeFile>, Vec<String>)> {
+        let mut unreadable = Vec::new();
         let mut paths = Vec::new();
         let mut files = Vec::new();
         let mut large_files = Vec::new();
@@ -1565,16 +1591,33 @@ impl SnapshotStore {
                 Ok(_) => continue,
                 Err(error) if error.kind() == std::io::ErrorKind::NotFound => continue,
                 Err(error) => {
-                    return Err(error).with_context(|| format!("reading {abs_path:?}"));
+                    log::warn!("can't read {abs_path:?} for a snapshot: {error}");
+                    unreadable.push(path);
+                    continue;
                 }
             }
             paths.push(path);
             files.push(abs_path);
         }
         large_files.sort_by(|a, b| a.path.cmp(&b.path));
-        let blobs = self.hash_files_locked(&files)?;
-        let entries: Vec<(String, String)> = paths.into_iter().zip(blobs).collect();
-        Ok((self.write_tree_locked(&entries)?, large_files))
+        let mut entries: Vec<(String, String)> = Vec::new();
+        match self.hash_files_locked(&files) {
+            Ok(blobs) => entries.extend(paths.into_iter().zip(blobs)),
+            // One of them can't be read: the others still are.
+            Err(error) => {
+                log::warn!("hashing the files of a snapshot failed, one by one: {error:#}");
+                for (path, file) in paths.into_iter().zip(files) {
+                    match self.hash_files_locked(std::slice::from_ref(&file)) {
+                        Ok(blobs) => {
+                            entries.extend(blobs.into_iter().map(|blob| (path.clone(), blob)))
+                        }
+                        Err(_) => unreadable.push(path),
+                    }
+                }
+            }
+        }
+        unreadable.sort();
+        Ok((self.write_tree_locked(&entries)?, large_files, unreadable))
     }
 
     /// SOLO: Stores the files at `abs_paths` as blobs, byte for byte: the
@@ -3636,6 +3679,7 @@ mod tests {
             &Default::default(),
             &[],
             &[],
+            0,
         )
         .unwrap();
         // Kept through a collection, and read back.
@@ -3648,6 +3692,35 @@ mod tests {
 
     /// SOLO: Recording many pending files, as quitting with many terminals
     /// does: how long it takes (G59).
+    /// A file that can't be read (locked by another program) is left out of
+    /// a snapshot of named files and named, instead of failing the snapshot.
+    #[cfg(windows)]
+    #[test]
+    fn test_a_locked_file_is_left_out_of_a_snapshot() {
+        use std::os::windows::fs::OpenOptionsExt;
+        let (_temp, repository, storage) = repository();
+        std::fs::write(repository.join("locked.txt"), "x\n").unwrap();
+        std::fs::write(repository.join("free.txt"), "y\n").unwrap();
+        let store = SnapshotStore::open(&repository, &storage).unwrap();
+        let _lock = std::fs::OpenOptions::new()
+            .read(true)
+            .write(true)
+            .share_mode(0)
+            .open(repository.join("locked.txt"))
+            .unwrap();
+        let (tree, _) = store
+            .snapshot_files(vec!["locked.txt".to_string(), "free.txt".to_string()])
+            .unwrap();
+        let entries: Vec<String> = store
+            .tree_entries(&tree)
+            .unwrap()
+            .into_iter()
+            .map(|(path, _)| path)
+            .collect();
+        assert_eq!(entries, vec!["free.txt".to_string()]);
+        assert_eq!(store.take_unreadable(&tree), vec!["locked.txt".to_string()]);
+    }
+
     /// A rollback to a tree recorded file by file whose files were forgotten
     /// is refused, never compared with the whole folder.
     #[test]
@@ -3663,6 +3736,12 @@ mod tests {
             }
         });
         let error = store.snapshot_for_rollback(&tree).unwrap_err();
+        assert!(
+            error.downcast_ref::<RollbackForgotten>().is_some(),
+            "{error:#}"
+        );
+        // Nor can the rollback be undone: its undo tree is such a tree too.
+        let error = store.restore(&tree).unwrap_err();
         assert!(
             error.downcast_ref::<RollbackForgotten>().is_some(),
             "{error:#}"
@@ -3734,6 +3813,7 @@ mod tests {
                 &Default::default(),
                 &[],
                 &[],
+                0,
             )
             .unwrap();
         }
