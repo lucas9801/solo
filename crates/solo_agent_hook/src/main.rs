@@ -563,7 +563,10 @@ fn record_originals(input: &str) {
                 continue;
             }
             if let Err(error) = record_original(&directory, &path) {
-                log_failure(&directory, &format!("failed to keep {path:?} as it is: {error}"));
+                log_failure(
+                    &directory,
+                    &format!("failed to keep {path:?} as it is: {error}"),
+                );
             }
         }
     });
@@ -673,7 +676,8 @@ fn log_failure(directory: &std::path::Path, message: &str) {
             .duration_since(UNIX_EPOCH)
             .map(|elapsed| elapsed.as_millis())
             .unwrap_or_default();
-        file.write_all(format!("{at_ms} {message}\n").as_bytes()).ok();
+        file.write_all(format!("{at_ms} {message}\n").as_bytes())
+            .ok();
     }
 }
 
@@ -1439,7 +1443,10 @@ mod tests {
             "tool_input": { "file_path": file },
         })
         .to_string();
-        assert_eq!(edited_paths_of(&input), vec![std::path::PathBuf::from(file)]);
+        assert_eq!(
+            edited_paths_of(&input),
+            vec![std::path::PathBuf::from(file)]
+        );
         let relative = serde_json::json!({
             "tool_name": "NotebookEdit",
             "cwd": directory,
@@ -1459,13 +1466,31 @@ mod tests {
     fn paths_are_inside_folders_by_whole_parts() {
         use std::path::Path;
         // The folder itself, below it, and a sibling whose name starts the same.
-        assert!(is_inside(Path::new("/repo/Engine"), Path::new("/repo/Engine")));
-        assert!(is_inside(Path::new("/repo/Engine/a.rs"), Path::new("/repo/Engine")));
-        assert!(!is_inside(Path::new("/repo/Engine2/a.rs"), Path::new("/repo/Engine")));
+        assert!(is_inside(
+            Path::new("/repo/Engine"),
+            Path::new("/repo/Engine")
+        ));
+        assert!(is_inside(
+            Path::new("/repo/Engine/a.rs"),
+            Path::new("/repo/Engine")
+        ));
+        assert!(!is_inside(
+            Path::new("/repo/Engine2/a.rs"),
+            Path::new("/repo/Engine")
+        ));
         assert!(!is_inside(Path::new("/repo"), Path::new("/repo/Engine")));
-        assert!(is_inside(Path::new("/repo/Engine/../Engine/a.rs"), Path::new("/repo/Engine")));
-        assert!(is_inside(Path::new("/repo/Engine/./a.rs"), Path::new("/repo/Engine/")));
-        assert!(!is_inside(Path::new("/repo/Engine/../Other/a.rs"), Path::new("/repo/Engine")));
+        assert!(is_inside(
+            Path::new("/repo/Engine/../Engine/a.rs"),
+            Path::new("/repo/Engine")
+        ));
+        assert!(is_inside(
+            Path::new("/repo/Engine/./a.rs"),
+            Path::new("/repo/Engine/")
+        ));
+        assert!(!is_inside(
+            Path::new("/repo/Engine/../Other/a.rs"),
+            Path::new("/repo/Engine")
+        ));
         // The same file is kept under one name, however it's spelled.
         assert_eq!(
             original_name(Path::new("/repo/Engine/a.rs")),
@@ -1481,7 +1506,10 @@ mod tests {
             assert!(inside(r"\\?\C:\repo\Engine\a.rs", r"C:\repo\Engine"));
             assert!(inside(r"C:\repo\Engine\a.rs", r"\\?\C:\repo\Engine"));
             // Network shares, whichever way they're written.
-            assert!(inside(r"\\server\share\dir\a.rs", r"\\?\UNC\server\share\dir"));
+            assert!(inside(
+                r"\\server\share\dir\a.rs",
+                r"\\?\UNC\server\share\dir"
+            ));
             assert!(inside("//server/share/dir/a.rs", r"\\server\share\dir"));
             assert!(!inside(r"\\server\share2\dir\a.rs", r"\\server\share\dir"));
             // Dots are resolved by their text.

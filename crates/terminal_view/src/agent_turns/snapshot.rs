@@ -144,23 +144,47 @@ struct StoreState {
     /// SOLO: The files a rollback to a tree (or its undo) looks at, in a
     /// store that records files one by one: those of the tree, and the ones
     /// the turns it undoes created. Nothing else is touched.
-    rollback_paths: HashMap<TreeId, Vec<String>>,
+    rollback_paths: HashMap<TreeId, RollbackInfo>,
     /// The order those were remembered in, oldest first: the oldest go when
     /// there are too many.
     rollback_order: std::collections::VecDeque<TreeId>,
+    /// Trees of files recorded one by one whose files were forgotten for
+    /// being too many: a rollback to one is refused, not compared with the
+    /// whole folder.
+    rollback_forgotten: HashSet<TreeId>,
+}
+
+/// SOLO: What a rollback to a tree covers.
+#[derive(Clone, Debug, Default)]
+struct RollbackInfo {
+    /// The files it looks at.
+    covered: Option<Vec<String>>,
+    /// The files it leaves alone because another terminal's agent has
+    /// them too.
+    left_alone: Vec<String>,
 }
 
 /// SOLO: How many rollbacks' files a store remembers.
 const MAX_ROLLBACK_PATHS: usize = 256;
 
 impl StoreState {
-    fn remember_rollback_paths(&mut self, tree: TreeId, paths: Vec<String>) {
-        if self.rollback_paths.insert(tree.clone(), paths).is_none() {
+    fn remember_rollback_paths(
+        &mut self,
+        tree: TreeId,
+        covered: Vec<String>,
+        left_alone: Vec<String>,
+    ) {
+        let info = RollbackInfo {
+            covered: Some(covered),
+            left_alone,
+        };
+        if self.rollback_paths.insert(tree.clone(), info).is_none() {
             self.rollback_order.push_back(tree);
         }
         while self.rollback_order.len() > MAX_ROLLBACK_PATHS {
             if let Some(oldest) = self.rollback_order.pop_front() {
                 self.rollback_paths.remove(&oldest);
+                self.rollback_forgotten.insert(oldest);
             }
         }
     }
@@ -324,7 +348,24 @@ pub(crate) struct RollbackTurns {
     /// For each of those turns, whether it was recorded file by file (not
     /// snapshotted as a whole).
     pub recorded: Vec<bool>,
+    /// The terminal rolling back: the files other terminals' agents have are
+    /// left alone.
+    pub owner: u64,
 }
+
+/// SOLO: A rollback to a tree recorded file by file whose files aren't
+/// remembered anymore: comparing it with the whole folder could delete files
+/// in bulk, so it's refused.
+#[derive(Debug)]
+pub(crate) struct RollbackForgotten;
+
+impl std::fmt::Display for RollbackForgotten {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "the files this rollback covers are no longer remembered")
+    }
+}
+
+impl std::error::Error for RollbackForgotten {}
 
 /// SOLO: A rollback over turns some of which were recorded file by file and
 /// some snapshotted as a whole: their snapshots can't be compared.
@@ -699,7 +740,8 @@ impl SnapshotStore {
             .lock()
             .map_err(|_| anyhow!("snapshot lock poisoned"))?;
         let _store_lock = self.lock_store()?;
-        self.rollback_snapshot_locked(target).map(|(snapshot, _)| snapshot)
+        self.rollback_snapshot_locked(target)
+            .map(|(snapshot, _)| snapshot)
     }
 
     /// The rollback's snapshot, with the files it covers.
@@ -710,10 +752,20 @@ impl SnapshotStore {
         // By the target, not by how the store is set up now: a rollback to a
         // whole snapshot compares with a whole one, one to what was recorded
         // file by file only looks at those files.
-        let registered = with_state(&self.store_dir, |state| {
-            state.rollback_paths.get(target).cloned()
+        let (registered, forgotten) = with_state(&self.store_dir, |state| {
+            (
+                state.rollback_paths.get(target).cloned(),
+                state.rollback_forgotten.contains(target),
+            )
         });
-        let Some(paths) = registered else {
+        let paths = match registered {
+            Some(info) => info.covered,
+            // Recorded file by file, but not remembered: never the whole
+            // folder.
+            None if forgotten => return Err(RollbackForgotten.into()),
+            None => None,
+        };
+        let Some(paths) = paths else {
             return Ok((self.snapshot_locked_for(SnapshotMode::Whole)?, None));
         };
         let snapshot = self.snapshot_locked_for(SnapshotMode::Files(paths.clone()))?;
@@ -1289,7 +1341,7 @@ impl SnapshotStore {
         // Its undo looks at the same files.
         if let Some(covered) = covered {
             with_state(&self.store_dir, |state| {
-                state.remember_rollback_paths(current.clone(), covered);
+                state.remember_rollback_paths(current.clone(), covered, Vec::new());
             });
         }
         if shown.is_some_and(|shown| shown != current) {
@@ -1426,8 +1478,7 @@ impl SnapshotStore {
         }
         let store = self;
         let directory = store.store_dir.join("pending-blobs");
-        std::fs::create_dir_all(&directory)
-            .with_context(|| format!("creating {directory:?}"))?;
+        std::fs::create_dir_all(&directory).with_context(|| format!("creating {directory:?}"))?;
         let mut paths = Vec::with_capacity(contents.len());
         let mut list = Vec::new();
         let result = (|| {
@@ -1501,7 +1552,8 @@ impl SnapshotStore {
             }
             let abs_path = self.abs_path(&path);
             match std::fs::metadata(&abs_path) {
-                Ok(metadata) if metadata.is_file() && metadata.len() <= self.max_untracked_file_bytes => {}
+                Ok(metadata)
+                    if metadata.is_file() && metadata.len() <= self.max_untracked_file_bytes => {}
                 Ok(metadata) if metadata.is_file() => {
                     large_files.push(LargeFile {
                         path,
@@ -1572,7 +1624,9 @@ impl SnapshotStore {
                 continue;
             };
             let mut parts = meta.split(' ');
-            if let (Some(_mode), Some("blob"), Some(id)) = (parts.next(), parts.next(), parts.next()) {
+            if let (Some(_mode), Some("blob"), Some(id)) =
+                (parts.next(), parts.next(), parts.next())
+            {
                 entries.push((path.to_string(), id.to_string()));
             }
         }
@@ -1642,7 +1696,11 @@ impl SnapshotStore {
         let Some((first, _)) = turns.first() else {
             return Err(anyhow!("no snapshot to roll back to"));
         };
-        let recorded = rollback.recorded.iter().filter(|recorded| **recorded).count();
+        let recorded = rollback
+            .recorded
+            .iter()
+            .filter(|recorded| **recorded)
+            .count();
         if recorded != 0 && recorded != rollback.recorded.len() {
             return Err(MixedRollback.into());
         }
@@ -1650,6 +1708,16 @@ impl SnapshotStore {
         if recorded == 0 {
             return Ok(first.clone());
         }
+        // The files another terminal's agent has too aren't this rollback's
+        // to undo: they're left as they are, and listed.
+        let others: HashSet<String> = with_state(&self.store_dir, |state| {
+            state
+                .tracked
+                .iter()
+                .filter(|(owner, _)| **owner != rollback.owner)
+                .flat_map(|(_, paths)| paths.iter().cloned())
+                .collect()
+        });
         let mut entries: Vec<(String, String)> = Vec::new();
         // A file an earlier turn had (before or after) isn't taken from a
         // later turn's start: it was created by then, or already taken.
@@ -1687,16 +1755,88 @@ impl SnapshotStore {
                 covered.push(path.clone());
             }
         }
+        let left_alone: Vec<String> = covered
+            .iter()
+            .filter(|path| others.contains(*path))
+            .cloned()
+            .collect();
+        covered.retain(|path| !others.contains(path));
+        entries.retain(|(path, _)| !others.contains(path));
         let tree = lock.write_tree(&entries)?;
         with_state(&self.store_dir, |state| {
-            state.remember_rollback_paths(tree.clone(), covered);
+            state.remember_rollback_paths(tree.clone(), covered, left_alone);
         });
         Ok(tree)
     }
 
+    /// SOLO: The files a rollback to `target` leaves alone because another
+    /// terminal's agent has them too.
+    pub(crate) fn rollback_left_alone(&self, target: &str) -> Vec<String> {
+        with_state(&self.store_dir, |state| {
+            state
+                .rollback_paths
+                .get(target)
+                .map(|info| info.left_alone.clone())
+                .unwrap_or_default()
+        })
+    }
+
+    /// SOLO: A snapshot of these files only, as a turn recorded file by file
+    /// takes at its end: the set doesn't depend on what the terminal has
+    /// registered since.
+    pub(crate) fn snapshot_files(&self, paths: Vec<String>) -> Result<(TreeId, Vec<LargeFile>)> {
+        let _lock = GIT_LOCK
+            .lock()
+            .map_err(|_| anyhow!("snapshot lock poisoned"))?;
+        let _store_lock = self.lock_store()?;
+        self.snapshot_locked_for(SnapshotMode::Files(paths))
+    }
+
     /// SOLO: `path` as a path in the work tree (relative, with `/`), if it's
-    /// inside it.
+    /// inside it, in the casing the files have on disk (Windows takes any).
     pub(crate) fn relative_path(&self, path: &Path) -> Option<String> {
+        let relative = self.relative_path_as_given(path)?;
+        Some(self.on_disk_casing(&relative))
+    }
+
+    /// `relative` with each part in the casing the file system has for it, as
+    /// far as the path exists. Trees, tracked files and pending changes are
+    /// keyed by these strings, which are case-sensitive.
+    fn on_disk_casing(&self, relative: &str) -> String {
+        if !cfg!(windows) {
+            return relative.to_string();
+        }
+        let mut directory = self.work_tree.clone();
+        let mut parts: Vec<String> = Vec::new();
+        let mut exists = true;
+        for part in relative.split('/') {
+            let mut actual = part.to_string();
+            if exists {
+                let found = std::fs::read_dir(&directory).ok().and_then(|entries| {
+                    let mut similar = None;
+                    for entry in entries.flatten() {
+                        let name = entry.file_name().to_string_lossy().into_owned();
+                        if name == part {
+                            return Some(name);
+                        }
+                        if name.to_lowercase() == part.to_lowercase() {
+                            similar = Some(name);
+                        }
+                    }
+                    similar
+                });
+                match found {
+                    Some(name) => actual = name,
+                    None => exists = false,
+                }
+            }
+            directory.push(&actual);
+            parts.push(actual);
+        }
+        parts.join("/")
+    }
+
+    fn relative_path_as_given(&self, path: &Path) -> Option<String> {
         let same = |left: &std::path::Component, right: &std::path::Component| {
             if cfg!(windows) {
                 left.as_os_str().to_string_lossy().to_lowercase()
@@ -1709,7 +1849,10 @@ impl SnapshotStore {
         let components: Vec<std::path::Component> = path.components().collect();
         let inside = |components: &[std::path::Component]| -> Option<String> {
             if components.len() <= root.len()
-                || !root.iter().zip(components).all(|(root, part)| same(root, part))
+                || !root
+                    .iter()
+                    .zip(components)
+                    .all(|(root, part)| same(root, part))
             {
                 return None;
             }
@@ -3505,6 +3648,54 @@ mod tests {
 
     /// SOLO: Recording many pending files, as quitting with many terminals
     /// does: how long it takes (G59).
+    /// A rollback to a tree recorded file by file whose files were forgotten
+    /// is refused, never compared with the whole folder.
+    #[test]
+    fn test_forgotten_rollback_paths_are_refused() {
+        let (_temp, repository, storage) = repository();
+        let store = SnapshotStore::open(&repository, &storage).unwrap();
+        let tree = store.snapshot().unwrap();
+        with_state(&store.store_dir, |state| {
+            state.remember_rollback_paths(tree.clone(), vec!["file.txt".to_string()], Vec::new());
+            // Too many others after it: it's forgotten.
+            for ix in 0..=MAX_ROLLBACK_PATHS {
+                state.remember_rollback_paths(format!("{ix:040}"), Vec::new(), Vec::new());
+            }
+        });
+        let error = store.snapshot_for_rollback(&tree).unwrap_err();
+        assert!(
+            error.downcast_ref::<RollbackForgotten>().is_some(),
+            "{error:#}"
+        );
+        // A tree that was never recorded file by file is a whole snapshot.
+        assert!(store.snapshot_for_rollback(&"f".repeat(40)).is_ok());
+    }
+
+    /// Windows takes any casing of a path: the relative path is in the
+    /// casing the file has, which trees and pending changes are keyed by.
+    #[cfg(windows)]
+    #[test]
+    fn test_relative_path_has_the_casing_on_disk() {
+        let (_temp, repository, storage) = repository();
+        std::fs::create_dir_all(repository.join("Assets")).unwrap();
+        std::fs::write(repository.join("Assets").join("Main.rs"), "x\n").unwrap();
+        let store = SnapshotStore::open(&repository, &storage).unwrap();
+        assert_eq!(
+            store
+                .relative_path(&repository.join("ASSETS").join("MAIN.RS"))
+                .as_deref(),
+            Some("Assets/Main.rs")
+        );
+        // A file that isn't there (deleted) keeps the casing it was given
+        // below the directories that are.
+        assert_eq!(
+            store
+                .relative_path(&repository.join("ASSETS").join("Gone.rs"))
+                .as_deref(),
+            Some("Assets/Gone.rs")
+        );
+    }
+
     #[test]
     fn test_recording_many_pending_files_is_quick() {
         use super::super::pending::{self, PendingFile, Version};

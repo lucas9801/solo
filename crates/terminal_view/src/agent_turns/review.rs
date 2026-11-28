@@ -42,8 +42,9 @@ use super::pending::{
     self, PendingFile, Rejection, ReviewComment, UnrecordedFile, Version, normalized_text,
 };
 use super::snapshot::{
-    ChangedFile, FileChange, MAX_UNTRACKED_FILE_BYTES, PartlyRestored, SnapshotStore, TreeId,
-    MixedRollback, TreePin, WorkTreeChanged, changed_large_files, linked_ancestor,
+    ChangedFile, FileChange, MAX_UNTRACKED_FILE_BYTES, MixedRollback, PartlyRestored,
+    RollbackForgotten, SnapshotStore, TreeId, TreePin, WorkTreeChanged, changed_large_files,
+    linked_ancestor,
 };
 use super::{AgentTurn, AgentTurns, locked_files};
 use crate::TerminalView;
@@ -200,6 +201,9 @@ pub(crate) struct AgentTurnReview {
     files: Vec<ReviewFile>,
     /// Files not shown because they aren't text.
     skipped_files: usize,
+    /// SOLO: The files rolling back leaves alone because another terminal's
+    /// agent has them too (the confirmation lists them).
+    other_terminal_files: Vec<String>,
     /// SOLO: Large untracked files that changed, which no snapshot has: not
     /// shown, and not rolled back (G51).
     large_files: Vec<String>,
@@ -415,6 +419,7 @@ impl AgentTurnReview {
             focus_handle: cx.focus_handle(),
             files: Vec::new(),
             skipped_files: 0,
+            other_terminal_files: Vec::new(),
             large_files: Vec::new(),
             mode: Mode::Pending,
             loading: false,
@@ -579,17 +584,24 @@ impl AgentTurnReview {
                         (turn.after.clone(), turn.changed.clone(), None)
                     };
                     let shown = confirming.then(|| after.clone());
+                    let left_alone = if confirming {
+                        store.rollback_left_alone(&before)
+                    } else {
+                        Vec::new()
+                    };
                     anyhow::Ok((
                         load_bases(&store, &before, &after, changed),
                         shown,
                         large_files,
+                        left_alone,
                     ))
                 })
                 .await;
             let (bases, mut skipped) = match loaded {
-                Ok((loaded, shown, large_files)) => {
+                Ok((loaded, shown, large_files, left_alone)) => {
                     this.update(cx, |this, _| {
                         this.confirmed_tree = shown;
+                        this.other_terminal_files = left_alone;
                         if let Some(large_files) = large_files {
                             this.large_files = large_files;
                         }
@@ -3293,26 +3305,58 @@ impl AgentTurnReview {
                 .collect(),
             _ => changes.unrecorded.iter().collect(),
         };
-        if files.is_empty() {
+        let note: SharedString = if rolling_back {
+            tr("Not rolled back", "不会回滚").into()
+        } else {
+            tr("No earlier version", "没有改动前的内容").into()
+        };
+        let mut entries: Vec<(String, FileChange, SharedString)> = files
+            .iter()
+            .map(|file| (file.path.clone(), file.change, note.clone()))
+            .collect();
+        if rolling_back {
+            let other: SharedString = tr(
+                "Not rolled back (another terminal changed it)",
+                "不会回滚（另一个终端改过它）",
+            )
+            .into();
+            for path in &self.other_terminal_files {
+                entries.push((path.clone(), FileChange::Modified, other.clone()));
+            }
+        }
+        if entries.is_empty() {
             return None;
         }
+        // Only the first rows are built: this is rendered every frame.
+        let (shown, more) = unrecorded_rows_shown(entries.len());
+        entries.truncate(shown);
         let workspace = self.terminal_view.upgrade()?.read(cx).workspace.clone();
         let colors = cx.theme().colors();
-        let note = if rolling_back {
-            tr("Not rolled back", "不会回滚")
-        } else {
-            tr("No earlier version", "没有改动前的内容")
-        };
-        let rows: Vec<AnyElement> = files
+        let more_row = (more > 0).then(|| {
+            let text = if is_chinese() {
+                format!("另外还有 {more} 个文件")
+            } else {
+                format!("and {more} more files")
+            };
+            h_flex()
+                .w_full()
+                .h(rems_from_px(32_f32))
+                .flex_none()
+                .px_3()
+                .child(Label::new(text).size(LabelSize::XSmall).color(Color::Muted))
+                .into_any_element()
+        });
+        let rows: Vec<AnyElement> = entries
             .iter()
             .enumerate()
-            .map(|(ix, file)| {
-                let (directory, name) = match file.path.rsplit_once('/') {
+            .map(|(ix, (path, change, note))| {
+                let (directory, name) = match path.rsplit_once('/') {
                     Some((directory, name)) => (directory.to_string(), name.to_string()),
-                    None => (String::new(), file.path.clone()),
+                    None => (String::new(), path.clone()),
                 };
-                let abs_path = changes.store.abs_path(&file.path);
-                let openable = file.change != FileChange::Deleted;
+                let abs_path = changes.store.abs_path(path);
+                let note = note.clone();
+                let openable = *change != FileChange::Deleted;
                 let workspace = workspace.clone();
                 h_flex()
                     .id(("unrecorded-file", ix))
@@ -3355,11 +3399,7 @@ impl AgentTurnReview {
                             .truncate(),
                     )
                     .child(div().flex_1())
-                    .child(
-                        Label::new(note)
-                            .size(LabelSize::XSmall)
-                            .color(Color::Muted),
-                    )
+                    .child(Label::new(note).size(LabelSize::XSmall).color(Color::Muted))
                     .into_any_element()
             })
             .collect();
@@ -3371,6 +3411,7 @@ impl AgentTurnReview {
                 .max_h(rems_from_px(160_f32))
                 .overflow_y_scroll()
                 .children(rows)
+                .children(more_row)
                 .into_any_element(),
         )
     }
@@ -3690,12 +3731,27 @@ fn diagnostics_message(diagnostics: &[TurnDiagnostic], directory: &std::path::Pa
 
 /// The text files among `changed`, with their contents before `before` and
 /// in `after`; and how many weren't text.
+/// SOLO: How many rows of files listed by name the page builds.
+const MAX_UNRECORDED_ROWS: usize = 200;
+
+/// The rows built of `total` files, and how many more there are.
+fn unrecorded_rows_shown(total: usize) -> (usize, usize) {
+    let shown = total.min(MAX_UNRECORDED_ROWS);
+    (shown, total - shown)
+}
+
 /// SOLO: Why nothing was rolled back, for the page: in the UI's language.
 fn refusal_message(error: &anyhow::Error) -> SharedString {
     if error.downcast_ref::<MixedRollback>().is_some() {
         tr(
             "Nothing was rolled back: these turns were recorded in different ways (the folder was too big to snapshot for some), so they can't be rolled back together. Roll back the turns one at a time.",
             "没有回滚：这些轮的记录方式不同（有的轮文件夹太大无法整体快照），不能一起回滚。请逐轮回滚。",
+        )
+        .into()
+    } else if error.downcast_ref::<RollbackForgotten>().is_some() {
+        tr(
+            "Nothing was rolled back: Solo no longer remembers which files this rollback covers (too many rollbacks were opened). Close this page and open the turn again.",
+            "没有回滚：Solo 已不记得这次回滚涉及哪些文件（打开过太多次回滚）。请关掉这个页面，重新打开这一轮。",
         )
         .into()
     } else if error.downcast_ref::<WorkTreeChanged>().is_some() {
@@ -3707,7 +3763,10 @@ fn refusal_message(error: &anyhow::Error) -> SharedString {
     } else {
         format!(
             "{}: {error:#}",
-            tr("Nothing was rolled back. Rollback failed", "没有回滚。回滚失败")
+            tr(
+                "Nothing was rolled back. Rollback failed",
+                "没有回滚。回滚失败"
+            )
         )
         .into()
     }
@@ -5608,6 +5667,17 @@ mod tests {
         assert_eq!(
             test.fs.load(&test.repository.join("a.txt")).await.unwrap(),
             ten_lines(&[(2, "TWO")])
+        );
+    }
+
+    /// SOLO: The files listed by name are built a screenful at a time, with
+    /// a line for the rest.
+    #[test]
+    fn test_unrecorded_rows_are_capped() {
+        assert_eq!(unrecorded_rows_shown(3), (3, 0));
+        assert_eq!(
+            unrecorded_rows_shown(5000),
+            (MAX_UNRECORDED_ROWS, 5000 - MAX_UNRECORDED_ROWS)
         );
     }
 

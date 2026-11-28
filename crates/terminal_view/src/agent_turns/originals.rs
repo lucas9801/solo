@@ -147,7 +147,10 @@ pub(crate) fn read(directory: &Path) -> Vec<Original> {
         if path.extension().is_none_or(|extension| extension != "json") {
             continue;
         }
-        let Some(name) = path.file_stem().map(|name| name.to_string_lossy().into_owned()) else {
+        let Some(name) = path
+            .file_stem()
+            .map(|name| name.to_string_lossy().into_owned())
+        else {
             continue;
         };
         // Being written, maybe: read again later.
@@ -200,7 +203,10 @@ pub(crate) fn mark_ingested(directory: &Path, originals: &[&Original]) {
             .and_then(|contents| Ok(std::fs::write(&temporary, contents)?))
             .and_then(|()| Ok(std::fs::rename(&temporary, &path)?));
         if let Err(error) = written {
-            log::warn!("failed to note that {:?} was read: {error:#}", original.path);
+            log::warn!(
+                "failed to note that {:?} was read: {error:#}",
+                original.path
+            );
             continue;
         }
         if let Kept::File(copy) = &original.kept
@@ -333,7 +339,9 @@ pub(crate) fn disable(directory: &Path, root: &Path) {
             Ok(()) => {}
             Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
             // Still there (the hook has it open, say): tried again next time.
-            Err(error) => log::warn!("failed to turn off keeping originals in {directory:?}: {error}"),
+            Err(error) => {
+                log::warn!("failed to turn off keeping originals in {directory:?}: {error}")
+            }
         }
         return;
     }
@@ -361,11 +369,6 @@ pub(crate) fn exclude(directory: &Path, path: &Path) {
     if let Err(error) = write_enabled(directory, &enabled) {
         log::warn!("failed to update {directory:?}: {error}");
     }
-}
-
-/// Whether the hook is on for the terminal's folder at all.
-pub(crate) fn is_enabled(directory: &Path) -> bool {
-    directory.join(ENABLED_FILE).exists()
 }
 
 /// The folders the hook keeps files in.
@@ -396,28 +399,16 @@ pub(crate) fn excluded_folders(directory: &Path) -> Vec<PathBuf> {
 /// a file `inside` the folder the turn is in, is from a turn that never ended
 /// or from a time the folder was snapshotted as a whole: it's not what the
 /// user accepted of anything, so it's removed, and a later edit keeps the
-/// file again. Without the switch, none.
+/// file again.
 pub(crate) fn read_between(
     directory: &Path,
     started_ms: u64,
     ended_ms: u64,
     inside: impl Fn(&Path) -> bool,
 ) -> Vec<Original> {
-    if !is_enabled(directory) {
-        return Vec::new();
-    }
-    read_window(directory, started_ms, ended_ms, inside)
-}
-
-/// [`read_between`] whether or not the switch is on: for a turn in a folder
-/// that was snapshotted as a whole, where the hook may have kept files in
-/// the time before the snapshot turned it off.
-pub(crate) fn read_window(
-    directory: &Path,
-    started_ms: u64,
-    ended_ms: u64,
-    inside: impl Fn(&Path) -> bool,
-) -> Vec<Original> {
+    // Whether the switch is on doesn't matter: a later turn's folder being
+    // snapshotted as a whole turns it off, and this turn's notes are still
+    // there to read.
     let mut recent = Vec::new();
     for original in read(directory) {
         if original.ingested || original.at_ms >= started_ms && original.at_ms <= ended_ms {

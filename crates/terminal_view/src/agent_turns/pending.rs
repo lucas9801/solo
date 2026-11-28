@@ -18,7 +18,9 @@ use collections::HashMap;
 use serde::{Deserialize, Serialize};
 
 use super::diagnostics::TurnDiagnostics;
-use super::snapshot::{ChangedFile, FileChange, LargeFile, MAX_UNTRACKED_FILE_BYTES, SnapshotStore, TreeId};
+use super::snapshot::{
+    ChangedFile, FileChange, LargeFile, MAX_UNTRACKED_FILE_BYTES, SnapshotStore, TreeId,
+};
 
 /// A version of a file.
 #[derive(Clone, Debug, PartialEq, Eq)]
