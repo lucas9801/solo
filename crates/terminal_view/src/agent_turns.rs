@@ -5340,7 +5340,7 @@ mod tests {
 
         let turn = turns.read_with(cx, |turns, _| turns.turn(id_a, 1).cloned().unwrap());
         assert_eq!(turn.created, vec!["new_a.txt".to_string()]);
-        let store = turn.store.clone();
+        let store = turn.store;
         let rollback = turns.read_with(cx, |turns, _| {
             turns.rollback_befores(id_a, 1, store.store_dir())
         });
@@ -5409,7 +5409,7 @@ mod tests {
         std::fs::write(folder.join("a.txt"), "a file that is far too big\n").unwrap();
 
         let turn = turns.read_with(cx, |turns, _| turns.turn(terminal_id, 1).cloned().unwrap());
-        let store = turn.store.clone();
+        let store = turn.store;
         let rollback = turns.read_with(cx, |turns, _| {
             turns.rollback_befores(terminal_id, 1, store.store_dir())
         });
