@@ -5716,7 +5716,7 @@ mod tests {
             let changes = turns.pending_changes(terminal_id).unwrap();
             // Not v0: nothing was kept of a.txt in this turn, so it's listed.
             assert!(
-                changes.files.get("a.txt").is_none(),
+                !changes.files.contains_key("a.txt"),
                 "{:?}",
                 changes.files.get("a.txt")
             );
