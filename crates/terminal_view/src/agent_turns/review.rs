@@ -861,12 +861,14 @@ impl AgentTurnReview {
     ) {
         self.skipped_files = skipped_files;
         let wanted: Vec<PathBuf> = files.iter().map(|file| file.abs_path.clone()).collect();
-        let removed: Vec<PathKey> = self
+        let mut removed: Vec<PathKey> = self
             .files
             .iter()
             .filter(|file| !wanted.contains(&file.abs_path))
             .map(|file| file.path_key.clone())
             .collect();
+        // The multibuffer takes paths in order; the files shown may not be.
+        removed.sort();
         self.files.retain(|file| wanted.contains(&file.abs_path));
         if !removed.is_empty() {
             self.multibuffer.update(cx, |multibuffer, cx| {
