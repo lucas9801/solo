@@ -135,7 +135,7 @@ nothing to clean up there.
 | --- | --- |
 | `%APPDATA%\Solo` | Settings: `settings.json`, `keymap.json`, `tasks.json`, `debug.json`, `AGENTS.md`, `workflows.json` (saved commands) |
 | `%LOCALAPPDATA%\Solo` | Data: `logs\`, `db\` (workspace and session state), `extensions\`, `languages\` (downloaded language servers), `node\`, `external_agents\`, `terminal_sessions\` (restored terminal contents, removed after 30 days), `agent_turns\` (agent turn snapshots), `terminal-host\` (the terminal host's copy), `hang_traces\` |
-| `%LOCALAPPDATA%\Solo\browser` | The built-in browser's cookies, site data and element screenshots (`picks\`, kept for a week) |
+| `%LOCALAPPDATA%\Solo\browser` | The built-in browser's cookies, site data and element screenshots (`picks\`, kept for a week). The pages it visited (the address bar's suggestions) and the zoom set for each site are in `db\`, with the rest of Solo's state |
 | `%LOCALAPPDATA%\Solo\solo-shell-integration` | Shell integration scripts and the files agents get for their status hooks (Claude Code's settings, Copilot's plugin, OpenCode's and Pi's plugins, ...). Solo Code keeps them in its package folder. Solo 2.5.2 and earlier used `%TEMP%\solo-shell-integration`; Solo still writes copies there while that folder exists, for terminals an older Solo started |
 | `%TEMP%\solo-update` | Update installers downloaded by Solo installed with the GitHub installer, and their logs |
 | `.solo\` in a project | Project settings, tasks and debug scenarios (Zed's `.zed\` is read too) |
@@ -430,13 +430,32 @@ without it, the tab says so and offers the download).
   viewport (desktop, tablet 768 x 1024, phone 390 x 844), **Pick**, and the
   `...` menu: developer tools (`f12`), find in page (`ctrl-f`), open in the
   system browser, copy address.
+- **Tab icon**: a tab shows the page's own icon (16 pixels, taken from what
+  the page has already loaded; Solo makes no request of its own for it), and
+  a globe while the page has none or is still loading.
+- **Address suggestions**: while you type in the address bar, a list shows the
+  other tabs that are open (marked *Open*; choosing one switches to it)
+  followed by pages visited before, the most visited first and then the most
+  recent, at most 8. Every word typed has to be in the address or the title.
+  `down` and `up` choose (they wrap around), `enter` opens the choice,
+  `esc` closes the list; with nothing chosen `enter` opens what you typed.
+  Visited pages are only http and https pages and local HTML files, and a
+  page counts once however often it is reloaded; addresses are kept without
+  user name, password and the part after `#`. They are kept in Solo's
+  database on this computer. **Settings > Browser > Clear Browsing History**
+  deletes them (open tabs and zoom are not touched).
+- **Zoom**: `ctrl`+wheel and `ctrl`+`+` / `-` zoom the page. When the zoom is
+  not 100%, a button with the percentage (90%, say) sits at the right end of
+  the address bar; click it to go back to 100%. Each site (by its host name,
+  any port) keeps its own zoom, which any tab that opens it uses. Local files
+  have no site and are not remembered.
 - Links that open a new window open a new tab. Open tabs come back after a
   restart (only their addresses are kept).
 - While a page has focus, Solo's shortcuts with `ctrl` or `alt` (and function
   keys) still work, except those pages need for text: `ctrl-a/c/v/x/z/y`,
   word moves and deletes, `ctrl-b/i/u/k`, `ctrl-enter`. `esc` and `tab` stay
   with the page.
-- Cookies and site data are kept in `%LOCALAPPDATA%\Solo\browser`.
+- Cookies and site data are kept in `%LOCALAPPDATA%\Solo\browser`; the pages visited and the zoom of each site in Solo's database (`%LOCALAPPDATA%\Solo\db`).
 
 **Comments on page elements.** **Pick** outlines the element under the mouse
 with its selector and size; clicking one (the page's own click handlers don't

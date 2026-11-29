@@ -25,18 +25,22 @@ use futures::channel::mpsc::UnboundedSender;
 use gpui::Modifiers;
 use webview2_com::{
     AcceleratorKeyPressedEventHandler, CallDevToolsProtocolMethodCompletedHandler,
-    CoreWebView2EnvironmentOptions, CreateCoreWebView2ControllerCompletedHandler,
-    CreateCoreWebView2EnvironmentCompletedHandler, DocumentTitleChangedEventHandler,
-    ExecuteScriptCompletedHandler, FocusChangedEventHandler, HistoryChangedEventHandler,
+    ClearBrowsingDataCompletedHandler, CoreWebView2EnvironmentOptions,
+    CreateCoreWebView2ControllerCompletedHandler, CreateCoreWebView2EnvironmentCompletedHandler,
+    DocumentTitleChangedEventHandler, ExecuteScriptCompletedHandler, FaviconChangedEventHandler,
+    FocusChangedEventHandler, GetFaviconCompletedHandler, HistoryChangedEventHandler,
     Microsoft::Web::WebView2::Win32::*, NavigationCompletedEventHandler,
     NavigationStartingEventHandler, NewWindowRequestedEventHandler, SourceChangedEventHandler,
-    WebMessageReceivedEventHandler, take_pwstr,
+    WebMessageReceivedEventHandler, ZoomFactorChangedEventHandler, take_pwstr,
 };
 use windows::{
     Win32::{
         Foundation::{HMODULE, HWND, LPARAM, RECT, WPARAM},
         Graphics::Gdi::{CombineRgn, CreateRectRgn, DeleteObject, HRGN, RGN_DIFF, SetWindowRgn},
-        System::LibraryLoader::{GetProcAddress, LoadLibraryW},
+        System::{
+            Com::IStream,
+            LibraryLoader::{GetProcAddress, LoadLibraryW},
+        },
         UI::{
             Input::KeyboardAndMouse::{
                 GetFocus, GetKeyState, MAPVK_VK_TO_CHAR, MapVirtualKeyW, SetFocus, VK_CONTROL,
@@ -71,6 +75,12 @@ pub enum HostEvent {
     NewWindow(NewWindowRequest),
     GotFocus,
     WebMessage(String),
+    /// The page's icon as PNG, or `None` when it has none.
+    Favicon(Option<Vec<u8>>),
+    /// The zoom factor changed (1.0 is 100%).
+    ZoomChanged(f64),
+    /// A navigation finished loading the page. A failed one does not send this.
+    NavigationSucceeded,
 }
 
 /// A window the page asked for, held open until a new tab's web view takes
@@ -512,6 +522,46 @@ impl WebViewHost {
         }
     }
 
+    /// Asks the web view to forget the pages it visited (the profile is
+    /// shared by all tabs).
+    pub fn clear_browsing_history(&self) {
+        let Some(webview) = self.webview() else {
+            return;
+        };
+        unsafe {
+            let Ok(profile) = webview
+                .cast::<ICoreWebView2_13>()
+                .and_then(|webview| webview.Profile())
+                .and_then(|profile| profile.cast::<ICoreWebView2Profile2>())
+            else {
+                return;
+            };
+            profile
+                .ClearBrowsingData(
+                    COREWEBVIEW2_BROWSING_DATA_KINDS_BROWSING_HISTORY,
+                    &ClearBrowsingDataCompletedHandler::create(Box::new(|result| {
+                        if let Err(error) = result {
+                            log::warn!("clearing the web view's history: {error}");
+                        }
+                        Ok(())
+                    })),
+                )
+                .log_failure("ClearBrowsingData");
+        }
+    }
+
+    /// Sets the zoom factor (1.0 is 100%).
+    pub fn set_zoom(&self, factor: f64) {
+        let controller = self.inner.borrow().controller.clone();
+        if let Some(controller) = controller {
+            unsafe {
+                controller
+                    .SetZoomFactor(factor)
+                    .log_failure("SetZoomFactor")
+            };
+        }
+    }
+
     /// Opens WebView2's own find bar in the page.
     pub fn find(&self) -> bool {
         let Some(webview) = self.webview() else {
@@ -862,8 +912,59 @@ fn setup_controller(
 
         let tx = events.clone();
         webview.add_NavigationCompleted(
-            &NavigationCompletedEventHandler::create(Box::new(move |_, _| {
+            &NavigationCompletedEventHandler::create(Box::new(move |_, args| {
+                // Whatever goes wrong here, the page has stopped loading.
+                let mut success = BOOL::default();
+                let succeeded = args
+                    .is_some_and(|args| args.IsSuccess(&mut success).is_ok() && success.as_bool());
+                if succeeded {
+                    tx.unbounded_send(HostEvent::NavigationSucceeded).ok();
+                }
                 tx.unbounded_send(HostEvent::Loading(false)).ok();
+                Ok(())
+            })),
+            &mut token,
+        )?;
+
+        // Needs a newer runtime: without it tabs keep the globe.
+        if let Ok(webview15) = webview.cast::<ICoreWebView2_15>() {
+            let tx = events.clone();
+            webview15.add_FaviconChanged(
+                &FaviconChangedEventHandler::create(Box::new(move |webview, _| {
+                    let Some(webview15) =
+                        webview.and_then(|webview| webview.cast::<ICoreWebView2_15>().ok())
+                    else {
+                        return Ok(());
+                    };
+                    let tx = tx.clone();
+                    webview15.GetFavicon(
+                        COREWEBVIEW2_FAVICON_IMAGE_FORMAT_PNG,
+                        &GetFaviconCompletedHandler::create(Box::new(move |result, stream| {
+                            let bytes = match (result, stream) {
+                                (Ok(()), Some(stream)) => read_stream(&stream),
+                                _ => Vec::new(),
+                            };
+                            tx.unbounded_send(HostEvent::Favicon(
+                                (!bytes.is_empty()).then_some(bytes),
+                            ))
+                            .ok();
+                            Ok(())
+                        })),
+                    )?;
+                    Ok(())
+                })),
+                &mut token,
+            )?;
+        }
+
+        let tx = events.clone();
+        controller.add_ZoomFactorChanged(
+            &ZoomFactorChangedEventHandler::create(Box::new(move |controller, _| {
+                if let Some(controller) = controller {
+                    let mut factor = 1.0f64;
+                    controller.ZoomFactor(&mut factor)?;
+                    tx.unbounded_send(HostEvent::ZoomChanged(factor)).ok();
+                }
                 Ok(())
             })),
             &mut token,
@@ -993,6 +1094,28 @@ fn setup_controller(
         events.unbounded_send(HostEvent::Ready).ok();
     }
     Ok(())
+}
+
+/// Everything in `stream`, up to a size no icon needs more than.
+fn read_stream(stream: &IStream) -> Vec<u8> {
+    const LIMIT: usize = 2 * 1024 * 1024;
+    let mut bytes = Vec::new();
+    let mut chunk = [0u8; 4096];
+    while bytes.len() < LIMIT {
+        let mut read = 0u32;
+        let result = unsafe {
+            stream.Read(
+                chunk.as_mut_ptr().cast(),
+                chunk.len() as u32,
+                Some(&mut read),
+            )
+        };
+        if result.is_err() || read == 0 {
+            break;
+        }
+        bytes.extend_from_slice(&chunk[..read as usize]);
+    }
+    bytes
 }
 
 /// The modifiers held now and the GPUI name of `vk` without shift applied, or

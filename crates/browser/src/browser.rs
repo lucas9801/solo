@@ -17,7 +17,7 @@ mod webview2;
 
 use gpui::{App, AppContext as _, Context, WeakEntity, Window};
 use settings::{RegisterSetting, Settings};
-use solo_actions::browser::{OpenBrowser, OpenUrl};
+use solo_actions::browser::{ClearBrowsingHistory, OpenBrowser, OpenUrl};
 use workspace::{Toast, Workspace, notifications::NotificationId};
 
 pub use address::{LinkTarget, OpenLinksIn, link_target};
@@ -47,6 +47,7 @@ pub fn init(cx: &mut App) {
     workspace::register_serializable_item::<BrowserView>(cx);
     agent_control::init(cx);
     clean_up_picks(cx);
+    cx.on_action(|_: &ClearBrowsingHistory, cx| browser_view::clear_browsing_history(cx));
     cx.observe_new(|workspace: &mut Workspace, _, _| {
         workspace
             .register_action(|workspace, _: &OpenBrowser, window, cx| {

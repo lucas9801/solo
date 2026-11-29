@@ -17,6 +17,12 @@ When you build a web page, you check the agent's work in a browser and come back
 
 Back, forward, reload, the address (`5173` means `http://localhost:5173/`), desktop, tablet and phone viewports, **Pick**, and the `...` menu: developer tools (`f12`), find in page (`ctrl-f`), open in the system browser, copy address.
 
+## Icons, address suggestions and zoom
+
+- A tab shows the page's own icon, and a globe when it has none or is still loading.
+- Typing in the address bar lists the tabs that are open, then pages visited before (the most visited first, at most 8). `up` and `down` choose, `enter` opens, `esc` closes. The list is kept on this computer; Settings > Browser > **Clear Browsing History** deletes it.
+- When a page is not at 100%, a button at the right end of the address bar shows the zoom; click it to go back to 100%. Each site remembers its own zoom.
+
 ## Comments on the page
 
 1. Click **Pick**: the element under the mouse is outlined with its selector and size.

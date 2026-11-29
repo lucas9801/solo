@@ -3,20 +3,22 @@
 use std::{
     cell::{Cell, RefCell},
     rc::Rc,
+    sync::Arc,
 };
 
 use editor::{Editor, EditorEvent};
 use futures::{StreamExt as _, channel::mpsc};
 use gpui::{
     Action as _, AnyElement, App, Bounds, ClipboardItem, Context, Element, ElementId, Entity,
-    EventEmitter, FocusHandle, Focusable, GlobalElementId, Hitbox, HitboxBehavior, HitboxId,
-    InspectorElementId, IntoElement, LayoutId, ParentElement, Pixels, Render, SharedString, Styled,
-    Subscription, Task, WeakEntity, Window, actions, div, prelude::*, px,
+    EventEmitter, FocusHandle, Focusable, GlobalElementId, Hitbox, HitboxBehavior, HitboxId, Image,
+    ImageFormat, InspectorElementId, IntoElement, LayoutId, ObjectFit, ParentElement, Pixels,
+    Render, SharedString, Styled, Subscription, Task, WeakEntity, Window, actions, div, img,
+    prelude::*, px,
 };
 use project::Project;
 use ui::{
-    ButtonStyle, ContextMenu, Icon, IconButton, IconName, IconSize, Label, LabelSize, PopoverMenu,
-    Tooltip, prelude::*,
+    ButtonSize, ButtonStyle, ContextMenu, Icon, IconButton, IconName, IconSize, Label, LabelSize,
+    PopoverMenu, Tooltip, prelude::*,
 };
 use util::{ResultExt as _, i18n::tr};
 use workspace::{
@@ -27,9 +29,12 @@ use workspace::{
 use solo_actions::agent_terminal::{PageComment, PageSource, SendPageCommentsToAgent};
 
 use crate::{
-    address::{display_address, normalize_address},
+    address::{
+        OpenTab, Suggestion, SuggestionSource, display_address, normalize_address, same_page,
+        site_of, suggest,
+    },
     host::{EnvironmentConfig, ForwardedKeys, Host, HostEvent, NewWindowRequest},
-    persistence::BrowserDb,
+    persistence::{BrowserDb, BrowsingHistory, SiteZoom},
     pick::{PickedElement, resolve_source, short_text, truncate_html, unique_selector},
 };
 
@@ -101,6 +106,8 @@ enum HostState {
 
 pub enum BrowserEvent {
     TitleChanged,
+    /// Only the tab's icon changed: nothing to save.
+    IconChanged,
 }
 
 pub struct BrowserView {
@@ -124,6 +131,24 @@ pub struct BrowserView {
     last_pick_seq: u64,
     comments: Vec<PageComment>,
     popup: Option<CommentPopup>,
+    /// The page's own icon; the globe until the page has told one.
+    favicon: Option<Arc<Image>>,
+    /// The site the zoom below belongs to (see [`site_of`]).
+    zoom_site: Option<String>,
+    zoom_percent: u32,
+    suggestions: Vec<Suggestion>,
+    /// The open tabs the suggestions came from, by `SuggestionSource::OpenTab`.
+    suggestion_tabs: Vec<WeakEntity<BrowserView>>,
+    /// The address last counted as a visit: loading it again (a reload, or a
+    /// tab restored at start) does not count again.
+    counted_url: Option<String>,
+    /// The zoom this view asked the web view for and has not heard back
+    /// about: the change that comes is not the person's.
+    programmatic_zoom: Option<u32>,
+    #[cfg(test)]
+    zoom_requests: Vec<u32>,
+    selected_suggestion: Option<usize>,
+    address_bounds: Rc<Cell<Option<Bounds<Pixels>>>>,
     _subscriptions: Vec<Subscription>,
     _events_task: Option<Task<()>>,
 }
@@ -156,6 +181,8 @@ impl BrowserView {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> Self {
+        SiteZoom::ensure_global(cx);
+        BrowsingHistory::ensure_global(cx);
         let focus_handle = cx.focus_handle();
         let address_editor = cx.new(|cx| {
             let mut editor = Editor::single_line(window, cx);
@@ -253,7 +280,7 @@ impl BrowserView {
             }));
         }
 
-        Self {
+        let view = Self {
             focus_handle,
             address_editor,
             url: url.unwrap_or_default(),
@@ -273,9 +300,22 @@ impl BrowserView {
             last_pick_seq: 0,
             comments: Vec::new(),
             popup: None,
+            favicon: None,
+            zoom_site: None,
+            zoom_percent: 100,
+            suggestions: Vec::new(),
+            suggestion_tabs: Vec::new(),
+            counted_url: None,
+            programmatic_zoom: None,
+            #[cfg(test)]
+            zoom_requests: Vec::new(),
+            selected_suggestion: None,
+            address_bounds: Rc::new(Cell::new(None)),
             _subscriptions: subscriptions,
             _events_task: events_task,
-        }
+        };
+        register_tab(cx.weak_entity(), cx);
+        view
     }
 
     pub fn url(&self) -> &str {
@@ -300,15 +340,132 @@ impl BrowserView {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        if let EditorEvent::Blurred = event {
-            // Show where the page is, not the half-typed text.
-            let shown = display_address(&self.url);
-            self.address_editor
-                .update(cx, |editor, cx| editor.set_text(shown, window, cx));
+        match event {
+            EditorEvent::Blurred => {
+                // Show where the page is, not the half-typed text.
+                let shown = display_address(&self.url);
+                self.address_editor
+                    .update(cx, |editor, cx| editor.set_text(shown, window, cx));
+                self.clear_suggestions(cx);
+            }
+            EditorEvent::BufferEdited => self.refresh_suggestions(window, cx),
+            _ => {}
         }
     }
 
+    fn clear_suggestions(&mut self, cx: &mut Context<Self>) {
+        if !self.suggestions.is_empty() {
+            self.suggestions.clear();
+            self.suggestion_tabs.clear();
+            self.selected_suggestion = None;
+            cx.notify();
+        }
+    }
+
+    /// Lists the open tabs and visited pages that fit what is typed. Text the
+    /// program put there (the page's own address) is not a question.
+    fn refresh_suggestions(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let typed = self.address_editor.read(cx).text(cx);
+        let typing = self.address_editor.focus_handle(cx).is_focused(window)
+            && typed != display_address(&self.url);
+        if !typing {
+            self.clear_suggestions(cx);
+            return;
+        }
+        let tabs = self.other_tabs(cx);
+        let open: Vec<OpenTab> = tabs.iter().map(|(tab, _)| tab.clone()).collect();
+        self.suggestions = suggest(&typed, &open, cx.global::<BrowsingHistory>().entries());
+        self.suggestion_tabs = tabs.iter().map(|(_, view)| view.downgrade()).collect();
+        self.selected_suggestion = None;
+        cx.notify();
+    }
+
+    /// The other browser tabs of this window.
+    fn other_tabs(&self, cx: &Context<Self>) -> Vec<(OpenTab, Entity<BrowserView>)> {
+        let Some(workspace) = self.workspace.upgrade() else {
+            return Vec::new();
+        };
+        let own_id = cx.entity_id();
+        workspace
+            .read(cx)
+            .items_of_type::<BrowserView>(cx)
+            .filter(|view| view.entity_id() != own_id)
+            .map(|view| {
+                let tab = {
+                    let page = view.read(cx);
+                    OpenTab {
+                        url: page.url.clone(),
+                        title: page.title.clone().unwrap_or_default(),
+                    }
+                };
+                (tab, view)
+            })
+            .collect()
+    }
+
+    fn select_suggestion(&mut self, delta: isize, cx: &mut Context<Self>) {
+        let count = self.suggestions.len();
+        if count == 0 {
+            return;
+        }
+        let next = match self.selected_suggestion {
+            None if delta > 0 => 0,
+            None => count - 1,
+            Some(current) => (current as isize + delta).rem_euclid(count as isize) as usize,
+        };
+        self.selected_suggestion = Some(next);
+        cx.notify();
+    }
+
+    /// Opens the suggestion: switches to the tab that has it, or loads it here.
+    fn choose_suggestion(&mut self, index: usize, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(suggestion) = self.suggestions.get(index).cloned() else {
+            return;
+        };
+        let tab = match suggestion.source {
+            SuggestionSource::OpenTab(position) => self
+                .suggestion_tabs
+                .get(position)
+                .and_then(|tab| tab.upgrade()),
+            SuggestionSource::History => None,
+        };
+        self.clear_suggestions(cx);
+        match tab {
+            Some(tab) => {
+                let workspace = self.workspace.clone();
+                // Not while this view is being updated: showing the tab reads it.
+                window.defer(cx, move |window, cx| {
+                    workspace
+                        .update(cx, |workspace, cx| {
+                            workspace.activate_item(&tab, true, true, window, cx)
+                        })
+                        .ok();
+                });
+                let shown = display_address(&self.url);
+                self.address_editor
+                    .update(cx, |editor, cx| editor.set_text(shown, window, cx));
+            }
+            None => {
+                self.navigate(suggestion.url, window, cx);
+                window.focus(&self.focus_handle, cx);
+            }
+        }
+    }
+
+    fn cancel_suggestions(&mut self, window: &mut Window, cx: &mut Context<Self>) -> bool {
+        if self.suggestions.is_empty() {
+            return false;
+        }
+        self.clear_suggestions(cx);
+        window.focus(&self.address_editor.focus_handle(cx), cx);
+        true
+    }
+
     fn confirm_address(&mut self, _: &menu::Confirm, window: &mut Window, cx: &mut Context<Self>) {
+        if let Some(index) = self.selected_suggestion {
+            self.choose_suggestion(index, window, cx);
+            return;
+        }
         let typed = self.address_editor.read(cx).text(cx);
         match normalize_address(&typed) {
             Some(url) => {
@@ -322,7 +479,12 @@ impl BrowserView {
         }
     }
 
-    fn handle_host_event(&mut self, event: HostEvent, window: &mut Window, cx: &mut Context<Self>) {
+    pub(crate) fn handle_host_event(
+        &mut self,
+        event: HostEvent,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
         match event {
             HostEvent::Ready => {
                 self.state = HostState::Ready;
@@ -343,6 +505,12 @@ impl BrowserView {
             }
             HostEvent::SourceChanged(url) => {
                 self.url = url;
+                let site = site_of(&self.url);
+                if site != self.zoom_site {
+                    self.zoom_site = site;
+                    self.set_favicon(None, cx);
+                    self.apply_site_zoom(cx);
+                }
                 if !self.address_editor.focus_handle(cx).is_focused(window) {
                     let shown = display_address(&self.url);
                     self.address_editor
@@ -352,6 +520,14 @@ impl BrowserView {
             }
             HostEvent::TitleChanged(title) => {
                 self.title = (!title.is_empty()).then_some(title);
+                if self.history_enabled()
+                    && let Some(title) = &self.title
+                {
+                    let db = BrowserDb::global(cx);
+                    cx.update_global::<BrowsingHistory, _>(|history, cx| {
+                        history.set_title(&self.url, title, &db, cx)
+                    });
+                }
                 cx.emit(BrowserEvent::TitleChanged);
             }
             HostEvent::HistoryChanged {
@@ -364,6 +540,8 @@ impl BrowserView {
             HostEvent::Loading(loading) => {
                 self.loading = loading;
                 if !loading {
+                    // The page may have started at another zoom than the site's.
+                    self.apply_site_zoom(cx);
                     // A new document starts without the emulated size, or
                     // the pick script.
                     self.applied_viewport = None;
@@ -388,7 +566,102 @@ impl BrowserView {
                 }
             }
             HostEvent::WebMessage(message) => self.handle_pick_message(&message, window, cx),
+            HostEvent::Favicon(bytes) => {
+                self.set_favicon(bytes.as_deref().and_then(favicon_image_from), cx)
+            }
+            HostEvent::ZoomChanged(factor) => self.zoom_changed(factor, cx),
+            HostEvent::NavigationSucceeded => self.record_visit(cx),
         }
+        cx.notify();
+    }
+
+    /// Whether the pages this tab shows go into the history.
+    fn history_enabled(&self) -> bool {
+        // SOLO: pages an agent opens in its own profile will stay out.
+        true
+    }
+
+    fn record_visit(&mut self, cx: &mut Context<Self>) {
+        if !self.history_enabled() {
+            return;
+        }
+        let count_visit = self
+            .counted_url
+            .as_deref()
+            .is_none_or(|last| !same_page(last, &self.url));
+        self.counted_url = Some(self.url.clone());
+        let db = BrowserDb::global(cx);
+        cx.update_global::<BrowsingHistory, _>(|history, cx| {
+            history.record(&self.url, self.title.as_deref(), count_visit, &db, cx)
+        });
+    }
+
+    /// Replaces the page's icon, freeing the one it had.
+    fn set_favicon(&mut self, favicon: Option<Arc<Image>>, cx: &mut Context<Self>) {
+        if self.favicon.is_none() && favicon.is_none() {
+            return;
+        }
+        if let Some(old) = std::mem::replace(&mut self.favicon, favicon) {
+            old.remove_asset(cx);
+        }
+        cx.emit(BrowserEvent::IconChanged);
+    }
+
+    /// The zoom the site of this page was given (100 when none).
+    fn site_zoom_percent(&self, cx: &App) -> u32 {
+        self.zoom_site
+            .as_deref()
+            .map_or(100, |site| cx.global::<SiteZoom>().percent(site))
+    }
+
+    /// Gives the page the zoom its site was set to. A page that is not a
+    /// site's (a local file, a new tab) keeps what it has.
+    fn apply_site_zoom(&mut self, cx: &App) {
+        if self.zoom_site.is_none() {
+            return;
+        }
+        let wanted = self.site_zoom_percent(cx);
+        if wanted != self.zoom_percent {
+            self.request_zoom(wanted);
+        }
+    }
+
+    fn request_zoom(&mut self, percent: u32) {
+        self.programmatic_zoom = Some(percent);
+        #[cfg(test)]
+        self.zoom_requests.push(percent);
+        if let Some(host) = &self.host {
+            host.set_zoom(f64::from(percent) / 100.0);
+        }
+    }
+
+    /// The page's zoom changed: by this view (see [`Self::request_zoom`]), or
+    /// by the person, which is their choice for the site.
+    fn zoom_changed(&mut self, factor: f64, cx: &mut Context<Self>) {
+        let percent = (factor * 100.0).round().clamp(1.0, 1000.0) as u32;
+        self.zoom_percent = percent;
+        if self.programmatic_zoom.take() == Some(percent) {
+            return;
+        }
+        self.remember_zoom(percent, cx);
+    }
+
+    fn remember_zoom(&mut self, percent: u32, cx: &mut Context<Self>) {
+        let Some(site) = self.zoom_site.clone() else {
+            return;
+        };
+        if cx.global::<SiteZoom>().percent(&site) == percent {
+            return;
+        }
+        let db = BrowserDb::global(cx);
+        cx.update_global::<SiteZoom, _>(|zoom, cx| zoom.remember(&site, percent, db, cx))
+            .detach();
+    }
+
+    fn reset_zoom(&mut self, cx: &mut Context<Self>) {
+        self.zoom_percent = 100;
+        self.request_zoom(100);
+        self.remember_zoom(100, cx);
         cx.notify();
     }
 
@@ -596,10 +869,12 @@ impl BrowserView {
             )
             .child(
                 div()
+                    .relative()
                     .flex_1()
                     .min_w_0()
                     .h(px(24.))
                     .px_2()
+                    .gap_2()
                     .flex()
                     .items_center()
                     .rounded_sm()
@@ -608,7 +883,54 @@ impl BrowserView {
                     .bg(cx.theme().colors().editor_background)
                     .key_context("BrowserAddressBar")
                     .on_action(cx.listener(Self::confirm_address))
-                    .child(self.address_editor.clone()),
+                    .on_action(cx.listener(|this, _: &menu::SelectNext, _, cx| {
+                        this.select_suggestion(1, cx)
+                    }))
+                    .on_action(cx.listener(|this, _: &menu::SelectPrevious, _, cx| {
+                        this.select_suggestion(-1, cx)
+                    }))
+                    .on_action(cx.listener(|this, _: &menu::Cancel, window, cx| {
+                        if !this.cancel_suggestions(window, cx) {
+                            cx.propagate();
+                        }
+                    }))
+                    .on_action(
+                        cx.listener(|this, _: &editor::actions::Cancel, window, cx| {
+                            if !this.cancel_suggestions(window, cx) {
+                                cx.propagate();
+                            }
+                        }),
+                    )
+                    .on_key_down(cx.listener(|this, event: &gpui::KeyDownEvent, _, cx| {
+                        if event.keystroke.modifiers.modified() {
+                            return;
+                        }
+                        match event.keystroke.key.as_str() {
+                            "down" => this.select_suggestion(1, cx),
+                            "up" => this.select_suggestion(-1, cx),
+                            _ => cx.propagate(),
+                        }
+                    }))
+                    .child({
+                        let bounds = self.address_bounds.clone();
+                        gpui::canvas(move |area, _, _| bounds.set(Some(area)), |_, _, _, _| {})
+                            .absolute()
+                            .size_full()
+                    })
+                    .child(div().flex_1().min_w_0().child(self.address_editor.clone()))
+                    .when(self.zoom_percent != 100, |this| {
+                        this.child(
+                            Button::new("browser-zoom", format!("{}%", self.zoom_percent))
+                                .size(ButtonSize::Compact)
+                                .label_size(LabelSize::XSmall)
+                                .style(ButtonStyle::Filled)
+                                .tooltip(Tooltip::text(tr(
+                                    "Zoom (click to reset to 100%)",
+                                    "缩放（点击恢复 100%）",
+                                )))
+                                .on_click(cx.listener(|this, _, _, cx| this.reset_zoom(cx))),
+                        )
+                    }),
             )
             .child(
                 h_flex()
@@ -1092,6 +1414,102 @@ impl BrowserView {
         cx.notify();
     }
 
+    fn render_suggestions(&self, cx: &mut Context<Self>) -> Option<AnyElement> {
+        if self.suggestions.is_empty() {
+            return None;
+        }
+        let bounds = self.address_bounds.get()?;
+        let colors = cx.theme().colors();
+        let rows = self
+            .suggestions
+            .iter()
+            .enumerate()
+            .map(|(index, suggestion)| {
+                let selected = self.selected_suggestion == Some(index);
+                let open_tab = match suggestion.source {
+                    SuggestionSource::OpenTab(position) => self
+                        .suggestion_tabs
+                        .get(position)
+                        .and_then(|tab| tab.upgrade()),
+                    SuggestionSource::History => None,
+                };
+                let icon = match open_tab
+                    .as_ref()
+                    .and_then(|tab| tab.read(cx).favicon.clone())
+                {
+                    Some(image) => favicon_image(image),
+                    None => Icon::new(IconName::ToolWeb)
+                        .size(IconSize::Small)
+                        .color(Color::Muted)
+                        .into_any_element(),
+                };
+                h_flex()
+                    .id(("browser-suggestion", index))
+                    .debug_selector(|| format!("browser-suggestion-{index}"))
+                    .h(px(30.))
+                    .px_2()
+                    .gap_2()
+                    .rounded_sm()
+                    .when(selected, |row| row.bg(colors.ghost_element_selected))
+                    .hover(|row| row.bg(colors.ghost_element_hover))
+                    // The press, not the click: the address bar loses focus on a
+                    // click, which closes this list.
+                    .on_mouse_down(
+                        gpui::MouseButton::Left,
+                        cx.listener(move |this, _, window, cx| {
+                            this.choose_suggestion(index, window, cx);
+                            cx.stop_propagation();
+                        }),
+                    )
+                    .child(icon)
+                    .child(
+                        Label::new(display_address(&suggestion.url))
+                            .size(LabelSize::Small)
+                            .buffer_font(cx)
+                            .single_line(),
+                    )
+                    .when(!suggestion.title.is_empty(), |row| {
+                        row.child(
+                            Label::new(suggestion.title.clone())
+                                .size(LabelSize::Small)
+                                .color(Color::Muted)
+                                .single_line(),
+                        )
+                    })
+                    .when(open_tab.is_some(), |row| {
+                        row.child(
+                            div().ml_auto().child(
+                                Label::new(tr("Open", "已打开"))
+                                    .size(LabelSize::XSmall)
+                                    .color(Color::Muted),
+                            ),
+                        )
+                    })
+            });
+        Some(
+            gpui::deferred(
+                gpui::anchored()
+                    .position(bounds.origin + gpui::point(px(0.), bounds.size.height + px(2.)))
+                    .snap_to_window_with_margin(px(8.))
+                    .child(
+                        v_flex()
+                            .id("browser-suggestions")
+                            .occlude()
+                            .w(bounds.size.width.max(px(320.)))
+                            .p_1()
+                            .rounded_md()
+                            .border_1()
+                            .border_color(colors.border)
+                            .bg(colors.elevated_surface_background)
+                            .shadow_lg()
+                            .children(rows),
+                    ),
+            )
+            .with_priority(1)
+            .into_any_element(),
+        )
+    }
+
     fn render_popup(&self, cx: &mut Context<Self>) -> Option<AnyElement> {
         let popup = self.popup.as_ref()?;
         let origin = self.surface_bounds.get()?.origin;
@@ -1262,6 +1680,80 @@ fn pick_screenshot_path() -> std::path::PathBuf {
     picks_dir().join(format!("{stamp}.png"))
 }
 
+/// The largest icon kept, in pixels along each side. Icons are drawn at 16.
+const MAX_FAVICON_SIDE: u32 = 256;
+
+/// The icon in `png`, or `None` when it is not a PNG, or too large to be an icon.
+fn favicon_image_from(png: &[u8]) -> Option<Arc<Image>> {
+    const SIGNATURE: &[u8] = b"\x89PNG\r\n\x1a\n";
+    let header = png.get(..24)?;
+    if !header.starts_with(SIGNATURE) || &header[12..16] != b"IHDR" {
+        return None;
+    }
+    let side = |bytes: &[u8]| u32::from_be_bytes([bytes[0], bytes[1], bytes[2], bytes[3]]);
+    let (width, height) = (side(&header[16..20]), side(&header[20..24]));
+    ((1..=MAX_FAVICON_SIDE).contains(&width) && (1..=MAX_FAVICON_SIDE).contains(&height))
+        .then(|| Arc::new(Image::from_bytes(ImageFormat::Png, png.to_vec())))
+}
+
+/// The browser tabs that are open, for what concerns all of them.
+#[derive(Default)]
+struct OpenBrowserTabs(Vec<WeakEntity<BrowserView>>);
+
+impl gpui::Global for OpenBrowserTabs {}
+
+fn register_tab(tab: WeakEntity<BrowserView>, cx: &mut App) {
+    let tabs = cx.default_global::<OpenBrowserTabs>();
+    tabs.0.retain(|known| known.upgrade().is_some());
+    tabs.0.push(tab);
+}
+
+/// Forgets the pages visited: in memory, in the database and in the web
+/// view, and takes them out of the lists the address bars show now.
+pub(crate) fn clear_browsing_history(cx: &mut App) {
+    use workspace::notifications::{
+        NotificationId, show_app_notification, simple_message_notification::MessageNotification,
+    };
+    let db = BrowserDb::global(cx);
+    BrowsingHistory::ensure_global(cx);
+    cx.update_global::<BrowsingHistory, _>(|history, cx| history.clear(&db, cx));
+    let tabs: Vec<_> = cx
+        .default_global::<OpenBrowserTabs>()
+        .0
+        .iter()
+        .filter_map(|tab| tab.upgrade())
+        .collect();
+    let mut web_view_cleared = false;
+    for tab in tabs {
+        tab.update(cx, |tab, cx| {
+            if !web_view_cleared && let Some(host) = &tab.host {
+                host.clear_browsing_history();
+                web_view_cleared = true;
+            }
+            tab.suggestions
+                .retain(|suggestion| suggestion.source != SuggestionSource::History);
+            tab.selected_suggestion = None;
+            cx.notify();
+        });
+    }
+    struct ClearedNotification;
+    show_app_notification(NotificationId::unique::<ClearedNotification>(), cx, |cx| {
+        cx.new(|cx| {
+            MessageNotification::new(tr("Browsing history cleared", "浏览历史已清除"), cx)
+                .show_suppress_button(false)
+        })
+    });
+}
+
+/// A page's icon at the size of a tab's icon.
+fn favicon_image(image: Arc<Image>) -> AnyElement {
+    img(image)
+        .size(px(16.))
+        .flex_none()
+        .object_fit(ObjectFit::Contain)
+        .into_any_element()
+}
+
 /// The bottom-left corner of a `{x, y, width, height}` box from the page.
 fn rect_anchor(rect: &serde_json::Value) -> gpui::Point<Pixels> {
     let number = |key: &str| rect[key].as_f64().unwrap_or(0.) as f32;
@@ -1387,6 +1879,7 @@ impl Render for BrowserView {
             .child(self.render_toolbar(cx))
             .child(div().flex_1().min_h_0().child(content))
             .when_some(self.render_popup(cx), |this, popup| this.child(popup))
+            .when_some(self.render_suggestions(cx), |this, list| this.child(list))
     }
 }
 
@@ -1481,8 +1974,10 @@ impl Item for BrowserView {
         }
     }
 
+    /// The globe, until the page tells its own icon, which [`Self::tab_content`]
+    /// draws (the tab's icon is a vector icon).
     fn tab_icon(&self, _: &Window, _: &App) -> Option<Icon> {
-        Some(Icon::new(IconName::Public))
+        self.favicon.is_none().then(|| Icon::new(IconName::ToolWeb))
     }
 
     fn tab_tooltip_text(&self, _: &App) -> Option<SharedString> {
@@ -1491,15 +1986,22 @@ impl Item for BrowserView {
 
     fn to_item_events(event: &Self::Event, f: &mut dyn FnMut(ItemEvent)) {
         match event {
-            BrowserEvent::TitleChanged => f(ItemEvent::UpdateTab),
+            BrowserEvent::TitleChanged | BrowserEvent::IconChanged => f(ItemEvent::UpdateTab),
         }
     }
 
     fn tab_content(&self, params: TabContentParams, _: &Window, cx: &App) -> AnyElement {
-        Label::new(self.tab_content_text(0, cx))
+        let label = Label::new(self.tab_content_text(0, cx))
             .single_line()
-            .color(params.text_color())
-            .into_any_element()
+            .color(params.text_color());
+        match &self.favicon {
+            Some(image) => h_flex()
+                .gap_1()
+                .child(favicon_image(image.clone()))
+                .child(label)
+                .into_any_element(),
+            None => label.into_any_element(),
+        }
     }
 
     fn include_in_nav_history() -> bool {
@@ -1533,7 +2035,14 @@ impl SerializableItem for BrowserView {
         let db = BrowserDb::global(cx);
         window.spawn(cx, async move |cx| {
             let url = restored_address(db.get_url(item_id, workspace_id)?);
-            cx.update(|window, cx| cx.new(|cx| BrowserView::new(url, workspace, window, cx)))
+            cx.update(|window, cx| {
+                cx.new(|cx| {
+                    let mut view = BrowserView::new(url.clone(), workspace, window, cx);
+                    // Coming back at start is not a visit.
+                    view.counted_url = url;
+                    view
+                })
+            })
         })
     }
 
@@ -1564,8 +2073,19 @@ fn restored_address(saved: Option<String>) -> Option<String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::persistence::MAX_HISTORY_ROWS;
     use gpui::{TestAppContext, VisualTestContext};
     use settings::SettingsStore;
+    use solo_actions::browser::ClearBrowsingHistory;
+
+    /// 1x1 transparent PNG.
+    const PNG: &[u8] = &[
+        0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a, 0x00, 0x00, 0x00, 0x0d, 0x49, 0x48, 0x44,
+        0x52, 0x00, 0x00, 0x00, 0x01, 0x00, 0x00, 0x00, 0x01, 0x08, 0x06, 0x00, 0x00, 0x00, 0x1f,
+        0x15, 0xc4, 0x89, 0x00, 0x00, 0x00, 0x0d, 0x49, 0x44, 0x41, 0x54, 0x78, 0x9c, 0x63, 0x00,
+        0x01, 0x00, 0x00, 0x05, 0x00, 0x01, 0x0d, 0x0a, 0x2d, 0xb4, 0x00, 0x00, 0x00, 0x00, 0x49,
+        0x45, 0x4e, 0x44, 0xae, 0x42, 0x60, 0x82,
+    ];
 
     fn init_test(cx: &mut TestAppContext) {
         cx.update(|cx| {
@@ -1794,6 +2314,625 @@ mod tests {
             draft_source(&view, cx).map(|source| source.file),
             Some("src/other.tsx".to_string())
         );
+    }
+
+    /// A window with a workspace and one browser tab for each of `urls`.
+    async fn open_tabs<'a>(
+        urls: &[&str],
+        cx: &'a mut TestAppContext,
+    ) -> (Vec<Entity<BrowserView>>, &'a mut VisualTestContext) {
+        let fs = fs::FakeFs::new(cx.executor());
+        let project = Project::test(fs, [], cx).await;
+        let (multi_workspace, cx) = cx.add_window_view(|window, cx| {
+            workspace::MultiWorkspace::test_new(project.clone(), window, cx)
+        });
+        let workspace = multi_workspace.read_with(cx, |multi, _| multi.workspace().clone());
+        let views = urls
+            .iter()
+            .map(|url| {
+                workspace.update_in(cx, |workspace, window, cx| {
+                    let weak = cx.entity().downgrade();
+                    let url = (!url.is_empty()).then(|| url.to_string());
+                    let view = cx.new(|cx| BrowserView::new(url, weak, window, cx));
+                    workspace.add_item_to_active_pane(
+                        Box::new(view.clone()),
+                        None,
+                        true,
+                        window,
+                        cx,
+                    );
+                    view
+                })
+            })
+            .collect();
+        (views, cx)
+    }
+
+    fn host_event(view: &Entity<BrowserView>, event: HostEvent, cx: &mut VisualTestContext) {
+        view.update_in(cx, |view, window, cx| {
+            view.handle_host_event(event, window, cx)
+        });
+    }
+
+    /// Draws twice: the list is placed by where the address bar was last drawn.
+    fn draw(cx: &mut VisualTestContext) {
+        for _ in 0..2 {
+            cx.update(|window, cx| window.draw(cx).clear(cx));
+        }
+    }
+
+    /// The address bar has the focus and `text` is typed into it.
+    fn typed(view: &Entity<BrowserView>, text: &str, cx: &mut VisualTestContext) {
+        // Only the tab that is shown is drawn.
+        let workspace = view.read_with(cx, |view, _| view.workspace.upgrade().expect("open"));
+        workspace.update_in(cx, |workspace, window, cx| {
+            workspace.activate_item(view, true, true, window, cx)
+        });
+        view.update_in(cx, |view, window, cx| {
+            window.focus(&view.address_editor.focus_handle(cx), cx);
+            view.address_editor
+                .update(cx, |editor, cx| editor.set_text(text, window, cx));
+        });
+        cx.run_until_parked();
+        draw(cx);
+    }
+
+    fn suggested(view: &Entity<BrowserView>, cx: &mut VisualTestContext) -> Vec<String> {
+        view.read_with(cx, |view, _| {
+            view.suggestions
+                .iter()
+                .map(|suggestion| suggestion.url.clone())
+                .collect()
+        })
+    }
+
+    fn selected(view: &Entity<BrowserView>, cx: &mut VisualTestContext) -> Option<usize> {
+        view.read_with(cx, |view, _| view.selected_suggestion)
+    }
+
+    /// A visit the way a page that finished loading records it.
+    fn visit(url: &str, cx: &mut VisualTestContext) {
+        cx.update(|_, cx| {
+            let db = BrowserDb::global(cx);
+            cx.update_global::<BrowsingHistory, _>(|history, cx| {
+                history.record(url, None, true, &db, cx)
+            });
+        });
+    }
+
+    fn stored_history(cx: &mut VisualTestContext) -> Vec<crate::address::HistoryEntry> {
+        cx.run_until_parked();
+        let db = cx.update(|_, cx| BrowserDb::global(cx));
+        db.history_entries(MAX_HISTORY_ROWS)
+    }
+
+    #[gpui::test]
+    async fn favicon_event_updates_the_tab(cx: &mut TestAppContext) {
+        init_test(cx);
+        let (views, cx) = open_tabs(&["http://localhost:5173/"], cx).await;
+        let view = &views[0];
+        let icon_updates = Rc::new(Cell::new(0));
+        let saved_updates = Rc::new(Cell::new(0));
+        let _subscription = cx.update(|_, cx| {
+            let (icon_updates, saved_updates) = (icon_updates.clone(), saved_updates.clone());
+            cx.subscribe(view, move |_, event: &BrowserEvent, _| match event {
+                BrowserEvent::IconChanged => icon_updates.set(icon_updates.get() + 1),
+                BrowserEvent::TitleChanged => saved_updates.set(saved_updates.get() + 1),
+            })
+        });
+
+        // A tab that has not heard of an icon shows the globe through the tab's icon.
+        let globe = cx.update(|window, cx| view.read(cx).tab_icon(window, cx));
+        assert!(globe.is_some());
+
+        host_event(view, HostEvent::Favicon(Some(PNG.to_vec())), cx);
+        assert_eq!(icon_updates.get(), 1, "the tab is redrawn");
+        assert_eq!(saved_updates.get(), 0, "an icon is not something to save");
+        view.read_with(cx, |view, _| assert!(view.favicon.is_some()));
+        let icon = cx.update(|window, cx| view.read(cx).tab_icon(window, cx));
+        assert!(
+            icon.is_none(),
+            "the page's icon is drawn by the tab's content"
+        );
+
+        // An icon belongs to a site: going elsewhere brings the globe back.
+        host_event(
+            view,
+            HostEvent::SourceChanged("https://example.com/".into()),
+            cx,
+        );
+        view.read_with(cx, |view, _| assert!(view.favicon.is_none()));
+
+        // A page without an icon says so with no data.
+        host_event(view, HostEvent::Favicon(Some(PNG.to_vec())), cx);
+        host_event(view, HostEvent::Favicon(None), cx);
+        view.read_with(cx, |view, _| assert!(view.favicon.is_none()));
+    }
+
+    #[gpui::test]
+    async fn icons_that_are_not_small_pngs_are_dropped(cx: &mut TestAppContext) {
+        init_test(cx);
+        let (views, cx) = open_tabs(&["http://localhost:5173/"], cx).await;
+        let view = &views[0];
+        let mut large = PNG.to_vec();
+        large[16..20].copy_from_slice(&4096u32.to_be_bytes());
+        for bytes in [
+            large,
+            b"<svg></svg>".to_vec(),
+            Vec::new(),
+            PNG[..10].to_vec(),
+        ] {
+            host_event(view, HostEvent::Favicon(Some(bytes)), cx);
+            view.read_with(cx, |view, _| assert!(view.favicon.is_none()));
+        }
+        host_event(view, HostEvent::Favicon(Some(PNG.to_vec())), cx);
+        view.read_with(cx, |view, _| assert!(view.favicon.is_some()));
+    }
+
+    #[gpui::test]
+    async fn new_tab_shows_the_globe_and_its_title(cx: &mut TestAppContext) {
+        init_test(cx);
+        let (views, cx) = open_tabs(&[""], cx).await;
+        let view = &views[0];
+        cx.update(|window, cx| {
+            let view = view.read(cx);
+            assert!(view.tab_icon(window, cx).is_some());
+            assert_eq!(
+                view.tab_content_text(0, cx).as_ref(),
+                tr("New Tab", "新标签页")
+            );
+        });
+    }
+
+    #[gpui::test]
+    async fn address_bar_suggests_open_tabs_then_visited_pages(cx: &mut TestAppContext) {
+        init_test(cx);
+        let (views, cx) =
+            open_tabs(&["", "http://localhost:5173/", "https://example.com/"], cx).await;
+        let (address, todo) = (&views[0], &views[1]);
+        host_event(todo, HostEvent::TitleChanged("Todo".into()), cx);
+        for (url, visits) in [
+            ("http://localhost:3000/docs", 2),
+            ("http://localhost:8080/", 1),
+            ("http://localhost:5173/", 4),
+            ("https://example.com/", 9),
+        ] {
+            for _ in 0..visits {
+                visit(url, cx);
+            }
+        }
+
+        typed(address, "loc", cx);
+        assert_eq!(
+            suggested(address, cx),
+            [
+                "http://localhost:5173/",
+                "http://localhost:3000/docs",
+                "http://localhost:8080/"
+            ]
+        );
+        assert_eq!(selected(address, cx), None, "Enter opens what was typed");
+
+        // Nothing is suggested for no text.
+        typed(address, "", cx);
+        assert!(suggested(address, cx).is_empty());
+
+        // Down chooses, Enter opens the choice in this tab.
+        typed(address, "localhost:3", cx);
+        cx.simulate_keystrokes("down");
+        assert_eq!(selected(address, cx), Some(0));
+        cx.dispatch_action(menu::Confirm);
+        address.read_with(cx, |view, _| {
+            assert_eq!(view.url(), "http://localhost:3000/docs");
+            assert!(view.suggestions.is_empty());
+        });
+    }
+
+    #[gpui::test]
+    async fn arrow_keys_choose_and_wrap_around(cx: &mut TestAppContext) {
+        init_test(cx);
+        let (views, cx) = open_tabs(&["", "http://localhost:5173/"], cx).await;
+        let address = &views[0];
+        visit("http://localhost:3000/docs", cx);
+        visit("http://localhost:8080/", cx);
+        typed(address, "loc", cx);
+        assert_eq!(suggested(address, cx).len(), 3);
+
+        cx.simulate_keystrokes("down");
+        cx.simulate_keystrokes("down");
+        assert_eq!(selected(address, cx), Some(1));
+        cx.simulate_keystrokes("up");
+        assert_eq!(selected(address, cx), Some(0));
+        cx.simulate_keystrokes("up");
+        assert_eq!(
+            selected(address, cx),
+            Some(2),
+            "up from the first goes to the last"
+        );
+        cx.simulate_keystrokes("down");
+        assert_eq!(
+            selected(address, cx),
+            Some(0),
+            "down from the last goes to the first"
+        );
+
+        // With the address as typed, Enter opens that, not a suggestion.
+        typed(address, "localhost:9", cx);
+        assert_eq!(selected(address, cx), None);
+        cx.dispatch_action(menu::Confirm);
+        address.read_with(cx, |view, _| assert_eq!(view.url(), "http://localhost:9/"));
+    }
+
+    #[gpui::test]
+    async fn clicking_a_suggestion_opens_it(cx: &mut TestAppContext) {
+        init_test(cx);
+        let (views, cx) = open_tabs(&["", "http://localhost:5173/"], cx).await;
+        let address = &views[0];
+        visit("http://localhost:3000/docs", cx);
+        typed(address, "loc", cx);
+        cx.run_until_parked();
+        let row = cx
+            .debug_bounds("browser-suggestion-1")
+            .expect("the list is drawn");
+        cx.simulate_click(row.center(), gpui::Modifiers::default());
+        cx.run_until_parked();
+        address.read_with(cx, |view, _| {
+            assert_eq!(view.url(), "http://localhost:3000/docs");
+            assert!(view.suggestions.is_empty());
+        });
+    }
+
+    #[gpui::test]
+    async fn choosing_an_open_tab_switches_to_it(cx: &mut TestAppContext) {
+        init_test(cx);
+        let (views, cx) = open_tabs(&["", "http://localhost:5173/"], cx).await;
+        let (address, todo) = (&views[0], &views[1]);
+        let active = |cx: &mut VisualTestContext| {
+            address.read_with(cx, |view, cx| {
+                view.workspace
+                    .upgrade()
+                    .and_then(|workspace| workspace.read(cx).active_item(cx))
+                    .map(|item| item.item_id())
+            })
+        };
+        // The newest tab is the active one; go back to the first.
+        let workspace = address.read_with(cx, |view, _| view.workspace.upgrade().expect("open"));
+        workspace.update_in(cx, |workspace, window, cx| {
+            workspace.activate_item(address, true, true, window, cx)
+        });
+        assert_eq!(active(cx), Some(address.entity_id()));
+
+        typed(address, "5173", cx);
+        cx.simulate_keystrokes("down");
+        cx.dispatch_action(menu::Confirm);
+        cx.run_until_parked();
+        assert_eq!(active(cx), Some(todo.entity_id()));
+        address.read_with(cx, |view, _| {
+            assert_eq!(view.url(), "", "this tab keeps its address")
+        });
+    }
+
+    #[gpui::test]
+    async fn a_tab_gone_since_is_opened_here_instead(cx: &mut TestAppContext) {
+        init_test(cx);
+        let (mut views, cx) = open_tabs(&["", "http://localhost:5173/"], cx).await;
+        let todo = views.pop().expect("two tabs");
+        let address = &views[0];
+        typed(address, "5173", cx);
+        assert_eq!(suggested(address, cx), ["http://localhost:5173/"]);
+        // The tab goes away while the list is shown.
+        address.update(cx, |view, _| view.suggestion_tabs.clear());
+        drop(todo);
+        cx.simulate_keystrokes("down");
+        cx.dispatch_action(menu::Confirm);
+        address.read_with(cx, |view, _| {
+            assert_eq!(view.url(), "http://localhost:5173/")
+        });
+    }
+
+    #[gpui::test]
+    async fn escape_closes_the_list_and_keeps_the_text(cx: &mut TestAppContext) {
+        init_test(cx);
+        let (views, cx) = open_tabs(&["", "http://localhost:5173/"], cx).await;
+        let address = &views[0];
+        typed(address, "local", cx);
+        assert_eq!(suggested(address, cx).len(), 1);
+        cx.dispatch_action(menu::Cancel);
+        assert!(suggested(address, cx).is_empty());
+        address.read_with(cx, |view, cx| {
+            assert_eq!(view.address_editor.read(cx).text(cx), "local");
+        });
+    }
+
+    #[gpui::test]
+    async fn pages_visited_long_ago_are_still_found(cx: &mut TestAppContext) {
+        init_test(cx);
+        let (views, cx) = open_tabs(&[""], cx).await;
+        let address = &views[0];
+        visit("https://needle.example/", cx);
+        // More pages than the address bar once read, each visited more often.
+        for index in 0..600 {
+            for _ in 0..3 {
+                visit(&format!("http://site{index}.test/"), cx);
+            }
+        }
+        typed(address, "needle", cx);
+        assert_eq!(suggested(address, cx), ["https://needle.example/"]);
+
+        // Nor is it lost at the next start.
+        let stored = stored_history(cx);
+        assert!(
+            stored
+                .iter()
+                .any(|entry| entry.url == "https://needle.example/")
+        );
+        let mut restarted = crate::persistence::BrowsingHistory::default();
+        restarted.merge_loaded(stored);
+        assert!(
+            restarted
+                .entries()
+                .iter()
+                .any(|entry| entry.url == "https://needle.example/")
+        );
+    }
+
+    #[gpui::test]
+    async fn history_is_cleaned_up_only_past_its_limit(cx: &mut TestAppContext) {
+        init_test(cx);
+        let (_views, cx) = open_tabs(&[""], cx).await;
+        let db = cx.update(|_, cx| BrowserDb::global(cx));
+        let mut history = crate::persistence::BrowsingHistory::with_limits(10, 6);
+        cx.update(|_, cx| {
+            for index in 0..10 {
+                history.record(&format!("http://site{index}.test/"), None, true, &db, cx);
+            }
+        });
+        assert_eq!(history.entries().len(), 10, "at the limit nothing goes");
+        cx.run_until_parked();
+        cx.update(|_, cx| history.record("http://site10.test/", None, true, &db, cx));
+        assert_eq!(history.entries().len(), 6);
+        cx.run_until_parked();
+        assert_eq!(db.history_entries(100).len(), 6, "the database follows");
+    }
+
+    #[gpui::test]
+    async fn zoom_is_remembered_for_each_site(cx: &mut TestAppContext) {
+        init_test(cx);
+        let (views, cx) = open_tabs(
+            &[
+                "http://localhost:5173/",
+                "http://localhost:3000/",
+                "https://example.com/",
+            ],
+            cx,
+        )
+        .await;
+        let (first, second, other) = (&views[0], &views[1], &views[2]);
+        let requests = |view: &Entity<BrowserView>, cx: &mut VisualTestContext| {
+            view.read_with(cx, |view, _| view.zoom_requests.clone())
+        };
+        host_event(
+            first,
+            HostEvent::SourceChanged("http://localhost:5173/".into()),
+            cx,
+        );
+        host_event(first, HostEvent::Loading(false), cx);
+        assert!(requests(first, cx).is_empty(), "100% needs no change");
+
+        host_event(first, HostEvent::ZoomChanged(0.9), cx);
+        cx.run_until_parked();
+        first.read_with(cx, |view, _| assert_eq!(view.zoom_percent, 90));
+
+        // A tab that opens the same site, whatever the port, gets that zoom.
+        host_event(
+            second,
+            HostEvent::SourceChanged("http://localhost:3000/".into()),
+            cx,
+        );
+        assert_eq!(requests(second, cx), [90]);
+        host_event(second, HostEvent::ZoomChanged(0.9), cx);
+        second.read_with(cx, |view, _| assert_eq!(view.zoom_percent, 90));
+
+        // Another site is left alone.
+        host_event(
+            other,
+            HostEvent::SourceChanged("https://example.com/".into()),
+            cx,
+        );
+        assert!(requests(other, cx).is_empty());
+
+        // What the database has is what the next start finds.
+        let db = cx.update(|_, cx| BrowserDb::global(cx));
+        assert_eq!(SiteZoom::load(&db).percent("localhost"), 90);
+        assert_eq!(SiteZoom::load(&db).percent("example.com"), 100);
+    }
+
+    #[gpui::test]
+    async fn zooming_while_the_page_loads_is_kept(cx: &mut TestAppContext) {
+        init_test(cx);
+        let (views, cx) = open_tabs(&["http://localhost:5173/"], cx).await;
+        let view = &views[0];
+        host_event(
+            view,
+            HostEvent::SourceChanged("http://localhost:5173/".into()),
+            cx,
+        );
+        host_event(view, HostEvent::Loading(true), cx);
+        host_event(view, HostEvent::ZoomChanged(0.8), cx);
+        cx.run_until_parked();
+        let db = cx.update(|_, cx| BrowserDb::global(cx));
+        assert_eq!(SiteZoom::load(&db).percent("localhost"), 80);
+    }
+
+    #[gpui::test]
+    async fn pages_that_are_no_site_keep_their_zoom(cx: &mut TestAppContext) {
+        init_test(cx);
+        let (views, cx) = open_tabs(&["file:///C:/site/index.html"], cx).await;
+        let view = &views[0];
+        host_event(
+            view,
+            HostEvent::SourceChanged("file:///C:/site/index.html".into()),
+            cx,
+        );
+        host_event(view, HostEvent::ZoomChanged(0.8), cx);
+        host_event(view, HostEvent::Loading(false), cx);
+        host_event(view, HostEvent::Loading(true), cx);
+        host_event(view, HostEvent::Loading(false), cx);
+        view.read_with(cx, |view, _| {
+            assert!(view.zoom_requests.is_empty(), "{:?}", view.zoom_requests);
+            assert_eq!(view.zoom_percent, 80);
+        });
+    }
+
+    #[gpui::test]
+    async fn the_zoom_button_goes_back_to_100_for_the_site(cx: &mut TestAppContext) {
+        init_test(cx);
+        let (views, cx) =
+            open_tabs(&["http://localhost:5173/", "http://localhost:3000/"], cx).await;
+        let (first, second) = (&views[0], &views[1]);
+        for (view, url) in [
+            (first, "http://localhost:5173/"),
+            (second, "http://localhost:3000/"),
+        ] {
+            host_event(view, HostEvent::SourceChanged(url.into()), cx);
+        }
+        host_event(first, HostEvent::ZoomChanged(0.9), cx);
+        cx.run_until_parked();
+
+        first.update(cx, |view, cx| view.reset_zoom(cx));
+        cx.run_until_parked();
+        first.read_with(cx, |view, _| {
+            assert_eq!(view.zoom_percent, 100);
+            assert_eq!(view.zoom_requests.last(), Some(&100));
+        });
+        // The web view's own report of the change is not another choice.
+        host_event(first, HostEvent::ZoomChanged(1.0), cx);
+        let db = cx.update(|_, cx| BrowserDb::global(cx));
+        assert_eq!(SiteZoom::load(&db).percent("localhost"), 100);
+        second.read_with(cx, |view, cx| assert_eq!(view.site_zoom_percent(cx), 100));
+    }
+
+    #[gpui::test]
+    async fn pages_that_loaded_are_in_the_history_until_it_is_cleared(cx: &mut TestAppContext) {
+        init_test(cx);
+        let (views, cx) = open_tabs(
+            &[
+                "http://localhost:5173/",
+                "about:blank",
+                "file:///C:/reports/a.pdf",
+                "http://localhost:1/",
+                "",
+            ],
+            cx,
+        )
+        .await;
+        for view in &views[..3] {
+            host_event(view, HostEvent::NavigationSucceeded, cx);
+        }
+        // A page that failed to load is not a place that was visited.
+        host_event(&views[3], HostEvent::Loading(false), cx);
+        let urls = |cx: &mut VisualTestContext| -> Vec<String> {
+            stored_history(cx)
+                .into_iter()
+                .map(|entry| entry.url)
+                .collect()
+        };
+        assert_eq!(urls(cx), ["http://localhost:5173/"]);
+
+        // A reload is the same visit; coming back later is another.
+        host_event(&views[0], HostEvent::NavigationSucceeded, cx);
+        assert_eq!(stored_history(cx)[0].visits, 1);
+        host_event(
+            &views[0],
+            HostEvent::SourceChanged("http://localhost:5173/other".into()),
+            cx,
+        );
+        host_event(&views[0], HostEvent::NavigationSucceeded, cx);
+        host_event(
+            &views[0],
+            HostEvent::SourceChanged("http://localhost:5173/".into()),
+            cx,
+        );
+        host_event(&views[0], HostEvent::NavigationSucceeded, cx);
+        let visits: Vec<_> = stored_history(cx)
+            .into_iter()
+            .filter(|entry| entry.url == "http://localhost:5173/")
+            .map(|entry| entry.visits)
+            .collect();
+        assert_eq!(visits, [2]);
+
+        // The list shown now loses the visited pages when the history goes.
+        let address = &views[4];
+        typed(address, "5173", cx);
+        assert_eq!(suggested(address, cx).len(), 2);
+        cx.update(|window, cx| window.dispatch_action(Box::new(ClearBrowsingHistory), cx));
+        cx.run_until_parked();
+        assert!(urls(cx).is_empty());
+        assert_eq!(
+            suggested(address, cx),
+            ["http://localhost:5173/"],
+            "only the open tab is left"
+        );
+        typed(address, "other", cx);
+        assert!(suggested(address, cx).is_empty());
+    }
+
+    #[gpui::test]
+    async fn a_restored_tab_is_listed_but_not_counted(cx: &mut TestAppContext) {
+        init_test(cx);
+        let (views, cx) = open_tabs(&["http://localhost:5173/"], cx).await;
+        let view = &views[0];
+        // What the tab does when it comes back at start.
+        view.update(cx, |view, _| {
+            view.counted_url = Some("http://localhost:5173/".into())
+        });
+        host_event(view, HostEvent::NavigationSucceeded, cx);
+        let entries = stored_history(cx);
+        assert_eq!(entries.len(), 1);
+        assert_eq!(entries[0].visits, 1);
+    }
+
+    #[gpui::test]
+    async fn history_keeps_the_title_the_page_has_now(cx: &mut TestAppContext) {
+        init_test(cx);
+        let (views, cx) = open_tabs(&["http://localhost:5173/"], cx).await;
+        let view = &views[0];
+        // A page with no title is called by its address.
+        host_event(view, HostEvent::TitleChanged("localhost:5173/".into()), cx);
+        host_event(view, HostEvent::NavigationSucceeded, cx);
+        assert_eq!(stored_history(cx)[0].title, "");
+
+        host_event(view, HostEvent::TitleChanged("Todo".into()), cx);
+        assert_eq!(stored_history(cx)[0].title, "Todo");
+        host_event(view, HostEvent::TitleChanged("Todo (3)".into()), cx);
+        assert_eq!(stored_history(cx)[0].title, "Todo (3)");
+
+        // A page that is not in the history is not added by its title.
+        host_event(
+            view,
+            HostEvent::SourceChanged("http://localhost:9/".into()),
+            cx,
+        );
+        host_event(view, HostEvent::TitleChanged("Elsewhere".into()), cx);
+        assert_eq!(stored_history(cx).len(), 1);
+    }
+
+    #[gpui::test]
+    async fn history_leaves_out_passwords_and_fragments(cx: &mut TestAppContext) {
+        init_test(cx);
+        let (views, cx) = open_tabs(&["http://localhost:5173/"], cx).await;
+        let view = &views[0];
+        host_event(
+            view,
+            HostEvent::SourceChanged("https://user:secret@example.com/a?b=1#token".into()),
+            cx,
+        );
+        host_event(view, HostEvent::NavigationSucceeded, cx);
+        let urls: Vec<_> = stored_history(cx)
+            .into_iter()
+            .map(|entry| entry.url)
+            .collect();
+        assert_eq!(urls, ["https://example.com/a?b=1"]);
     }
 
     #[test]
