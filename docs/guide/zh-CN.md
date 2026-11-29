@@ -356,7 +356,7 @@ Solo 自己加的设置写在 `"terminal"` 下面：
 | --- | --- | --- |
 | `shell_integration` | `true` | 加载 shell 集成（命令块、输入编辑器、hooks 都依赖它） |
 | `claude_code_hooks` | `true` | 通过 `--settings` 给 Claude Code 加状态 hooks |
-| `claude_code_cite_paths` | `false` | 让 Claude Code（由 `claude` 包装函数加 `--append-system-prompt`）引用代码时每处都写 `路径:行号`，不单写 `:行号`；需要开着 `claude_code_hooks`；你自己传了 `--append-system-prompt`、`--system-prompt` 或它们的 `-file` 形式时不加；只对新会话生效：用 `--resume` 或 `--continue` 接着的旧会话，要等压缩或新开会话才带上这句（Claude Code 的行为） |
+| `claude_code_cite_paths` | `false` | 让 Claude Code（由 `claude` 包装函数加 `--append-system-prompt`）引用代码时每处都写 `路径:行号`，不单写 `:行号`；需要开着 `claude_code_hooks`；你自己传了 `--append-system-prompt`、`--system-prompt` 或它们的 `-file` 形式时不加；用 `--resume` 或 `--continue` 接着的会话也会带上 |
 | `codex_hooks` | `true` | 通过 `-c hooks...` 给 Codex 加状态 hooks |
 | `codex_edit_hooks` | `false` | 让 Codex 的 hooks 也报告每次 `apply_patch` 改了哪些文件；只在你自己的 Codex 配置设置了 `[otel]` 时需要（在 Windows 上每次补丁大约多花一秒） |
 | `copilot_hooks` | `true` | 通过 `--plugin-dir` 给 Copilot CLI 加状态 hooks |

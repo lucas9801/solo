@@ -544,6 +544,7 @@ pub fn integrate_claude_code(
     cite_paths: bool,
     env: &mut HashMap<String, String>,
 ) {
+    clear_claude_cite_paths(env);
     match write_claude_code_settings(is_windows) {
         Ok(path) => {
             env.insert("SOLO_CLAUDE_SETTINGS".to_string(), path);
@@ -556,6 +557,14 @@ pub fn integrate_claude_code(
         }
         Err(error) => log::warn!("failed to write the Claude Code hook settings: {error}"),
     }
+}
+
+/// SOLO: Removes the citation request from a new terminal's environment.
+/// `SOLO_*` variables of the Solo process are kept in new terminals, so a Solo
+/// started from a Solo terminal would otherwise pass on its parent's request
+/// when the setting is off here.
+pub fn clear_claude_cite_paths(env: &mut HashMap<String, String>) {
+    env.remove("SOLO_CLAUDE_APPEND_PROMPT");
 }
 
 /// SOLO: the remote debugging port of Solo's browser, when agents may control
@@ -2048,6 +2057,29 @@ mod tests {
     }
 
     #[test]
+    fn inherited_cite_paths_prompt_is_cleared_when_off() {
+        let inherited = || {
+            let mut env = HashMap::default();
+            env.insert(
+                "SOLO_CLAUDE_APPEND_PROMPT".to_string(),
+                "from the parent Solo".to_string(),
+            );
+            env
+        };
+        let mut env = inherited();
+        integrate_claude_code(cfg!(windows), false, &mut env);
+        assert!(!env.contains_key("SOLO_CLAUDE_APPEND_PROMPT"), "{env:?}");
+
+        let mut env = inherited();
+        clear_claude_cite_paths(&mut env);
+        assert!(!env.contains_key("SOLO_CLAUDE_APPEND_PROMPT"), "{env:?}");
+
+        let mut env = inherited();
+        integrate_claude_code(cfg!(windows), true, &mut env);
+        assert_eq!(env["SOLO_CLAUDE_APPEND_PROMPT"], CLAUDE_CITE_PATHS_PROMPT);
+    }
+
+    #[test]
     fn claude_gets_the_cite_paths_prompt_only_when_asked() {
         let mut env = HashMap::default();
         integrate_claude_code(cfg!(windows), false, &mut env);
@@ -2291,10 +2323,13 @@ mod tests {
                 run_powershell_cmd_claude(Some(CLAUDE_CITE_PATHS_PROMPT), &format!("{option} x hi"));
             assert!(own.contains("--settings "), "{option}: {own}");
             assert!(!own.contains(CLAUDE_CITE_PATHS_PROMPT), "{option}: {own}");
+            assert!(own.ends_with(&format!("{option} x hi")), "{option}: {own}");
         }
 
-        let as_typed = run_powershell_cmd_claude(Some(CLAUDE_CITE_PATHS_PROMPT), "mcp list");
-        assert_eq!(as_typed, "mcp list");
+        for typed in ["mcp list", "--settings s.json hi", "--bg hi"] {
+            let as_typed = run_powershell_cmd_claude(Some(CLAUDE_CITE_PATHS_PROMPT), typed);
+            assert_eq!(as_typed, typed);
+        }
     }
 
     #[test]
