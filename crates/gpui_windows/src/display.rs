@@ -238,6 +238,10 @@ fn generate_uuid(device_name: &[u16]) -> Uuid {
 /// `SOLO_SCALE_FACTOR=2` makes every window render at 200 % whatever the
 /// monitor's scale is, so screenshots of a 200 % display can be taken on a
 /// 100 % one. Unset or invalid, the monitor's own scale applies.
+///
+/// SOLO: meant for screenshots (the README's hero image), not for users.
+/// As an environment variable it's inherited by the processes Solo starts,
+/// such as a second Solo opened from its terminal.
 pub(crate) fn scale_factor_override() -> Option<f32> {
     static OVERRIDE: std::sync::LazyLock<Option<f32>> = std::sync::LazyLock::new(|| {
         parse_scale_factor_override(std::env::var("SOLO_SCALE_FACTOR").ok().as_deref())
