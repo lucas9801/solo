@@ -3660,6 +3660,25 @@ mod tests {
         assert_eq!(store.tree_entries(&tree).unwrap().len(), 2);
     }
 
+    /// What the hook kept of a file overrides what the tree already has of it,
+    /// not only fills in for a file the tree lacks.
+    #[test]
+    fn test_kept_files_override_the_tree() {
+        let (_temp, repository, storage) = repository();
+        std::fs::write(repository.join("a.txt"), "after the edit\n").unwrap();
+        let kept = repository.join("a.kept");
+        std::fs::write(&kept, "before the edit\n").unwrap();
+        let store = SnapshotStore::open(&repository, &storage).unwrap();
+        let (base, _) = store.snapshot_files(vec!["a.txt".to_string()]).unwrap();
+        let tree = store
+            .tree_with_originals(&base, &[("a.txt".to_string(), kept)])
+            .unwrap();
+        assert_eq!(
+            store.file_contents(&tree, "a.txt").unwrap(),
+            b"before the edit\n".to_vec()
+        );
+    }
+
     /// Nothing is registered for a terminal that's gone: a turn of its that's
     /// still ending would.
     #[test]
