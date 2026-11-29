@@ -11,6 +11,8 @@
     } catch (_) {}
   };
 
+  // @@SOURCE@@
+
   let host = null;
   let box = null;
   let label = null;
@@ -19,6 +21,7 @@
   let marks = [];
   let active = false;
   let frame = 0;
+  let clicks = 0;
 
   const shortName = (element) => {
     let name = element.tagName.toLowerCase();
@@ -213,17 +216,26 @@
     swallow(event);
     const element = target(event);
     if (!element) return;
-    const rect = element.getBoundingClientRect();
-    post({
+    const click = ++clicks;
+    const picked = {
       type: "pick",
+      seq: click,
       path: pathOf(element),
       text: (element.innerText || element.textContent || "").slice(0, 200),
       html: element.outerHTML.slice(0, 4096),
       styles: stylesOf(element),
-      rect: { x: rect.left, y: rect.top, width: rect.width, height: rect.height },
-      scrollX: window.scrollX,
-      scrollY: window.scrollY,
       document: snapshot(),
+    };
+    // Looking up the source takes a moment: a later click, or leaving Pick,
+    // makes this one stale.
+    soloPickSource.resolve(element, window).then((source) => {
+      if (!active || click !== clicks) return;
+      if (source) picked.source = source;
+      const rect = element.getBoundingClientRect();
+      picked.rect = { x: rect.left, y: rect.top, width: rect.width, height: rect.height };
+      picked.scrollX = window.scrollX;
+      picked.scrollY = window.scrollY;
+      post(picked);
     });
   };
 

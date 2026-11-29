@@ -25,6 +25,8 @@
 
 每条批注都带上元素的选择器、文字、HTML、几项计算后的样式和元素截图的路径，agent 不用猜你说的是哪一块。刷新或热更新后，Solo 按选择器重新找到这些元素。
 
+开发模式的页面（Vite 等）上，批注框里还会显示元素在源码里的位置，比如 `src/components/TodoItem.tsx:24 · TodoItem`，点它在编辑器里打开那一行；agent 收到的内容里也有这一行。支持开发模式下的 React、Vue（只有文件）和 Svelte，生产构建不显示。
+
 ## 让 agent 自己操作浏览器
 
 打开 设置 › 浏览器 › **允许 agent 操作浏览器**（默认关闭，重启 Solo 后生效）后，在 Solo 终端里新启动的 Claude Code 和 Codex 会自动接上 Playwright MCP（需要 Node.js），可以在这个浏览器里打开网页、读取、点击、填表、截图，你在旁边看着它操作。其他 agent 可以用终端里的 `SOLO_BROWSER_CDP` 自己接上。

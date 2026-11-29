@@ -450,6 +450,17 @@ few computed styles, and the path of a screenshot of the element, kept in
 comments are copied to the clipboard. After a reload or a hot update the
 elements are found again by their selectors.
 
+On a development page (a Vite dev server, for example) the comment box also
+shows where the element is in the source, `src/components/TodoItem.tsx:24 ·
+TodoItem`, and clicking that line opens the file there; the same line,
+`source: file:line (component Name)`, goes to the agent. Solo reads what React
+(`_debugSource`, or the debug stack and the module's source map in React 19),
+Vue (the component's file, with no line) and Svelte leave on the page. Paths
+inside the project are shown relative to it; others are shown as the page gave
+them and can't be clicked. Only the development information of React, Vue and
+Svelte is read: other frameworks, production builds and minified pages show
+nothing.
+
 **Letting agents use the browser.** With Settings > Browser > **Allow Agents
 to Control the Browser** on (off by default; takes effect after Solo
 restarts), Solo's browser opens a debugging port on 127.0.0.1 (a random one),

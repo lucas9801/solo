@@ -1100,7 +1100,32 @@ pub mod agent_terminal {
         pub styles: Vec<(String, String)>,
         /// A screenshot of the element.
         pub screenshot: Option<std::path::PathBuf>,
+        /// Where the element is in the page's source files, when the page
+        /// is a development build that says so.
+        pub source: Option<PageSource>,
         pub comment: String,
+    }
+
+    #[derive(PartialEq, Clone, Debug, Default)]
+    pub struct PageSource {
+        /// Relative to the project when it is in it, else as the page gave it.
+        pub file: String,
+        /// The file on disk, when it was found.
+        pub abs_path: Option<std::path::PathBuf>,
+        /// 1-based.
+        pub line: Option<u32>,
+        pub column: Option<u32>,
+        pub component: Option<String>,
+    }
+
+    impl PageSource {
+        /// `file:line`, or `file` when the page gave no line.
+        pub fn location(&self) -> String {
+            match self.line {
+                Some(line) => format!("{}:{line}", self.file),
+                None => self.file.clone(),
+            }
+        }
     }
 
     #[derive(PartialEq, Clone, Debug)]
