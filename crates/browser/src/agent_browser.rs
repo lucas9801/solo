@@ -423,8 +423,11 @@ pub const LOG_EVENTS: &[&str] = &[
     "Network.loadingFailed",
 ];
 
-/// The DevTools domains to enable for [`LOG_EVENTS`].
-pub const LOG_DOMAINS: &[&str] = &["Runtime.enable", "Log.enable", "Network.enable"];
+/// The DevTools domains to enable for [`LOG_EVENTS`], besides the ones every
+/// tab turns on when its web view is ready ([`crate::page_log::DOMAINS`]:
+/// Runtime, and Network with the page log's buffer limits). Enabling those
+/// again here would put Network's buffers back to their defaults.
+pub const LOG_DOMAINS: &[&str] = &["Log.enable"];
 
 impl PageLog {
     pub fn record(&mut self, event: &str, params: &str) {
@@ -3781,5 +3784,26 @@ mod tests {
         cx.executor().advance_clock(BANNER_LINGER + Duration::from_millis(100));
         cx.run_until_parked();
         assert!(cx.debug_bounds("agent-stop").is_none());
+    }
+
+    /// Every tab turns on Runtime and Network for its page errors; agents
+    /// only add the domains still missing for the events they read, so the
+    /// network buffer limits every tab set stay.
+    #[test]
+    fn agents_enable_only_the_domains_tabs_have_not() {
+        let every_tab: Vec<String> = crate::page_log::DOMAINS
+            .iter()
+            .map(|(domain, _)| format!("{domain}.enable"))
+            .collect();
+        for domain in LOG_DOMAINS {
+            assert!(!every_tab.contains(&domain.to_string()), "{domain}");
+        }
+        for event in LOG_EVENTS {
+            let enable = format!("{}.enable", event.split('.').next().unwrap());
+            assert!(
+                every_tab.contains(&enable) || LOG_DOMAINS.contains(&enable.as_str()),
+                "{event} needs {enable}"
+            );
+        }
     }
 }

@@ -192,6 +192,10 @@ pub struct BrowserView {
     /// What `show_error` was asked to show, for tests to look at.
     #[cfg(test)]
     shown_errors: Vec<SharedString>,
+    /// Counts the times the web view's own history was cleared, standing
+    /// in for a web view, which tests don't have.
+    #[cfg(test)]
+    web_view_history_clears: Option<Rc<Cell<usize>>>,
     _subscriptions: Vec<Subscription>,
     _events_task: Option<Task<()>>,
 }
@@ -433,6 +437,8 @@ impl BrowserView {
             capturing: false,
             #[cfg(test)]
             shown_errors: Vec::new(),
+            #[cfg(test)]
+            web_view_history_clears: None,
             _subscriptions: subscriptions,
             _events_task: events_task,
         };
@@ -765,6 +771,23 @@ impl BrowserView {
             }
         }
         cx.notify();
+    }
+
+    /// Clears the history the web view keeps for this tab's profile; `false`
+    /// when the tab has no web view to do it.
+    fn clear_web_view_history(&self) -> bool {
+        #[cfg(test)]
+        if let Some(clears) = &self.web_view_history_clears {
+            clears.set(clears.get() + 1);
+            return true;
+        }
+        match &self.host {
+            Some(host) => {
+                host.clear_browsing_history();
+                true
+            }
+            None => false,
+        }
     }
 
     /// Whether the pages this tab shows go into the history.
@@ -2243,10 +2266,7 @@ pub(crate) fn clear_browsing_history(cx: &mut App) {
     let mut profiles_cleared: Vec<Profile> = Vec::new();
     for tab in tabs {
         tab.update(cx, |tab, cx| {
-            if !profiles_cleared.contains(&tab.profile)
-                && let Some(host) = &tab.host
-            {
-                host.clear_browsing_history();
+            if !profiles_cleared.contains(&tab.profile) && tab.clear_web_view_history() {
                 profiles_cleared.push(tab.profile);
             }
             tab.suggestions
@@ -3642,6 +3662,79 @@ mod tests {
         );
         typed(address, "other", cx);
         assert!(suggested(address, cx).is_empty());
+    }
+
+    /// A tab an agent opens, with the agents' browsing data, in the window of `tab`.
+    fn open_agent_tab(
+        tab: &Entity<BrowserView>,
+        cx: &mut VisualTestContext,
+    ) -> Entity<BrowserView> {
+        let workspace = tab.read_with(cx, |view, _| view.workspace.upgrade().expect("open"));
+        workspace.update_in(cx, |workspace, window, cx| {
+            let weak = cx.entity().downgrade();
+            let view = cx.new(|cx| BrowserView::for_agent("claude".into(), weak, window, cx));
+            workspace.add_item_to_active_pane(Box::new(view.clone()), None, true, window, cx);
+            view
+        })
+    }
+
+    #[gpui::test]
+    async fn pages_of_an_agent_profile_tab_stay_out_of_the_history(cx: &mut TestAppContext) {
+        init_test(cx);
+        let (views, cx) = open_tabs(&["http://localhost:5173/"], cx).await;
+        let agent = open_agent_tab(&views[0], cx);
+        assert_eq!(agent.read_with(cx, |view, _| view.profile), Profile::Agent);
+        host_event(
+            &agent,
+            HostEvent::SourceChanged("http://localhost:3000/".into()),
+            cx,
+        );
+        host_event(&agent, HostEvent::NavigationSucceeded, cx);
+        host_event(&agent, HostEvent::TitleChanged("Agent page".into()), cx);
+        assert!(stored_history(cx).is_empty(), "{:?}", stored_history(cx));
+
+        // The person's tab next to it still counts its visit.
+        host_event(&views[0], HostEvent::NavigationSucceeded, cx);
+        let urls: Vec<_> = stored_history(cx)
+            .into_iter()
+            .map(|entry| entry.url)
+            .collect();
+        assert_eq!(urls, ["http://localhost:5173/"]);
+    }
+
+    #[gpui::test]
+    async fn clearing_the_history_clears_each_profile_once(cx: &mut TestAppContext) {
+        init_test(cx);
+        let (views, cx) =
+            open_tabs(&["http://localhost:5173/", "http://localhost:3000/"], cx).await;
+        let first_agent = open_agent_tab(&views[0], cx);
+        let second_agent = open_agent_tab(&views[0], cx);
+        let tabs = [&views[0], &views[1], &first_agent, &second_agent];
+        let clears: Vec<Rc<Cell<usize>>> = tabs.iter().map(|_| Rc::default()).collect();
+        for (tab, count) in tabs.iter().zip(&clears) {
+            tab.update(cx, |tab, _| {
+                tab.web_view_history_clears = Some(count.clone())
+            });
+        }
+
+        cx.update(|window, cx| window.dispatch_action(Box::new(ClearBrowsingHistory), cx));
+        cx.run_until_parked();
+        let counts = |clears: &[Rc<Cell<usize>>]| {
+            clears.iter().map(|count| count.get()).collect::<Vec<_>>()
+        };
+        let by_profile = |counts: &[usize]| (counts[0] + counts[1], counts[2] + counts[3]);
+        let first = counts(&clears);
+        assert_eq!(
+            by_profile(&first),
+            (1, 1),
+            "once for User, once for Agent: {first:?}"
+        );
+
+        // A second clear does it again, still once for each.
+        cx.update(|window, cx| window.dispatch_action(Box::new(ClearBrowsingHistory), cx));
+        cx.run_until_parked();
+        let second = counts(&clears);
+        assert_eq!(by_profile(&second), (2, 2), "{second:?}");
     }
 
     #[gpui::test]
