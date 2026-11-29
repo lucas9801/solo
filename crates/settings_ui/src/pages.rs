@@ -1,3 +1,4 @@
+mod agent_websites_page;
 mod edit_prediction_provider_setup;
 mod external_agents_page;
 mod feature_flags;
@@ -8,6 +9,7 @@ mod skill_creator;
 mod skills_setup;
 mod tool_permissions_setup;
 
+pub(crate) use agent_websites_page::render_agent_websites_page;
 pub(crate) use edit_prediction_provider_setup::render_edit_prediction_setup_page;
 pub(crate) use external_agents_page::{
     CustomAgentForm, render_add_agent_popover, render_external_agents_page,

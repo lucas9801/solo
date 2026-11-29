@@ -29,11 +29,17 @@ mod stub {
         NewWindow(NewWindowRequest),
         GotFocus,
         WebMessage(String),
+        DevTools {
+            name: String,
+            params: String,
+        },
+        NavigationBlocked(String),
     }
 
     #[derive(Debug)]
     pub struct NewWindowRequest {
         pub url: String,
+        pub user_initiated: bool,
     }
 
     #[derive(Default)]
@@ -51,6 +57,38 @@ mod stub {
 pub use stub::{EnvironmentConfig, ForwardedKeys, HostEvent, NewWindowRequest};
 
 pub type Callback = Box<dyn FnOnce(Result<String>)>;
+
+/// Whose browsing data a tab uses: the person's, or the separate data of
+/// the tabs agents open (no cookies or logins of the person's).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum Profile {
+    #[default]
+    User,
+    Agent,
+}
+
+/// Decides, in the web view's navigation callback, whether a page load (its
+/// address, and whether WebView2 says the person started it) may go on
+/// (`true`) or is cancelled and reported as [`HostEvent::NavigationBlocked`].
+pub type NavigationGuard = Rc<dyn Fn(&str, bool) -> bool>;
+
+/// What agents' tools need from a page: DevTools Protocol calls and
+/// navigation. The web view implements it; tests supply a fake.
+pub trait PageControl {
+    fn call_devtools(&self, method: &str, params_json: &str, callback: Callback);
+    #[cfg_attr(not(test), allow(dead_code, reason = "only the tests' fake page is told"))]
+    fn navigate(&self, url: &str);
+}
+
+impl PageControl for Host {
+    fn call_devtools(&self, method: &str, params_json: &str, callback: Callback) {
+        Host::call_devtools(self, method, params_json, callback);
+    }
+
+    fn navigate(&self, url: &str) {
+        Host::navigate(self, url);
+    }
+}
 
 /// Whether this computer can show web pages in Solo: `Err` explains why not.
 pub fn runtime_available() -> Result<()> {
@@ -75,10 +113,12 @@ impl Host {
     pub fn new(
         window: &Window,
         config: &EnvironmentConfig,
+        profile: Profile,
         url: Option<String>,
         adopt: Option<NewWindowRequest>,
         events: UnboundedSender<HostEvent>,
         forwarded: Rc<RefCell<ForwardedKeys>>,
+        guard: Option<NavigationGuard>,
     ) -> Result<Self> {
         #[cfg(target_os = "windows")]
         {
@@ -91,13 +131,15 @@ impl Host {
             };
             let parent = windows::Win32::Foundation::HWND(handle.hwnd.get() as *mut _);
             let inner =
-                crate::webview2::WebViewHost::new(parent, config, url, adopt, events, forwarded)
+                crate::webview2::WebViewHost::new(
+                    parent, config, profile, url, adopt, events, forwarded, guard,
+                )
                     .context("creating the web view")?;
             Ok(Self { inner })
         }
         #[cfg(not(target_os = "windows"))]
         {
-            let _ = (window, config, url, adopt, events, forwarded);
+            let _ = (window, config, profile, url, adopt, events, forwarded, guard);
             Err(anyhow::anyhow!(
                 "Solo's browser is only available on Windows"
             ))
@@ -177,6 +219,14 @@ impl Host {
             let _ = (method, params_json);
             callback(Err(anyhow::anyhow!("unsupported")));
         }
+    }
+
+    /// Reports the DevTools Protocol events `names` as [`HostEvent::DevTools`].
+    pub fn subscribe_devtools_events(&self, names: &[&str]) {
+        #[cfg(target_os = "windows")]
+        self.inner.subscribe_devtools_events(names);
+        #[cfg(not(target_os = "windows"))]
+        let _ = names;
     }
 
     pub fn execute_script(&self, script: &str, callback: Callback) {

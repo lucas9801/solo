@@ -1410,12 +1410,51 @@ pub struct BrowserSettingsContent {
     ///
     /// Default: "local_in_solo"
     pub open_links: Option<BrowserOpenLinks>,
-    /// Whether agents started in Solo's terminal can control Solo's browser
-    /// through a debugging port on 127.0.0.1. They can see signed-in pages.
-    /// Takes effect after Solo restarts.
+    /// Whether agents started in Solo's terminal can open and operate pages
+    /// in Solo's browser, through Solo's IDE tools: in tabs they open
+    /// (with their own browsing data) and in tabs you share with them.
+    ///
+    /// Default: true
+    pub agent_browser: Option<bool>,
+    /// Whether an agent asks before it opens a website outside this
+    /// computer (localhost and local files never ask).
+    ///
+    /// Default: "ask"
+    pub agent_external_sites: Option<BrowserAgentExternalSites>,
+    /// The websites agents may always open, by the path of the project they
+    /// run in. Added by "Always allow this site" in the question.
+    pub agent_allowed_sites: Option<BTreeMap<String, Vec<String>>>,
+    /// Opens a remote debugging port on 127.0.0.1 for tools that don't speak
+    /// MCP (`SOLO_BROWSER_CDP` in the terminals). Any program on this
+    /// computer that finds the port controls the whole browser, signed-in
+    /// pages included. Takes effect after Solo restarts.
     ///
     /// Default: false
     pub allow_agent_control: Option<bool>,
+}
+
+#[derive(
+    Clone,
+    Copy,
+    Debug,
+    Serialize,
+    Deserialize,
+    JsonSchema,
+    MergeFrom,
+    Default,
+    PartialEq,
+    strum::VariantArray,
+    strum::VariantNames,
+)]
+#[serde(rename_all = "snake_case")]
+pub enum BrowserAgentExternalSites {
+    /// Ask before an agent opens a website, once for each site.
+    #[default]
+    #[strum(serialize = "Ask for each site")]
+    Ask,
+    /// Agents open any website.
+    #[strum(serialize = "Allow all")]
+    Allow,
 }
 
 #[with_fallible_options]

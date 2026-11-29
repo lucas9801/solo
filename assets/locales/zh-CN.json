@@ -5947,8 +5947,17 @@
   "Local addresses in Solo's browser": "本机地址用 Solo 浏览器",
   "All in Solo's browser": "都用 Solo 浏览器",
   "All in the system browser": "都用系统浏览器",
-  "Allow Agents to Control the Browser": "允许 agent 操作浏览器",
-  "Agents started in Solo's terminal afterwards can open, read and click pages in Solo's browser, including signed-in pages. Needs Node.js. Takes effect after Solo restarts.": "开启后，在 Solo 终端里新启动的 agent 可以打开、读取和点击 Solo 浏览器里的网页，包括已登录的页面。需要 Node.js。重启 Solo 后生效。",
+  "Agents Can Use the Browser": "agent 使用浏览器",
+  "Claude Code and Codex in Solo's terminals can open pages in Solo's browser, read them, click, type and take screenshots, in tabs they open (with their own browsing data) and tabs you share with them. Needs no Node.js.": "Solo 终端里的 Claude Code、Codex 能在 Solo 浏览器里打开网页、读取、点击、输入、截图：在它们自己开的标签（用单独的浏览数据）和你共享给它们的标签里。不需要 Node.js。",
+  "Websites Agents Open": "agent 打开外部网站",
+  "Whether an agent asks before it opens a website outside this computer. localhost and local files never ask.": "agent 打开本机以外的网站前是否先问你。localhost 和本地文件不用问。",
+  "Ask for each site": "每个网站先问",
+  "Allow all": "都允许",
+  "Always Allowed Websites": "总是允许的网站",
+  "Websites agents may always open, kept for each project. Remove them one by one or all at once.": "agent 可以一直打开的网站，按项目记住。可以一个一个删，也可以全部删除。",
+  "Remove All": "全部删除",
+  "Open Debugging Port": "开放调试端口",
+  "For tools that don't speak MCP: open a debugging port on 127.0.0.1 and give terminals SOLO_BROWSER_CDP. Any program on this computer that finds the port controls the whole browser, signed-in pages included. Takes effect after Solo restarts.": "给不支持 MCP 的其他工具用：在 127.0.0.1 上开一个调试端口，终端里会有 SOLO_BROWSER_CDP。本机任何程序找到这个端口，都能完全控制浏览器，包括已登录的页面。重启 Solo 后生效。",
   "browser: open browser": "浏览器: 新建网页",
   "browser: open url": "浏览器: 打开网址",
   "browser: go back": "浏览器: 后退",
@@ -5961,5 +5970,6 @@
   "browser: open in system browser": "浏览器: 在系统浏览器中打开",
   "browser: copy url": "浏览器: 复制网址",
   "browser: toggle pick": "浏览器: 选取元素",
-  "browser: send comments to agent": "浏览器: 发送批注给 agent"
+  "browser: send comments to agent": "浏览器: 发送批注给 agent",
+  "browser: toggle agent sharing": "浏览器: 共享给 agent / 停止共享"
 }

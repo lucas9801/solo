@@ -175,7 +175,7 @@ A newer version shows an update button at the right of the title bar, with no no
 - **New Web Page** in the editor's **+** menu opens an empty tab with the cursor in the address bar.
 - Toolbar: back and forward, the address bar, desktop/tablet/phone viewports, developer tools, find in page.
 - **Pick**: click page elements to comment on them, numbered on the page; "Send to Agent" pastes them into the agent's prompt (without sending it).
-- **Letting agents use the browser** (`browser.allow_agent_control`, off by default): Claude Code and Codex get Playwright MCP (Node.js needed) to open pages, read them, click and take screenshots in Solo's browser.
+- **Letting agents use the browser** (`browser.agent_browser`, on by default): Claude Code and Codex open pages in Solo's browser, read them, click, type and take screenshots, in tabs they open (with browsing data of their own) and tabs you share; websites outside this computer ask first. No Node.js, no debugging port (that is a separate setting, off by default).
 
 **Parallel tasks and the agent command line**
 

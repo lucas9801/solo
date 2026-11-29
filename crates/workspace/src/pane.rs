@@ -2956,14 +2956,37 @@ impl Pane {
             .project_path(cx)
             .and_then(|project_path| self.diagnostics.get(&project_path));
 
-        let Some(diagnostic) = item_diagnostic else {
-            return Some(icon.into_any_element());
-        };
-
         let knockout_item_color = if is_active {
             cx.theme().colors().tab_active_background
         } else {
             cx.theme().colors().tab_bar_background
+        };
+
+        let Some(diagnostic) = item_diagnostic else {
+            // SOLO: an agent's logo over the icon's corner.
+            if let Some(badge) = item.tab_icon_badge(cx) {
+                return Some(
+                    div()
+                        .relative()
+                        .flex_none()
+                        .child(icon)
+                        .child(
+                            div()
+                                .absolute()
+                                .right(px(-5.))
+                                .bottom(px(-4.))
+                                .size(px(11.))
+                                .rounded_full()
+                                .flex()
+                                .items_center()
+                                .justify_center()
+                                .bg(knockout_item_color)
+                                .child(badge.size(IconSize::Indicator)),
+                        )
+                        .into_any_element(),
+                );
+            }
+            return Some(icon.into_any_element());
         };
 
         let (icon_decoration, icon_color) = if matches!(diagnostic, &DiagnosticSeverity::ERROR) {

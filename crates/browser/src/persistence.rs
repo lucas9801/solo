@@ -23,6 +23,10 @@ impl Domain for BrowserDb {
             FOREIGN KEY(workspace_id) REFERENCES workspaces(workspace_id)
             ON DELETE CASCADE
         ) STRICT;
+    ),
+    // Tabs an agent opened keep the agents' browsing data after a restart.
+    sql!(
+        ALTER TABLE browser_tabs ADD COLUMN agent_profile INTEGER NOT NULL DEFAULT 0;
     )];
 }
 
@@ -30,19 +34,20 @@ db::static_connection!(BrowserDb, [WorkspaceDb]);
 
 impl BrowserDb {
     query! {
-        pub async fn save_url(
+        pub async fn save_tab(
             item_id: ItemId,
             workspace_id: WorkspaceId,
-            url: String
+            url: String,
+            agent_profile: bool
         ) -> Result<()> {
-            INSERT OR REPLACE INTO browser_tabs(item_id, workspace_id, url)
-            VALUES (?, ?, ?)
+            INSERT OR REPLACE INTO browser_tabs(item_id, workspace_id, url, agent_profile)
+            VALUES (?, ?, ?, ?)
         }
     }
 
     query! {
-        pub fn get_url(item_id: ItemId, workspace_id: WorkspaceId) -> Result<Option<String>> {
-            SELECT url
+        pub fn get_tab(item_id: ItemId, workspace_id: WorkspaceId) -> Result<Option<(String, bool)>> {
+            SELECT url, agent_profile
             FROM browser_tabs
             WHERE item_id = ? AND workspace_id = ?
         }

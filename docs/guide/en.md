@@ -447,29 +447,64 @@ few computed styles, and the path of a screenshot of the element, kept in
 comments are copied to the clipboard. After a reload or a hot update the
 elements are found again by their selectors.
 
-**Letting agents use the browser.** With Settings > Browser > **Allow Agents
-to Control the Browser** on (off by default; takes effect after Solo
-restarts), Solo's browser opens a debugging port on 127.0.0.1 (a random one),
-and agents started afterwards in Solo's terminals can open pages, read them,
-click, fill in forms and take screenshots in it, while you watch. **This
-includes pages you are signed in to, and any program on this computer that
-finds the port can do the same**, so turn it on only while you need it.
+**Letting agents use the browser.** Claude Code and Codex in Solo's
+terminals can open pages in Solo's browser, read them, click, type, wait for
+the page, take screenshots, and read the console errors and network requests.
+Nothing to install (no Node.js) and no debugging port: Solo runs the tools
+itself, next to its IDE tools (`terminal.ide_tools` must be on, as for those),
+and the agent reaches them with its project's own random token, so it can only
+use tabs of its own project. Settings > Browser > **Agents Can Use the
+Browser** turns this off (it's on by default).
 
-- Claude Code gets a `solo-browser` MCP server (Playwright MCP, run with
-  `npx`; Node.js is needed): the `claude` wrapper adds `--mcp-config` before
-  `--settings`, which adds it to your own MCP servers without changing them.
-  It needs `"claude_code_hooks"` on, like the wrapper itself.
-- Codex gets the same server through a `-c mcp_servers.solo-browser=...`
-  override for each session (needs `"codex_hooks"`).
-- Every terminal gets `SOLO_BROWSER_CDP=http://127.0.0.1:<port>`. For other
-  agents (Copilot CLI, OpenCode), add an MCP server that runs
-  `npx -y @playwright/mcp@0.0.85 --cdp-endpoint $SOLO_BROWSER_CDP` in their
-  own MCP configuration.
+- **Which tabs.** Only tabs the agent opened and tabs you share. The ones it
+  opens show up in the editor area (without taking the focus), with the
+  agent's logo on the tab's icon, and use their own browsing data, so none of
+  your logins or cookies. To let it work in a page you're signed in to, open
+  the tab's `⋯` menu and choose **Share with Agent**; **Stop Sharing with
+  Agent** takes it back. All your other tabs are invisible to agents.
+- **While it works** a banner under the toolbar says "claude is working in
+  this tab" and shows the current action. **Stop** takes the tab back at once:
+  the agent's next calls fail, with a message telling it not to retry.
+- **Websites outside this computer** ask first. localhost, 127.0.0.1, [::1],
+  `*.localhost` and local HTML files open without asking; for any other site
+  a card asks **Deny**, **Allow Once** or **Always Allow This Site**. "Always"
+  is kept for the project, in `browser.agent_allowed_sites` (Settings >
+  Browser > **Always Allowed Websites** shows how many and removes them all;
+  edit settings.json to remove one). Settings > Browser > **Websites Agents
+  Open** can be set to "Allow all". The same question comes when a link, a
+  redirect or a script in a tab the agent works in leads to such a site (the
+  load is cancelled until you answer). What you type in the address bar is
+  never stopped.
+- **Tools:** `browser_open`, `browser_tabs`, `browser_read` (the page as text
+  with `[ref=e3]` references), `browser_click`, `browser_type`,
+  `browser_press_key`, `browser_wait` (a text, or the network idle),
+  `browser_screenshot` (a PNG in `%LOCALAPPDATA%\Solo\browser\agent-screenshots`,
+  kept a week), `browser_console`, `browser_network`, `browser_eval` and
+  `browser_close` (only tabs it opened). Each takes an optional `tab`. The
+  agents see their descriptions and parameters in the MCP tool list.
+- **What is and isn't covered.** Solo asks about top-level page loads only:
+  requests a page makes for images, scripts and the like, iframes, and
+  whatever `browser_eval` sends are not asked about. Once an agent has worked
+  in a shared tab, loads to other websites that you didn't start yourself
+  (a timer, a redirect, a meta refresh) are asked about until you navigate
+  yourself. In a shared tab the agent runs JavaScript with your signed-in
+  state and sees what you see there, so share only what you'd show it. Windows
+  a shared tab opens are not shared. The tabs agents open use one browsing
+  profile ("SoloAgent") for all projects, kept across restarts; every agent
+  working in a project's terminals can use the tabs another agent of that
+  project opened. A website on another computer (`file://server/share/...`,
+  `\server\share`) counts as an external website.
+- **Other tools** that don't speak MCP can use the debugging port: Settings >
+  Browser > **Open Debugging Port** (off by default; it was called "Allow
+  Agents to Control the Browser", and keeps its value as
+  `browser.allow_agent_control`; takes effect after Solo restarts). Terminals
+  then get `SOLO_BROWSER_CDP=http://127.0.0.1:<port>`. **Any program on this
+  computer that finds the port controls the whole browser, signed-in pages
+  included**, so turn it on only while you need it. Claude Code and Codex no
+  longer get a Playwright server from it.
 - Pages that open from a page (links that open a new window) appear as tabs
-  in the editor area without taking the focus. A new tab the agent creates
-  itself (Playwright's "new tab") opens in a separate window outside Solo, so
-  ask the agent to use the tab that is already open. At least one browser tab
-  must be open for the agent to find the browser.
+  in the editor area without taking the focus, with the same browsing data as
+  the page that opened them.
 
 ### Updates, even crashes, don't stop your agents
 Each terminal's shell runs in a small background process,

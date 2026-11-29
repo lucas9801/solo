@@ -14,6 +14,7 @@ use gpui::{
     Subscription, Task, WeakEntity, Window, actions, div, prelude::*, px,
 };
 use project::Project;
+use settings::Settings as _;
 use ui::{
     ButtonStyle, ContextMenu, Icon, IconButton, IconName, IconSize, Label, LabelSize, PopoverMenu,
     Tooltip, prelude::*,
@@ -28,7 +29,8 @@ use solo_actions::agent_terminal::{PageComment, SendPageCommentsToAgent};
 
 use crate::{
     address::{display_address, normalize_address},
-    host::{EnvironmentConfig, ForwardedKeys, Host, HostEvent, NewWindowRequest},
+    agent_browser::{Access, AgentState, NavigationState},
+    host::{EnvironmentConfig, ForwardedKeys, Host, HostEvent, NewWindowRequest, Profile},
     persistence::BrowserDb,
     pick::{PickedElement, short_text, truncate_html, unique_selector},
 };
@@ -58,6 +60,8 @@ actions!(
         TogglePick,
         /// Sends the comments on the page's elements to the agent used last.
         SendCommentsToAgent,
+        /// Shares the tab with the agents in this project's terminals, or stops sharing it.
+        ToggleAgentSharing,
     ]
 );
 
@@ -89,7 +93,7 @@ impl Viewport {
     }
 }
 
-enum HostState {
+pub(crate) enum HostState {
     Starting,
     Ready,
     /// No WebView2 runtime, or the page could not be created.
@@ -107,18 +111,28 @@ pub struct BrowserView {
     focus_handle: FocusHandle,
     address_editor: Entity<Editor>,
     url: String,
-    title: Option<String>,
+    pub(crate) title: Option<String>,
     can_go_back: bool,
     can_go_forward: bool,
-    loading: bool,
+    pub(crate) loading: bool,
+    /// How many page loads started, for tools that wait for one.
+    pub(crate) nav_count: u64,
     viewport: Viewport,
     applied_viewport: Option<(i32, i32)>,
-    state: HostState,
-    host: Option<Rc<Host>>,
+    pub(crate) state: HostState,
+    pub(crate) host: Option<Rc<Host>>,
     forwarded: Rc<RefCell<ForwardedKeys>>,
     surface_hitbox: Rc<Cell<Option<HitboxId>>>,
-    surface_bounds: Rc<Cell<Option<Bounds<Pixels>>>>,
-    workspace: WeakEntity<Workspace>,
+    pub(crate) surface_bounds: Rc<Cell<Option<Bounds<Pixels>>>>,
+    pub(crate) workspace: WeakEntity<Workspace>,
+    /// Whose browsing data the page uses.
+    pub(crate) profile: Profile,
+    /// What agents may do with this tab, what they're doing, their questions.
+    pub(crate) agent: AgentState,
+    /// What the web view's navigation guard looks at.
+    pub(crate) nav_guard: Rc<RefCell<NavigationState>>,
+    #[cfg(test)]
+    pub(crate) test_page: Option<Rc<dyn crate::host::PageControl>>,
     picking: bool,
     comments: Vec<PageComment>,
     popup: Option<CommentPopup>,
@@ -133,24 +147,75 @@ impl BrowserView {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> Self {
-        Self::new_with(url, None, workspace, window, cx)
+        Self::new_with(
+            url,
+            None,
+            workspace,
+            Profile::User,
+            Access::None,
+            window,
+            cx,
+        )
     }
 
-    /// A tab for a window another page opened.
-    pub(crate) fn for_new_window(
-        request: NewWindowRequest,
+    /// An empty tab an agent opened: it uses the agents' own browsing data.
+    pub(crate) fn for_agent(
+        agent: String,
         workspace: WeakEntity<Workspace>,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> Self {
+        Self::new_with(
+            None,
+            None,
+            workspace,
+            Profile::Agent,
+            Access::Opened { agent },
+            window,
+            cx,
+        )
+    }
+
+    /// A tab for a window another page opened; it keeps the opener's browsing
+    /// data, and the agents' access to it.
+    pub(crate) fn for_new_window(
+        request: NewWindowRequest,
+        workspace: WeakEntity<Workspace>,
+        profile: Profile,
+        access: Access,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> Self {
         let url = request.url.clone();
-        Self::new_with(Some(url), Some(request), workspace, window, cx)
+        Self::new_with(
+            Some(url),
+            Some(request),
+            workspace,
+            profile,
+            access,
+            window,
+            cx,
+        )
+    }
+
+    /// A tab restored after a restart. One the agents' browsing data belongs
+    /// to is restored as one, with no access for agents.
+    pub(crate) fn restored(
+        url: Option<String>,
+        profile: Profile,
+        workspace: WeakEntity<Workspace>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> Self {
+        Self::new_with(url, None, workspace, profile, Access::None, window, cx)
     }
 
     fn new_with(
         url: Option<String>,
         adopt: Option<NewWindowRequest>,
         workspace: WeakEntity<Workspace>,
+        profile: Profile,
+        access: Access,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> Self {
@@ -186,14 +251,26 @@ impl BrowserView {
         let forwarded = Rc::new(RefCell::new(ForwardedKeys::default()));
         let (tx, mut rx) = mpsc::unbounded();
 
+        let nav_guard = Rc::new(RefCell::new(NavigationState::new(
+            profile == Profile::Agent,
+            access.usable(),
+        )));
+        let guard: crate::host::NavigationGuard = {
+            let nav_guard = nav_guard.clone();
+            Rc::new(move |url, user_initiated| {
+                nav_guard.borrow_mut().permits(url, user_initiated)
+            })
+        };
         let (state, host) = match crate::host::runtime_available().and_then(|()| {
             Host::new(
                 window,
                 &environment_config(cx),
+                profile,
                 url.clone(),
                 adopt,
                 tx,
                 forwarded.clone(),
+                Some(guard),
             )
         }) {
             Ok(host) => (HostState::Starting, Some(Rc::new(host))),
@@ -251,6 +328,10 @@ impl BrowserView {
             }));
         }
 
+        crate::agent_browser::register(cx.weak_entity(), cx);
+        #[cfg(test)]
+        let test_page = crate::agent_browser::new_test_page();
+
         Self {
             focus_handle,
             address_editor,
@@ -259,6 +340,7 @@ impl BrowserView {
             can_go_back: false,
             can_go_forward: false,
             loading: false,
+            nav_count: 0,
             viewport: Viewport::Desktop,
             applied_viewport: None,
             state,
@@ -267,6 +349,11 @@ impl BrowserView {
             surface_hitbox,
             surface_bounds,
             workspace,
+            profile,
+            nav_guard,
+            agent: AgentState::with_access(access),
+            #[cfg(test)]
+            test_page,
             picking: false,
             comments: Vec::new(),
             popup: None,
@@ -275,11 +362,28 @@ impl BrowserView {
         }
     }
 
+    /// Opens `url` for an agent's tool, which has no window to give.
+    pub(crate) fn navigate_for_agent(&mut self, url: String, cx: &mut Context<Self>) {
+        self.nav_guard.borrow_mut().expect(&url);
+        self.url = url.clone();
+        #[cfg(test)]
+        if let Some(page) = &self.test_page {
+            page.navigate(&url);
+            // The fake page loads at once.
+            self.nav_count += 1;
+        }
+        if let Some(host) = &self.host {
+            host.navigate(&url);
+        }
+        cx.notify();
+    }
+
     pub fn url(&self) -> &str {
         &self.url
     }
 
     pub fn navigate(&mut self, url: String, window: &mut Window, cx: &mut Context<Self>) {
+        self.nav_guard.borrow_mut().user_typed(&url);
         self.url = url.clone();
         self.address_editor.update(cx, |editor, cx| {
             editor.set_text(display_address(&url), window, cx)
@@ -319,11 +423,12 @@ impl BrowserView {
         }
     }
 
-    fn handle_host_event(&mut self, event: HostEvent, window: &mut Window, cx: &mut Context<Self>) {
+    pub(crate) fn handle_host_event(&mut self, event: HostEvent, window: &mut Window, cx: &mut Context<Self>) {
         match event {
             HostEvent::Ready => {
                 self.state = HostState::Ready;
                 self.applied_viewport = None;
+                self.instrument_for_agents();
                 if self.focus_handle.is_focused(window)
                     && let Some(host) = &self.host
                 {
@@ -360,6 +465,9 @@ impl BrowserView {
             }
             HostEvent::Loading(loading) => {
                 self.loading = loading;
+                if loading {
+                    self.nav_count += 1;
+                }
                 if !loading {
                     // A new document starts without the emulated size, or
                     // the pick script.
@@ -370,13 +478,30 @@ impl BrowserView {
                 }
             }
             HostEvent::NewWindow(request) => {
+                // A window a page opens while an agent works in the tab goes
+                // through the same question as a page load would.
+                if !self
+                    .nav_guard
+                    .borrow_mut()
+                    .permits(&request.url, request.user_initiated)
+                {
+                    let url = request.url.clone();
+                    drop(request);
+                    self.ask_about_blocked_navigation(url, cx);
+                    cx.notify();
+                    return;
+                }
                 // Follow a window the person opened; one an agent opened shows
                 // up without taking the focus.
                 let focus = self.focus_handle.contains_focused(window, cx);
                 let workspace = self.workspace.clone();
+                let (profile, access) = (
+                    self.profile,
+                    crate::agent_browser::access_for_new_window(&self.agent.access),
+                );
                 // Not while this view is being updated: adding the tab reads it.
                 window.defer(cx, move |window, cx| {
-                    crate::open_new_window(&workspace, request, focus, window, cx)
+                    crate::open_new_window(&workspace, request, focus, profile, access, window, cx)
                 });
             }
             HostEvent::GotFocus => {
@@ -385,6 +510,13 @@ impl BrowserView {
                 }
             }
             HostEvent::WebMessage(message) => self.handle_pick_message(&message, window, cx),
+            HostEvent::DevTools { name, params } => {
+                // Only what happens while agents may use the tab is kept.
+                if self.agent.access.usable() {
+                    self.agent.log.record(&name, &params);
+                }
+            }
+            HostEvent::NavigationBlocked(url) => self.ask_about_blocked_navigation(url, cx),
         }
         cx.notify();
     }
@@ -687,6 +819,7 @@ impl BrowserView {
             })
             .child({
                 let focus_handle = focus_handle.clone();
+                let view = cx.weak_entity();
                 PopoverMenu::new("browser-more")
                     .trigger_with_tooltip(
                         IconButton::new("browser-more-button", IconName::Ellipsis)
@@ -696,7 +829,12 @@ impl BrowserView {
                     .anchor(gpui::Anchor::TopRight)
                     .menu(move |window, cx| {
                         let focus_handle = focus_handle.clone();
-                        Some(ContextMenu::build(window, cx, |menu, _, _| {
+                        let sharing = view
+                            .read_with(cx, |view, _| view.agent_access().usable())
+                            .unwrap_or(false);
+                        let can_share =
+                            sharing || crate::BrowserSettings::get_global(cx).agent_browser;
+                        Some(ContextMenu::build(window, cx, move |menu, _, _| {
                             menu.context(focus_handle)
                                 .action(
                                     tr("Developer Tools", "开发者工具"),
@@ -706,6 +844,16 @@ impl BrowserView {
                                     tr("Find in Page", "在页面中查找"),
                                     FindInPage.boxed_clone(),
                                 )
+                                .when(can_share, |menu| {
+                                    menu.action(
+                                        if sharing {
+                                            tr("Stop Sharing with Agent", "停止共享给 agent")
+                                        } else {
+                                            tr("Share with Agent", "共享给 agent")
+                                        },
+                                        ToggleAgentSharing.boxed_clone(),
+                                    )
+                                })
                                 .separator()
                                 .action(
                                     tr("Open in System Browser", "在系统浏览器中打开"),
@@ -1162,7 +1310,7 @@ impl Focusable for BrowserView {
 }
 
 impl Render for BrowserView {
-    fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+    fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let content: AnyElement = match &self.state {
             HostState::Unavailable {
                 runtime_missing,
@@ -1220,10 +1368,15 @@ impl Render for BrowserView {
             .on_action(cx.listener(Self::copy_url))
             .on_action(cx.listener(Self::toggle_pick))
             .on_action(cx.listener(Self::send_comments))
+            .on_action(cx.listener(Self::toggle_agent_sharing))
             .bg(cx.theme().colors().editor_background)
             .child(self.render_toolbar(cx))
+            .when_some(self.render_agent_banner(cx), |this, banner| this.child(banner))
             .child(div().flex_1().min_h_0().child(content))
             .when_some(self.render_popup(cx), |this, popup| this.child(popup))
+            .when_some(self.render_permission_card(window, cx), |this, card| {
+                this.child(card)
+            })
     }
 }
 
@@ -1322,6 +1475,10 @@ impl Item for BrowserView {
         Some(Icon::new(IconName::Public))
     }
 
+    fn tab_icon_badge(&self, _: &App) -> Option<Icon> {
+        self.agent_badge()
+    }
+
     fn tab_tooltip_text(&self, _: &App) -> Option<SharedString> {
         (!self.url.is_empty()).then(|| self.url.clone().into())
     }
@@ -1341,6 +1498,10 @@ impl Item for BrowserView {
 
     fn include_in_nav_history() -> bool {
         false
+    }
+
+    fn on_removed(&self, cx: &mut Context<Self>) {
+        self.check_closed_for_agents(cx);
     }
 }
 
@@ -1369,8 +1530,18 @@ impl SerializableItem for BrowserView {
     ) -> Task<anyhow::Result<Entity<Self>>> {
         let db = BrowserDb::global(cx);
         window.spawn(cx, async move |cx| {
-            let url = restored_address(db.get_url(item_id, workspace_id)?);
-            cx.update(|window, cx| cx.new(|cx| BrowserView::new(url, workspace, window, cx)))
+            let (url, agent_profile) = match db.get_tab(item_id, workspace_id)? {
+                Some((url, agent_profile)) => (restored_address(Some(url)), agent_profile),
+                None => (None, false),
+            };
+            let profile = if agent_profile {
+                Profile::Agent
+            } else {
+                Profile::User
+            };
+            cx.update(|window, cx| {
+                cx.new(|cx| BrowserView::restored(url, profile, workspace, window, cx))
+            })
         })
     }
 
@@ -1383,8 +1554,11 @@ impl SerializableItem for BrowserView {
     ) -> Option<Task<anyhow::Result<()>>> {
         let workspace_id = workspace.database_id()?;
         let url = self.url.clone();
+        let agent_profile = self.profile == Profile::Agent;
         let db = BrowserDb::global(cx);
-        Some(cx.background_spawn(async move { db.save_url(item_id, workspace_id, url).await }))
+        Some(cx.background_spawn(async move {
+            db.save_tab(item_id, workspace_id, url, agent_profile).await
+        }))
     }
 
     fn should_serialize(&self, event: &Self::Event) -> bool {
