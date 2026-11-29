@@ -32,6 +32,12 @@ mod stub {
         Favicon(Option<Vec<u8>>),
         ZoomChanged(f64),
         NavigationSucceeded,
+        Navigating(String),
+        ContentLoading,
+        Devtools {
+            method: String,
+            params: String,
+        },
     }
 
     #[derive(Debug)]

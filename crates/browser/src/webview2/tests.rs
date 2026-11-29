@@ -392,3 +392,171 @@ fn no_debugging_port_by_default() {
     drop(host);
     unsafe { DestroyWindow(parent).ok() };
 }
+
+impl crate::screenshot::Devtools for WebViewHost {
+    fn call(&self, method: &str, params_json: &str, callback: Box<dyn FnOnce(Result<String>)>) {
+        self.call_devtools(method, params_json, callback);
+    }
+}
+
+/// A web server on this computer for one page: `/` is a tall page that starts
+/// a request answered with 500 and throws a TypeError a moment later, `/icon`
+/// is what the browser asks for on its own, and everything else is missing.
+fn serve_tall_page() -> (u16, std::sync::Arc<std::sync::atomic::AtomicBool>) {
+    use std::sync::atomic::{AtomicBool, Ordering};
+    let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    listener.set_nonblocking(true).unwrap();
+    let port = listener.local_addr().unwrap().port();
+    let stop = std::sync::Arc::new(AtomicBool::new(false));
+    let stopped = stop.clone();
+    std::thread::spawn(move || {
+        while !stopped.load(Ordering::Relaxed) {
+            let Ok((mut stream, _)) = listener.accept() else {
+                std::thread::sleep(Duration::from_millis(5));
+                continue;
+            };
+            stream.set_nonblocking(false).ok();
+            stream.set_read_timeout(Some(Duration::from_secs(2))).ok();
+            let mut request = [0u8; 2048];
+            let read = stream.read(&mut request).unwrap_or(0);
+            let request = String::from_utf8_lossy(&request[..read]).into_owned();
+            let path = request.split_whitespace().nth(1).unwrap_or("/").to_string();
+            let (status, content_type, body) = match path.as_str() {
+                "/" => (
+                    "200 OK",
+                    "text/html",
+                    "<!doctype html><title>tall</title><body style=\"margin:0\">\
+                     <div style=\"height:6000px;background:#cde\">tall</div>\
+                     <script>fetch('/api/todos');\
+                     setTimeout(function () { var todos; todos.map(function (x) { return x; }); }, 100);\
+                     </script>"
+                        .to_string(),
+                ),
+                "/api/todos" => ("500 Internal Server Error", "text/plain", "broken".to_string()),
+                _ => ("404 Not Found", "text/plain", "missing".to_string()),
+            };
+            write!(
+                stream,
+                "HTTP/1.1 {status}\r\nContent-Type: {content_type}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                body.len()
+            )
+            .ok();
+        }
+    });
+    (port, stop)
+}
+
+/// In a real WebView2: a page that throws and has a request answered with
+/// 500 shows up as two issues without a debugging port, going to another page
+/// empties the log, and the three kinds of screenshot come out right for a
+/// page much taller than the window.
+#[test]
+fn page_issues_and_screenshots_from_a_real_page() {
+    use crate::{
+        page_log::PageLog,
+        screenshot::{CaptureMode, capture, decode_screenshot, png_size},
+    };
+    use solo_actions::agent_terminal::PageIssue;
+    use std::{cell::RefCell, rc::Rc};
+
+    if find_runtime().is_err() {
+        eprintln!("no WebView2 runtime: skipped");
+        return;
+    }
+    let data = tempfile::tempdir().unwrap();
+    let config = EnvironmentConfig {
+        user_data_dir: data.path().to_path_buf(),
+        remote_debugging_port: None,
+    };
+    let (port, stop) = serve_tall_page();
+    let Some((parent, host, mut events)) = start_host(&config) else {
+        panic!("could not create the web view");
+    };
+    let host = Rc::new(host);
+
+    let mut log = PageLog::default();
+    let mut current = String::from("about:blank");
+    let handle = |log: &mut PageLog, current: &mut String, event: HostEvent| match event {
+        HostEvent::Navigating(url) => log.navigation_started(current, &url),
+        HostEvent::ContentLoading => log.content_loading(),
+        HostEvent::SourceChanged(url) => *current = url,
+        HostEvent::Devtools { method, params } => {
+            log.apply_event(&method, &params, "now");
+        }
+        _ => {}
+    };
+
+    host.navigate(&format!("http://127.0.0.1:{port}/"));
+    pump_until(Duration::from_secs(60), || {
+        while let Ok(event) = events.try_recv() {
+            handle(&mut log, &mut current, event);
+        }
+        log.len() >= 2
+    });
+    // A moment more, in case something else is reported too.
+    pump_until(Duration::from_millis(500), || {
+        while let Ok(event) = events.try_recv() {
+            handle(&mut log, &mut current, event);
+        }
+        false
+    });
+    let issues = log.to_page_issues();
+    assert_eq!(issues.len(), 2, "{issues:#?}");
+    assert!(
+        issues.iter().any(|issue| matches!(
+            issue,
+            PageIssue::Console { message, location }
+                if message == "TypeError: Cannot read properties of undefined (reading 'map')"
+                    && location.as_deref().is_some_and(|location| location.ends_with(":1"))
+        )),
+        "{issues:#?}"
+    );
+    assert!(
+        issues.contains(&PageIssue::Request {
+            method: "GET".into(),
+            path: "/api/todos".into(),
+            status: "500".into(),
+        }),
+        "{issues:#?}"
+    );
+
+    let take = |mode: CaptureMode| {
+        let done = Rc::new(RefCell::new(None));
+        let sink = done.clone();
+        capture(
+            host.clone(),
+            mode,
+            Box::new(move |result| *sink.borrow_mut() = Some(result)),
+        );
+        pump_until(Duration::from_secs(60), || done.borrow().is_some());
+        let json = done
+            .borrow_mut()
+            .take()
+            .expect("the screenshot came back")
+            .expect("the screenshot was taken");
+        png_size(&decode_screenshot(&json).unwrap()).unwrap()
+    };
+    let (visible_width, visible_height) = take(CaptureMode::Visible);
+    let (full_width, full_height) = take(CaptureMode::FullPage);
+    assert!(visible_width > 0 && visible_height > 0);
+    // The page without the scroll bar is a little narrower than the window.
+    assert!(full_width > 0 && full_width <= visible_width);
+    assert!(
+        full_height >= 6000 && full_height > visible_height * 5,
+        "visible {visible_width}x{visible_height}, whole page {full_width}x{full_height}"
+    );
+
+    // Another page: what was reported about this one is gone.
+    host.navigate("about:blank");
+    pump_until(Duration::from_secs(30), || {
+        while let Ok(event) = events.try_recv() {
+            handle(&mut log, &mut current, event);
+        }
+        log.is_empty()
+    });
+    assert!(log.is_empty(), "{:#?}", log.to_page_issues());
+
+    stop.store(true, std::sync::atomic::Ordering::Relaxed);
+    drop(host);
+    unsafe { DestroyWindow(parent).ok() };
+}

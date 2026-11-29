@@ -5964,5 +5964,9 @@
   "browser: open in system browser": "浏览器: 在系统浏览器中打开",
   "browser: copy url": "浏览器: 复制网址",
   "browser: toggle pick": "浏览器: 选取元素",
-  "browser: send comments to agent": "浏览器: 发送批注给 agent"
+  "browser: send comments to agent": "浏览器: 发送批注给 agent",
+  "browser: capture visible": "浏览器: 截取可见区域",
+  "browser: capture full page": "浏览器: 截取整页",
+  "browser: capture region": "浏览器: 截取框选区域",
+  "browser: undo shot mark": "浏览器: 撤销截图标注"
 }

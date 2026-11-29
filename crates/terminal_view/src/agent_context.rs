@@ -19,8 +19,9 @@ use language::{DiagnosticSeverity, Point};
 use picker::{Picker, PickerDelegate};
 use settings::Settings as _;
 use solo_actions::agent_terminal::{
-    DocumentComment, PageComment, PageSource, SendDiagnosticsToAgent, SendDocumentCommentsToAgent,
-    SendPageCommentsToAgent, SendPositionToAgent, SendSelectionToAgent,
+    DocumentComment, PageComment, PageIssue, PageSource, SendDiagnosticsToAgent,
+    SendDocumentCommentsToAgent, SendPageCommentsToAgent, SendPageReportToAgent,
+    SendPositionToAgent, SendSelectionToAgent,
 };
 use task::RevealStrategy;
 use terminal::terminal_settings::TerminalSettings;
@@ -115,6 +116,15 @@ pub(crate) fn init(cx: &mut App) {
                 let action = action.clone();
                 window.defer(cx, move |window, cx| {
                     send_page_comments(&workspace, action, window, cx)
+                });
+            },
+        );
+        workspace.register_action(
+            |_, action: &SendPageReportToAgent, window, cx: &mut Context<Workspace>| {
+                let workspace = cx.entity();
+                let action = action.clone();
+                window.defer(cx, move |window, cx| {
+                    send_page_report(&workspace, action, window, cx)
                 });
             },
         );
@@ -276,7 +286,104 @@ pub(crate) enum AgentContext {
     PageComments {
         url: String,
         comments: Vec<PageComment>,
+        issues: Vec<PageIssue>,
     },
+    PageReport {
+        url: String,
+        screenshot: Option<PathBuf>,
+        note: String,
+        issues: Vec<PageIssue>,
+    },
+}
+
+/// How many characters of one error's text, or of a request's path, go to an agent.
+const MAX_ISSUE_CHARS: usize = 500;
+
+/// `text` on one line, without control characters (a page could put an
+/// escape sequence in an error message), cut to `MAX_ISSUE_CHARS`.
+fn one_line(text: &str) -> String {
+    let mut line = String::new();
+    for character in text
+        .split_whitespace()
+        .collect::<Vec<_>>()
+        .join(" ")
+        .chars()
+        .filter(|character| !character.is_control())
+    {
+        if line.chars().count() == MAX_ISSUE_CHARS {
+            line.push('…');
+            break;
+        }
+        line.push(character);
+    }
+    line
+}
+
+/// The page's errors as a list, one per line, with a heading like
+/// "Page errors (2):" in English or Chinese.
+fn page_issues_lines(issues: &[PageIssue], chinese: bool) -> String {
+    let mut lines = if chinese {
+        format!("页面报错（{}）：\n", issues.len())
+    } else {
+        format!("Page errors ({}):\n", issues.len())
+    };
+    for issue in issues {
+        match issue {
+            PageIssue::Console { message, location } => {
+                let message = one_line(message);
+                match location {
+                    Some(location) => {
+                        lines.push_str(&format!("- {message}  {}\n", one_line(location)))
+                    }
+                    None => lines.push_str(&format!("- {message}\n")),
+                }
+            }
+            PageIssue::Request {
+                method,
+                path,
+                status,
+            } => lines.push_str(&format!(
+                "- {} {}  {}\n",
+                one_line(method),
+                one_line(path),
+                one_line(status)
+            )),
+        }
+    }
+    lines
+}
+
+/// The text of a page screenshot sent to an agent: its path, the page, the
+/// note and the page's errors.
+fn page_report_message(
+    url: &str,
+    screenshot: Option<&Path>,
+    note: &str,
+    issues: &[PageIssue],
+    chinese: bool,
+) -> String {
+    let label = |english: &'static str, chinese_text: &'static str| {
+        if chinese { chinese_text } else { english }
+    };
+    let mut message = String::new();
+    if let Some(screenshot) = screenshot {
+        let screenshot = screenshot.to_string_lossy().replace('\\', "/");
+        message.push_str(&format!(
+            "{}{screenshot}\n",
+            label("Screenshot: ", "请看这张截图：")
+        ));
+    }
+    message.push_str(&format!("{}{url}\n", label("Page: ", "页面：")));
+    let note = note.trim();
+    if !note.is_empty() {
+        // Continuation lines are indented to keep the note one item.
+        let note = note.replace('\n', "\n  ");
+        message.push_str(&format!("{}{note}\n", label("Note: ", "我的说明：")));
+    }
+    if !issues.is_empty() {
+        message.push_str(&page_issues_lines(issues, chinese));
+    }
+    message
 }
 
 #[derive(Clone, Debug, PartialEq)]
@@ -401,16 +508,36 @@ impl AgentContext {
                 }
                 message
             }
-            AgentContext::PageComments { url, comments } => {
-                page_comments_message(url, comments, util::i18n::is_chinese())
-            }
+            AgentContext::PageReport {
+                url,
+                screenshot,
+                note,
+                issues,
+            } => page_report_message(
+                url,
+                screenshot.as_deref(),
+                note,
+                issues,
+                util::i18n::is_chinese(),
+            ),
+            AgentContext::PageComments {
+                url,
+                comments,
+                issues,
+            } => page_comments_message(url, comments, issues, util::i18n::is_chinese()),
         }
     }
 }
 
 /// The text for comments on a page. `chinese` is the language of the labels
 /// Solo adds, so a test can ask for either.
-fn page_comments_message(url: &str, comments: &[PageComment], chinese: bool) -> String {
+/// The page's errors, if any, follow the comments.
+fn page_comments_message(
+    url: &str,
+    comments: &[PageComment],
+    issues: &[PageIssue],
+    chinese: bool,
+) -> String {
     let mut message = format!("Comments on {url}:\n");
     for comment in comments {
         // Continuation lines are indented to keep each comment one item.
@@ -449,6 +576,9 @@ fn page_comments_message(url: &str, comments: &[PageComment], chinese: bool) -> 
             let screenshot = screenshot.to_string_lossy().replace('\\', "/");
             message.push_str(&format!("  screenshot: {screenshot}\n"));
         }
+    }
+    if !issues.is_empty() {
+        message.push_str(&page_issues_lines(issues, chinese));
     }
     message
 }
@@ -680,7 +810,39 @@ fn send_page_comments(
     let context = AgentContext::PageComments {
         url: action.url,
         comments: action.comments,
+        issues: action.issues,
     };
+    send_page_context(workspace, context, action.choose_terminal, window, cx);
+}
+
+/// Sends a page screenshot with a note, or the page's errors alone, to the
+/// agent used last or to one to choose. Without an agent terminal the text is
+/// copied to the clipboard.
+fn send_page_report(
+    workspace: &Entity<Workspace>,
+    action: SendPageReportToAgent,
+    window: &mut Window,
+    cx: &mut App,
+) {
+    if action.screenshot.is_none() && action.issues.is_empty() {
+        return;
+    }
+    let context = AgentContext::PageReport {
+        url: action.url,
+        screenshot: action.screenshot,
+        note: action.note,
+        issues: action.issues,
+    };
+    send_page_context(workspace, context, action.choose_terminal, window, cx);
+}
+
+fn send_page_context(
+    workspace: &Entity<Workspace>,
+    context: AgentContext,
+    choose_terminal: bool,
+    window: &mut Window,
+    cx: &mut App,
+) {
     let agents = agent_terminals(workspace, cx);
     let Some(last_used) = agents.first() else {
         cx.write_to_clipboard(ClipboardItem::new_string(context.message(None)));
@@ -688,14 +850,14 @@ fn send_page_comments(
         show_toast::<NoAgentForPageCommentsToast>(
             workspace,
             util::i18n::tr(
-                "No terminal is running an AI agent; copied the comments to the clipboard instead",
-                "没有终端在运行 AI agent，批注已改为复制到剪贴板",
+                "No terminal is running an AI agent; copied the text to the clipboard instead",
+                "没有终端在运行 AI agent，内容已改为复制到剪贴板",
             ),
             cx,
         );
         return;
     };
-    if !action.choose_terminal || agents.len() == 1 {
+    if !choose_terminal || agents.len() == 1 {
         let last_used = last_used.clone();
         send_to_agent_terminal(workspace, &last_used, &context, window, cx);
         return;
@@ -1141,6 +1303,7 @@ mod tests {
     #[test]
     fn test_page_comments_message() {
         let context = AgentContext::PageComments {
+            issues: Vec::new(),
             url: "http://localhost:5173/settings".into(),
             comments: vec![
                 PageComment {
@@ -1232,11 +1395,11 @@ mod tests {
             ..Default::default()
         }];
         assert_eq!(
-            page_comments_message("http://h/", &comments, true),
+            page_comments_message("http://h/", &comments, &[], true),
             "Comments on http://h/:\n- li — gray out\n  源码：src/a.tsx - injected:2（组件 A  B）\n"
         );
         assert_eq!(
-            page_comments_message("http://h/", &comments, false),
+            page_comments_message("http://h/", &comments, &[], false),
             "Comments on http://h/:\n- li — gray out\n  source: src/a.tsx - injected:2 (component A  B)\n"
         );
     }
@@ -1260,6 +1423,7 @@ mod tests {
                 ..Default::default()
             }],
             choose_terminal: false,
+            issues: Vec::new(),
         };
         window
             .update(cx, |_, window, cx| {
@@ -1301,6 +1465,7 @@ mod tests {
                 ..Default::default()
             }],
             choose_terminal: false,
+            issues: Vec::new(),
         };
         window
             .update(cx, |_, window, cx| {
@@ -1311,6 +1476,191 @@ mod tests {
         assert_eq!(
             cx.update(|cx| cx.read_from_clipboard().and_then(|item| item.text())),
             Some("Comments on http://localhost:5173/:\n- button.save \"保存\" — 改成主色\n".into())
+        );
+    }
+
+    fn sample_issues() -> Vec<PageIssue> {
+        vec![
+            PageIssue::Console {
+                message: "TypeError: Cannot read properties of undefined (reading 'map')".into(),
+                location: Some("src/App.tsx:42".into()),
+            },
+            PageIssue::Request {
+                method: "GET".into(),
+                path: "/api/todos".into(),
+                status: "500".into(),
+            },
+        ]
+    }
+
+    fn english() {
+        util::i18n::set_language(util::i18n::Language::English);
+    }
+
+    #[test]
+    fn test_page_report_message_in_chinese() {
+        let message = page_report_message(
+            "http://127.0.0.1:5173/",
+            Some(Path::new(
+                r"C:\Users\me\AppData\Local\Solo\browser\shots\1123-182041.png",
+            )),
+            "添加按钮在深色模式下看不清",
+            &sample_issues(),
+            true,
+        );
+        assert_eq!(
+            message,
+            concat!(
+                "请看这张截图：C:/Users/me/AppData/Local/Solo/browser/shots/1123-182041.png\n",
+                "页面：http://127.0.0.1:5173/\n",
+                "我的说明：添加按钮在深色模式下看不清\n",
+                "页面报错（2）：\n",
+                "- TypeError: Cannot read properties of undefined (reading 'map')  src/App.tsx:42\n",
+                "- GET /api/todos  500\n",
+            )
+        );
+    }
+
+    #[test]
+    fn test_page_issues_are_cut_and_clean() {
+        let issues = vec![
+            PageIssue::Console {
+                message: format!("{}\u{1b}[2J\u{9b}x", "a".repeat(5000)),
+                location: Some("x.js:1\nrm -rf /".into()),
+            },
+            PageIssue::Request {
+                method: "GET".into(),
+                path: "/p".repeat(1000),
+                status: "500".into(),
+            },
+        ];
+        let text = page_issues_lines(&issues, false);
+        assert!(
+            !text.chars().any(|c| c.is_control() && c != '\n'),
+            "{text:?}"
+        );
+        // Heading and two items, each item on one line and not longer than the limit.
+        let lines: Vec<_> = text.lines().collect();
+        assert_eq!(lines.len(), 3, "{text:?}");
+        assert!(
+            lines
+                .iter()
+                .all(|line| line.chars().count() <= MAX_ISSUE_CHARS * 2 + 10)
+        );
+        assert!(lines[1].contains('…'));
+        assert!(lines[1].ends_with("x.js:1 rm -rf /"));
+    }
+
+    #[test]
+    fn test_page_report_message() {
+        english();
+        let context = AgentContext::PageReport {
+            url: "http://127.0.0.1:5173/".into(),
+            screenshot: Some(PathBuf::from(
+                r"C:\Users\me\AppData\Local\Solo\browser\shots\1123-182041.png",
+            )),
+            note: "The add button is hard to see\nin dark mode".into(),
+            issues: sample_issues(),
+        };
+        assert_eq!(
+            context.message(None),
+            concat!(
+                "Screenshot: C:/Users/me/AppData/Local/Solo/browser/shots/1123-182041.png\n",
+                "Page: http://127.0.0.1:5173/\n",
+                "Note: The add button is hard to see\n  in dark mode\n",
+                "Page errors (2):\n",
+                "- TypeError: Cannot read properties of undefined (reading 'map')  src/App.tsx:42\n",
+                "- GET /api/todos  500\n",
+            )
+        );
+    }
+
+    #[test]
+    fn test_page_errors_alone_and_with_comments() {
+        english();
+        let alone = AgentContext::PageReport {
+            url: "http://127.0.0.1:5173/".into(),
+            screenshot: None,
+            note: String::new(),
+            issues: sample_issues(),
+        };
+        assert_eq!(
+            alone.message(None),
+            concat!(
+                "Page: http://127.0.0.1:5173/\n",
+                "Page errors (2):\n",
+                "- TypeError: Cannot read properties of undefined (reading 'map')  src/App.tsx:42\n",
+                "- GET /api/todos  500\n",
+            )
+        );
+        let with_comments = AgentContext::PageComments {
+            url: "http://127.0.0.1:5173/".into(),
+            comments: vec![PageComment {
+                selector: "button.save".into(),
+                comment: "Make it the primary color.".into(),
+                ..Default::default()
+            }],
+            issues: vec![PageIssue::Console {
+                message: "first line\nsecond line".into(),
+                location: None,
+            }],
+        };
+        assert_eq!(
+            with_comments.message(None),
+            concat!(
+                "Comments on http://127.0.0.1:5173/:\n",
+                "- button.save — Make it the primary color.\n",
+                "Page errors (1):\n",
+                "- first line second line\n",
+            )
+        );
+    }
+
+    #[gpui::test]
+    async fn test_page_report_without_an_agent_goes_to_the_clipboard(
+        cx: &mut gpui::TestAppContext,
+    ) {
+        english();
+        let (_, workspace, window) = crate::tests::init_test_with_window(cx).await;
+        let action = SendPageReportToAgent {
+            url: "http://localhost:5173/".into(),
+            screenshot: Some(PathBuf::from("C:/shots/1.png")),
+            note: "对比度不够".into(),
+            issues: sample_issues(),
+            choose_terminal: false,
+        };
+        window
+            .update(cx, |_, window, cx| {
+                send_page_report(&workspace, action, window, cx)
+            })
+            .unwrap();
+        cx.run_until_parked();
+        let copied = cx
+            .update(|cx| cx.read_from_clipboard().and_then(|item| item.text()))
+            .unwrap();
+        assert!(copied.starts_with(
+            "Screenshot: C:/shots/1.png\nPage: http://localhost:5173/\nNote: 对比度不够\n"
+        ));
+        assert!(copied.contains("- GET /api/todos  500\n"));
+
+        // Nothing to send: nothing is copied over.
+        cx.update(|cx| cx.write_to_clipboard(ClipboardItem::new_string("keep".into())));
+        let empty = SendPageReportToAgent {
+            url: "http://localhost:5173/".into(),
+            screenshot: None,
+            note: String::new(),
+            issues: Vec::new(),
+            choose_terminal: false,
+        };
+        window
+            .update(cx, |_, window, cx| {
+                send_page_report(&workspace, empty, window, cx)
+            })
+            .unwrap();
+        cx.run_until_parked();
+        assert_eq!(
+            cx.update(|cx| cx.read_from_clipboard().and_then(|item| item.text())),
+            Some("keep".into())
         );
     }
 

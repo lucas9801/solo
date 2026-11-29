@@ -274,6 +274,10 @@
       marks = list;
       drawMarks();
     },
+    // Out of sight while a screenshot is taken, so it shows the page alone.
+    setHidden(hidden) {
+      if (host) host.style.visibility = hidden ? "hidden" : "visible";
+    },
     found(selectors) {
       return selectors.map((selector) => {
         try {
