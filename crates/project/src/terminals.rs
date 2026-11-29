@@ -504,6 +504,7 @@ impl Project {
                                 if settings.claude_code_hooks {
                                     terminal::shell_integration::integrate_claude_code(
                                         path_style.is_windows(),
+                                        settings.claude_code_cite_paths,
                                         &mut env,
                                     );
                                 }

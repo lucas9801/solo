@@ -351,6 +351,14 @@ pub struct TerminalSettingsContent {
     ///
     /// Default: true
     pub claude_code_hooks: Option<bool>,
+    /// SOLO: Whether Claude Code started in a terminal with shell integration
+    /// gets one more instruction, with `claude --append-system-prompt`: when it
+    /// cites code, write every location as `path:line`, never a bare `:line`,
+    /// so Solo's links open the right file. Needs `claude_code_hooks`, whose
+    /// `claude` wrapper adds it. Takes effect in new terminals.
+    ///
+    /// Default: false
+    pub claude_code_cite_paths: Option<bool>,
     /// Whether Codex started in a terminal with shell integration reports
     /// what it's doing through hooks Solo adds for that session with
     /// `codex -c hooks...`, so its turns can be reviewed like Claude Code's.
@@ -471,7 +479,7 @@ crate::fallible_options::flattened_deserialize!(TerminalSettingsContent {
         open_links_on_click, link_menu,
         notify_long_commands_after_seconds, program_notifications, agent_input_notifications,
         agent_stopped_notifications, check_pull_requests, auto_send_pr_feedback, restore_contents,
-        agent_commands, claude_code_hooks, codex_hooks, codex_edit_hooks, copilot_hooks, opencode_hooks, ide_tools, more_agent_hooks, global_agent_hooks, keep_running_on_quit, follow_working_directory, confirm_close,
+        agent_commands, claude_code_hooks, claude_code_cite_paths, codex_hooks, codex_edit_hooks, copilot_hooks, opencode_hooks, ide_tools, more_agent_hooks, global_agent_hooks, keep_running_on_quit, follow_working_directory, confirm_close,
         agent_task_command, agent_control, agent_usage_display,
     },
     defaults: {},

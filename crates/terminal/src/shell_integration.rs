@@ -478,7 +478,7 @@ pub fn restore_missing_files(regenerate: bool) -> usize {
 fn write_agent_files() {
     let is_windows = cfg!(windows);
     let mut env = HashMap::default();
-    integrate_claude_code(is_windows, &mut env);
+    integrate_claude_code(is_windows, false, &mut env);
     integrate_copilot(is_windows, &mut env);
     integrate_opencode(&mut env);
     crate::agent_integrations::integrate_more_agents(is_windows, &mut env);
@@ -523,6 +523,11 @@ pub fn powershell_single_quoted(text: &str) -> String {
     quoted
 }
 
+/// SOLO: What the `claude_code_cite_paths` setting asks Claude Code. ASCII
+/// without `% & ^ " < > | !`: an npm-installed `claude.cmd` runs through
+/// cmd.exe, which rewrites them in the arguments it passes on.
+pub const CLAUDE_CITE_PATHS_PROMPT: &str = "When you cite code in a reply, write every location as path:line, such as src/main.rs:42, with the path relative to the working directory. Never write a bare :line. When you cite several lines of one file, repeat the path for each line.";
+
 /// SOLO: Lets Claude Code started from the integrated shell report what it's
 /// doing through hooks, which is more reliable than reading it from the output.
 ///
@@ -530,10 +535,24 @@ pub fn powershell_single_quoted(text: &str) -> String {
 /// `SOLO_CLAUDE_SETTINGS`; they wrap `claude` to pass it with `--settings`,
 /// which adds to the user's own settings and hooks without changing them.
 /// Each hook writes an [`AgentHook`] to the terminal.
-pub fn integrate_claude_code(is_windows: bool, env: &mut HashMap<String, String>) {
+///
+/// With `cite_paths` (the `claude_code_cite_paths` setting) the wrappers also
+/// pass [`CLAUDE_CITE_PATHS_PROMPT`] with `--append-system-prompt`, given in
+/// `SOLO_CLAUDE_APPEND_PROMPT`.
+pub fn integrate_claude_code(
+    is_windows: bool,
+    cite_paths: bool,
+    env: &mut HashMap<String, String>,
+) {
     match write_claude_code_settings(is_windows) {
         Ok(path) => {
             env.insert("SOLO_CLAUDE_SETTINGS".to_string(), path);
+            if cite_paths {
+                env.insert(
+                    "SOLO_CLAUDE_APPEND_PROMPT".to_string(),
+                    CLAUDE_CITE_PATHS_PROMPT.to_string(),
+                );
+            }
         }
         Err(error) => log::warn!("failed to write the Claude Code hook settings: {error}"),
     }
@@ -1891,7 +1910,7 @@ mod tests {
     #[test]
     fn agents_get_the_browser_only_when_allowed() {
         let integrated = |env: &mut HashMap<String, String>| {
-            integrate_claude_code(cfg!(windows), env);
+            integrate_claude_code(cfg!(windows), false, env);
             env.insert("SOLO_CODEX_ARGS".to_string(), "-c\nhooks=x".to_string());
             integrate_browser(cfg!(windows), env);
         };
@@ -2015,6 +2034,267 @@ mod tests {
             )
         );
         assert_eq!(run(false), format!("--settings {} hi", posix(&settings)));
+    }
+
+    #[test]
+    fn cite_paths_prompt_survives_cmd_exe() {
+        assert!(CLAUDE_CITE_PATHS_PROMPT.is_ascii());
+        for forbidden in ['%', '&', '^', '"', '<', '>', '|', '!', '\n', '\r', '\''] {
+            assert!(
+                !CLAUDE_CITE_PATHS_PROMPT.contains(forbidden),
+                "{forbidden:?} would be rewritten by cmd.exe"
+            );
+        }
+    }
+
+    #[test]
+    fn claude_gets_the_cite_paths_prompt_only_when_asked() {
+        let mut env = HashMap::default();
+        integrate_claude_code(cfg!(windows), false, &mut env);
+        assert!(env.contains_key("SOLO_CLAUDE_SETTINGS"));
+        assert!(!env.contains_key("SOLO_CLAUDE_APPEND_PROMPT"), "{env:?}");
+
+        let mut env = HashMap::default();
+        integrate_claude_code(cfg!(windows), true, &mut env);
+        assert!(env.contains_key("SOLO_CLAUDE_SETTINGS"));
+        assert_eq!(env["SOLO_CLAUDE_APPEND_PROMPT"], CLAUDE_CITE_PATHS_PROMPT);
+    }
+
+    /// Runs `claude <args>` through a wrapper script in `shell` with a fake
+    /// `claude` that prints each argument on its own line (`ARG:<text>`),
+    /// and returns those arguments. None when the shell isn't there.
+    #[allow(
+        clippy::disallowed_methods,
+        reason = "a test waiting for a short shell script"
+    )]
+    fn run_posix_claude_wrapper(
+        shell: &str,
+        prompt: Option<&str>,
+        args: &[&str],
+    ) -> Option<Vec<String>> {
+        // Not WSL's bash in System32: it has its own file system.
+        let program = std::env::var_os("PATH").and_then(|path| {
+            std::env::split_paths(&path)
+                .filter(|dir| !dir.to_string_lossy().to_lowercase().contains("system32"))
+                .map(|dir| {
+                    dir.join(if cfg!(windows) {
+                        format!("{shell}.exe")
+                    } else {
+                        shell.to_string()
+                    })
+                })
+                .find(|program| program.is_file())
+        })?;
+        let dir = tempfile::tempdir().unwrap();
+        let bin = dir.path().join("bin");
+        std::fs::create_dir_all(&bin).unwrap();
+        let fake = bin.join("claude");
+        std::fs::write(
+            &fake,
+            "#!/bin/sh\nfor a in \"$@\"; do echo \"ARG:$a\"; done\n",
+        )
+        .unwrap();
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt as _;
+            std::fs::set_permissions(&fake, std::fs::Permissions::from_mode(0o755)).unwrap();
+        }
+        let posix = |path: &Path| {
+            let path = path.to_string_lossy().replace('\\', "/");
+            match path.split_once(":/") {
+                Some((drive, rest)) if cfg!(windows) && drive.len() == 1 => {
+                    format!("/{}/{rest}", drive.to_ascii_lowercase())
+                }
+                _ => path,
+            }
+        };
+        let settings = dir.path().join("settings.json");
+        std::fs::write(&settings, "{}").unwrap();
+        let (script_text, file_name) = match shell {
+            "bash" => (BASH_SCRIPT, "integration.sh"),
+            "zsh" => (ZSH_SCRIPT, "integration.zsh"),
+            _ => (FISH_SCRIPT, "integration.fish"),
+        };
+        let script = dir.path().join(file_name);
+        std::fs::write(&script, script_text).unwrap();
+        let quoted_args = args
+            .iter()
+            .map(|arg| format!("'{arg}'"))
+            .collect::<Vec<_>>()
+            .join(" ");
+        let mut command = std::process::Command::new(&program);
+        command
+            .env_clear()
+            .env("PATH", posix(&bin))
+            .env("SOLO_CLAUDE_SETTINGS", posix(&settings));
+        if let Some(prompt) = prompt {
+            command.env("SOLO_CLAUDE_APPEND_PROMPT", prompt);
+        }
+        let line = format!("source '{}'; claude {quoted_args}", posix(&script));
+        match shell {
+            "bash" => command.args(["--norc", "--noprofile", "-c"]),
+            "zsh" => command.args(["-f", "-c"]),
+            _ => command.args(["--no-config", "-c"]),
+        }
+        .arg(line);
+        let output = command.output().unwrap();
+        let stdout = String::from_utf8_lossy(&output.stdout).into_owned();
+        let found: Vec<String> = stdout
+            .lines()
+            // The script's own escape sequence can come first on a line.
+            .filter_map(|line| line.split_once("ARG:").map(|(_, rest)| rest.to_string()))
+            .collect();
+        // This shell can't run the fake (e.g. WSL's bash.exe): nothing to check.
+        (!found.is_empty()).then_some(found)
+    }
+
+    /// The same for Windows PowerShell, through a fake `claude.cmd`, which
+    /// runs the way an npm-installed claude does: through cmd.exe. Returns
+    /// the line cmd.exe was given.
+    #[cfg(windows)]
+    #[allow(clippy::disallowed_methods, reason = "a test running a short script")]
+    fn run_powershell_cmd_claude(prompt: Option<&str>, args: &str) -> String {
+        let dir = tempfile::tempdir().unwrap();
+        let bin = dir.path().join("bin");
+        std::fs::create_dir_all(&bin).unwrap();
+        std::fs::write(bin.join("claude.cmd"), "@echo ARGS: %*\r\n").unwrap();
+        let script = dir.path().join("integration.ps1");
+        std::fs::write(&script, POWERSHELL_SCRIPT).unwrap();
+        let settings = dir.path().join("settings.json");
+        std::fs::write(&settings, "{}").unwrap();
+        let system = std::env::var("SystemRoot").unwrap_or_else(|_| r"C:\Windows".to_string());
+        let mut command = std::process::Command::new("powershell.exe");
+        command
+            .args([
+                "-NoLogo",
+                "-NoProfile",
+                "-NonInteractive",
+                "-ExecutionPolicy",
+                "Bypass",
+            ])
+            .arg("-Command")
+            .arg(format!(
+                "{}; claude {args}",
+                powershell_load_command(&script.to_string_lossy().replace('\\', "/"))
+            ))
+            .env("PATH", format!(r"{};{system}\System32", bin.display()))
+            .env(SHELL_NONCE_ENV, "n1")
+            .env("SOLO_CLAUDE_SETTINGS", &settings)
+            .env_remove("SOLO_CLAUDE_MCP_CONFIG")
+            .env_remove("SOLO_CLAUDE_APPEND_PROMPT");
+        if let Some(prompt) = prompt {
+            command.env("SOLO_CLAUDE_APPEND_PROMPT", prompt);
+        }
+        let output = command.output().unwrap();
+        let stdout = String::from_utf8_lossy(&output.stdout).into_owned();
+        stdout
+            .lines()
+            .find_map(|line| {
+                line.split_once("ARGS: ")
+                    .map(|(_, rest)| rest.trim_end().to_string())
+            })
+            .unwrap_or_else(|| {
+                panic!(
+                    "no ARGS in {stdout:?} {}",
+                    String::from_utf8_lossy(&output.stderr)
+                )
+            })
+    }
+
+    const OWN_PROMPT_OPTIONS: [&str; 8] = [
+        "--append-system-prompt",
+        "--append-system-prompt=mine",
+        "--append-system-prompt-file",
+        "--append-system-prompt-file=mine.txt",
+        "--system-prompt",
+        "--system-prompt=mine",
+        "--system-prompt-file",
+        "--system-prompt-file=mine.txt",
+    ];
+
+    #[test]
+    fn posix_wrappers_add_the_cite_paths_prompt_only_when_asked() {
+        for shell in ["bash", "zsh", "fish"] {
+            // Off: the arguments are what they were.
+            let Some(off) = run_posix_claude_wrapper(shell, None, &["hi"]) else {
+                continue;
+            };
+            assert_eq!(off.len(), 3, "{shell}: {off:?}");
+            assert_eq!(off[0], "--settings", "{shell}: {off:?}");
+            assert_eq!(off[2], "hi", "{shell}: {off:?}");
+
+            // On: one more option with the sentence as one argument.
+            let on =
+                run_posix_claude_wrapper(shell, Some(CLAUDE_CITE_PATHS_PROMPT), &["hi"]).unwrap();
+            // (Each run has a folder of its own, so the settings path differs.)
+            assert_eq!(on.len(), 5, "{shell}: {on:?}");
+            assert_eq!(on[0], "--settings", "{shell}");
+            assert!(on[1].ends_with("settings.json"), "{shell}: {on:?}");
+            assert_eq!(
+                on[2..].to_vec(),
+                vec![
+                    "--append-system-prompt".to_string(),
+                    CLAUDE_CITE_PATHS_PROMPT.to_string(),
+                    "hi".to_string(),
+                ],
+                "{shell}"
+            );
+
+            // The user's own prompt options stay alone; the hooks still go in.
+            for option in OWN_PROMPT_OPTIONS {
+                let own = run_posix_claude_wrapper(
+                    shell,
+                    Some(CLAUDE_CITE_PATHS_PROMPT),
+                    &[option, "x", "hi"],
+                )
+                .unwrap();
+                assert_eq!(own[0], "--settings", "{shell} {option}: {own:?}");
+                assert_eq!(
+                    own[2..].to_vec(),
+                    vec![option.to_string(), "x".to_string(), "hi".to_string()],
+                    "{shell} {option}"
+                );
+            }
+
+            // Runs as typed: no hooks, no prompt.
+            for typed in [
+                vec!["mcp", "list"],
+                vec!["--settings", "s.json", "hi"],
+                vec!["--bg", "hi"],
+            ] {
+                let as_typed =
+                    run_posix_claude_wrapper(shell, Some(CLAUDE_CITE_PATHS_PROMPT), &typed)
+                        .unwrap();
+                assert_eq!(as_typed, typed, "{shell}");
+            }
+        }
+    }
+
+    #[test]
+    #[cfg(windows)]
+    fn powershell_wrapper_adds_the_cite_paths_prompt_only_when_asked() {
+        let off = run_powershell_cmd_claude(None, "hi");
+        assert!(off.contains("--settings ") && off.ends_with(" hi"), "{off}");
+        assert!(!off.contains("append-system-prompt"), "{off}");
+
+        // The sentence reaches cmd.exe whole, in quotes, as one argument.
+        let on = run_powershell_cmd_claude(Some(CLAUDE_CITE_PATHS_PROMPT), "hi");
+        assert!(
+            on.ends_with(&format!(
+                "--append-system-prompt \"{CLAUDE_CITE_PATHS_PROMPT}\" hi"
+            )),
+            "{on}"
+        );
+
+        for option in OWN_PROMPT_OPTIONS {
+            let own =
+                run_powershell_cmd_claude(Some(CLAUDE_CITE_PATHS_PROMPT), &format!("{option} x hi"));
+            assert!(own.contains("--settings "), "{option}: {own}");
+            assert!(!own.contains(CLAUDE_CITE_PATHS_PROMPT), "{option}: {own}");
+        }
+
+        let as_typed = run_powershell_cmd_claude(Some(CLAUDE_CITE_PATHS_PROMPT), "mcp list");
+        assert_eq!(as_typed, "mcp list");
     }
 
     #[test]
@@ -3229,7 +3509,7 @@ mod tests {
         );
 
         let mut env = HashMap::default();
-        integrate_claude_code(cfg!(windows), &mut env);
+        integrate_claude_code(cfg!(windows), false, &mut env);
         let written = std::fs::read_to_string(&env["SOLO_CLAUDE_SETTINGS"]).unwrap();
         let written: serde_json::Value = serde_json::from_str(&written).unwrap();
         let args = written["hooks"]["Stop"][0]["hooks"][0]["args"]

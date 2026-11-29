@@ -1001,6 +1001,7 @@ Solo's own settings, under `"terminal"`:
 | --- | --- | --- |
 | `shell_integration` | `true` | load the shell integration (command blocks, input editor and hooks need it) |
 | `claude_code_hooks` | `true` | add status hooks to Claude Code with `--settings` |
+| `claude_code_cite_paths` | `false` | ask Claude Code (through the `claude` wrapper, with `--append-system-prompt`) to write every cited location as `path:line`, never a bare `:line`; needs `claude_code_hooks`; skipped when you pass your own `--append-system-prompt`, `--system-prompt` or their `-file` forms |
 | `codex_hooks` | `true` | add status hooks to Codex with `-c hooks...` |
 | `codex_edit_hooks` | `false` | also have Codex's hooks report the files each `apply_patch` edits; only needed when your own Codex config sets up `[otel]` (about a second more per patch on Windows) |
 | `copilot_hooks` | `true` | add status hooks to Copilot CLI with `--plugin-dir` |
