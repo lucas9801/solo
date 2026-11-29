@@ -125,3 +125,39 @@ fn common_agents_have_screens_of_each_state() {
         );
     }
 }
+
+/// SOLO: Solo ends a turn its agent didn't report ending when the screen
+/// plainly shows the idle prompt for a few seconds, so no screen of an agent
+/// at work or waiting for you may show it, and the screen after a failed
+/// request must.
+#[test]
+fn only_idle_screens_plainly_show_the_idle_prompt() {
+    let mut wrong = Vec::new();
+    for screen in all_screens() {
+        let manifest = bundled()
+            .iter()
+            .find(|manifest| manifest.is_for(&screen.agent))
+            .unwrap_or_else(|| panic!("no rules for {}", screen.agent));
+        let detection = manifest.detect(&DetectionInput {
+            screen: &screen.screen,
+            osc_title: &screen.title,
+            osc_progress: "",
+        });
+        if detection.visible_idle && screen.expected != DetectedState::Idle {
+            wrong.push(screen.path.display().to_string());
+        }
+    }
+    assert!(wrong.is_empty(), "idle prompt shown while busy:\n{}", wrong.join("\n"));
+
+    let after_error = load(&screens_dir().join("codex/idle--after-an-error.txt"), "codex");
+    let manifest = bundled()
+        .iter()
+        .find(|manifest| manifest.is_for("codex"))
+        .unwrap();
+    let detection = manifest.detect(&DetectionInput {
+        screen: &after_error.screen,
+        osc_title: &after_error.title,
+        osc_progress: "",
+    });
+    assert!(detection.visible_idle && !detection.visible_working && !detection.visible_blocker);
+}
