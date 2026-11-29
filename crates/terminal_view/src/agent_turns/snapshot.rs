@@ -148,9 +148,6 @@ struct StoreState {
     /// The order those were remembered in, oldest first: the oldest go when
     /// there are too many.
     rollback_order: std::collections::VecDeque<TreeId>,
-    /// SOLO: The files a terminal's turns still ending have registered (see
-    /// [`SnapshotStore::mark_ending`]): the next turn's start keeps them.
-    ending: HashMap<u64, BTreeSet<String>>,
     /// SOLO: Terminals that are gone: nothing is registered for them again
     /// (a turn of theirs can still be ending).
     released: HashSet<u64>,
@@ -439,51 +436,14 @@ impl SnapshotStore {
     pub(crate) fn forget_tracked(&self, owner: u64) {
         with_state(&self.store_dir, |state| {
             state.tracked.remove(&owner);
-            state.ending.remove(&owner);
             state.released.insert(owner);
         });
     }
 
-    /// SOLO: What a turn starts snapshotting: the files with pending changes,
-    /// and those turns of `owner` still ending have registered, whose
-    /// pending changes aren't there yet. Not more: the files of turns that
-    /// are done and not pending go.
-    pub(crate) fn start_tracking(&self, owner: u64, pending: impl IntoIterator<Item = String>) {
-        with_state(&self.store_dir, |state| {
-            if state.released.contains(&owner) {
-                return;
-            }
-            let mut paths: BTreeSet<String> = pending.into_iter().collect();
-            if let Some(ending) = state.ending.get(&owner) {
-                paths.extend(ending.iter().cloned());
-            }
-            state.tracked.insert(owner, paths);
-        });
-    }
-
-    /// SOLO: A turn of `owner` registered these files and is still ending:
-    /// the next turn's start keeps them (see [`Self::start_tracking`]) until
-    /// [`Self::finish_ending`].
-    pub(crate) fn mark_ending(&self, owner: u64, paths: impl IntoIterator<Item = String>) {
-        with_state(&self.store_dir, |state| {
-            if state.released.contains(&owner) {
-                return;
-            }
-            let paths: Vec<String> = paths.into_iter().collect();
-            state
-                .tracked
-                .entry(owner)
-                .or_default()
-                .extend(paths.iter().cloned());
-            state.ending.entry(owner).or_default().extend(paths);
-        });
-    }
-
-    /// SOLO: The end of `owner`'s turn is done (recorded, or given up).
-    pub(crate) fn finish_ending(&self, owner: u64) {
-        with_state(&self.store_dir, |state| {
-            state.ending.remove(&owner);
-        });
+    /// Whether the recording is only for the turn under way.
+    #[cfg(test)]
+    pub(crate) fn is_recorded_for_turn(&self) -> bool {
+        self.recorded_for_turn.load(Ordering::SeqCst)
     }
 
     /// SOLO: This store records the files the agent edits for now, until the
@@ -1689,35 +1649,6 @@ impl SnapshotStore {
             }
         }
         Ok(entries)
-    }
-
-    /// SOLO: `base` with the files at `files` (a path in the work tree and
-    /// where the file is now) added as they are, for those it lacks:
-    /// the new tree, and which of the paths it took.
-    pub(crate) fn tree_with_files(
-        &self,
-        base: &str,
-        files: &[(String, PathBuf)],
-    ) -> Result<(TreeId, Vec<String>)> {
-        let mut entries = self.tree_entries(base)?;
-        let present: HashSet<String> = entries.iter().map(|(path, _)| path.clone()).collect();
-        let added: Vec<&(String, PathBuf)> = files
-            .iter()
-            .filter(|(path, _)| !present.contains(path))
-            .collect();
-        if added.is_empty() {
-            return Ok((base.to_string(), Vec::new()));
-        }
-        let sources: Vec<PathBuf> = added.iter().map(|(_, source)| source.clone()).collect();
-        let lock = self.lock()?;
-        let blobs = self.hash_files_locked(&sources)?;
-        let mut taken = Vec::new();
-        for ((path, _), blob) in added.into_iter().zip(blobs) {
-            entries.push((path.clone(), blob));
-            taken.push(path.clone());
-        }
-        let tree = lock.write_tree(&entries)?;
-        Ok((tree, taken))
     }
 
     /// SOLO: `base` with `files` as they are in the copies, replacing what
@@ -3729,28 +3660,17 @@ mod tests {
         assert_eq!(store.tree_entries(&tree).unwrap().len(), 2);
     }
 
-    /// What a turn starts snapshotting includes the files turns of the
-    /// terminal still ending have registered, and nothing a done turn did;
-    /// nothing is registered for a terminal that's gone.
+    /// Nothing is registered for a terminal that's gone: a turn of its that's
+    /// still ending would.
     #[test]
-    fn test_a_start_keeps_the_files_of_turns_still_ending() {
+    fn test_nothing_is_tracked_for_a_terminal_that_is_gone() {
         let (_temp, repository, storage) = repository();
         let store = SnapshotStore::open(&repository, &storage).unwrap();
-        store.set_tracked(7, ["old.txt".to_string()]);
-        store.mark_ending(7, ["a.txt".to_string()]);
-        store.start_tracking(7, ["pending.txt".to_string()]);
-        assert_eq!(
-            store.tracked_of(7),
-            vec!["a.txt".to_string(), "pending.txt".to_string()]
-        );
-        // Once it's done, the next start drops what isn't pending.
-        store.finish_ending(7);
-        store.start_tracking(7, ["pending.txt".to_string()]);
-        assert_eq!(store.tracked_of(7), vec!["pending.txt".to_string()]);
-        // A terminal that's gone: a turn of its still ending registers nothing.
+        store.track(7, ["a.txt".to_string()]);
+        assert_eq!(store.tracked_of(7), vec!["a.txt".to_string()]);
         store.forget_tracked(7);
-        store.mark_ending(7, ["late.txt".to_string()]);
         store.track(7, ["late.txt".to_string()]);
+        store.set_tracked(7, ["late.txt".to_string()]);
         assert!(store.tracked_of(7).is_empty());
     }
 

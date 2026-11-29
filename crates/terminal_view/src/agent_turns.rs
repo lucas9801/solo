@@ -29,6 +29,7 @@ use std::time::{Duration, SystemTime};
 use collections::{HashMap, HashSet};
 use anyhow::Context as _;
 use futures::FutureExt as _;
+use futures::channel::oneshot;
 use futures::future::{BoxFuture, Shared};
 use gpui::{
     AnyElement, App, AppContext as _, Context, Entity, EntityId, Global, Subscription, Task,
@@ -255,19 +256,6 @@ struct StartedTurn {
     taken: Vec<originals::Original>,
 }
 
-/// SOLO: The files a turn's end registered, kept by the next turn's start
-/// until the end is done, one way or the other.
-struct EndingGuard {
-    store: Arc<SnapshotStore>,
-    owner: u64,
-}
-
-impl Drop for EndingGuard {
-    fn drop(&mut self) {
-        self.store.finish_ending(self.owner);
-    }
-}
-
 /// A turn's snapshot, or why there's none.
 type TurnSnapshot = Result<Arc<StartedTurn>, SharedString>;
 
@@ -336,7 +324,13 @@ struct TerminalTurns {
     /// SOLO: When the last turn whose pending changes landed ended (or the
     /// first turn started, before one has): the hook's notes before it are
     /// taken, and the notes of a turn that didn't land stay for the next.
-    landed_ms: u64,
+    /// Kept per folder, for this run only: a turn that failed leaves its
+    /// notes for the next turn of the same run, not after a restart.
+    landed_ms: HashMap<PathBuf, u64>,
+    /// SOLO: Resolves when the end of the last turn ended is done, one way or
+    /// the other: in a folder recorded file by file the next turn's start
+    /// waits for it, so it starts from what that turn left.
+    end_signal: Option<Shared<oneshot::Receiver<()>>>,
     /// SOLO: Whether earlier turns' changes are to be accepted once the
     /// review closes.
     auto_keep_due: bool,
@@ -598,9 +592,11 @@ impl AgentTurns {
         let first_in_folder = known_store.is_none();
         let sweep_originals = !std::mem::replace(&mut terminal.originals_swept, true);
         let turn_started_ms = unix_ms(now()).max(0) as u64;
-        if terminal.landed_ms == 0 {
-            terminal.landed_ms = turn_started_ms;
-        }
+        terminal
+            .landed_ms
+            .entry(directory.clone())
+            .or_insert(turn_started_ms);
+        let previous_end = terminal.end_signal.clone();
         // SOLO: in a folder too big to snapshot, the files with changes the
         // user hasn't accepted are the ones that are snapshotted.
         let owner = terminal_id.as_u64();
@@ -616,6 +612,29 @@ impl AgentTurns {
             .key
             .as_ref()
             .map(|key| originals::directory(&storage_root, key));
+        // In a folder recorded file by file, this turn's start waits for the
+        // last turn's end to be done, and takes the pending files from then.
+        let fresh_paths = if known_store
+            .as_ref()
+            .is_some_and(|store| store.is_recorded())
+        {
+            previous_end.map(|previous_end| {
+                let (sender, receiver) = oneshot::channel::<Vec<String>>();
+                let directory = directory.clone();
+                cx.spawn(async move |this, cx| {
+                    previous_end.await.ok();
+                    if let Ok(paths) =
+                        this.read_with(cx, |this, _| this.pending_paths(terminal_id, &directory))
+                    {
+                        sender.send(paths).ok();
+                    }
+                })
+                .detach();
+                receiver
+            })
+        } else {
+            None
+        };
         let snapshot = cx
             .background_spawn({
                 let directory = directory.clone();
@@ -658,12 +677,19 @@ impl AgentTurns {
                     {
                         originals::enable(directory, store.work_tree());
                     }
-                    // The files with pending changes, and those a turn still
-                    // ending has registered, which aren't pending yet.
-                    if store.is_recorded() {
-                        store.start_tracking(owner, pending_paths.clone());
+                    // From what the last turn's end left: it's done (and its
+                    // pending changes are in) before this one's start looks
+                    // at the files. What the agent edits meanwhile is kept by
+                    // the hook.
+                    let already_recorded = store.is_recorded();
+                    if already_recorded {
+                        let paths = match fresh_paths {
+                            Some(fresh) => fresh.await.unwrap_or_else(|_| pending_paths.clone()),
+                            None => pending_paths.clone(),
+                        };
+                        store.set_tracked(owner, paths);
                     }
-                    let (before, before_large) = match store.snapshot_owned(owner, store.is_recorded()) {
+                    let (before, before_large) = match store.snapshot_owned(owner, already_recorded) {
                         Ok(snapshot) => snapshot,
                         // SOLO: a folder too big to snapshot (or one that
                         // can't be): the files the agent edits are recorded
@@ -672,7 +698,14 @@ impl AgentTurns {
                         // failure only counts for this turn.
                         // A repository keeps what it did: another failure there
                         // is a turn without a snapshot.
-                        Err(error) if records_by_file(&error) && !store.is_repository() => {
+                        // A folder already recorded file by file that can't be
+                        // read this time (a locked file) doesn't try that
+                        // again: it fails the turn's snapshot.
+                        Err(error)
+                            if !already_recorded
+                                && records_by_file(&error)
+                                && !store.is_repository() =>
+                        {
                             log::info!(
                                 "{:?} can't be snapshotted ({error:#}): recording the files its agent edits instead",
                                 store.work_tree()
@@ -685,7 +718,7 @@ impl AgentTurns {
                             } else {
                                 store.record_for_turn();
                             }
-                            store.start_tracking(owner, pending_paths);
+                            store.set_tracked(owner, pending_paths);
                             store.snapshot_owned(owner, true)?
                         }
                         Err(error) => return Err(error),
@@ -844,7 +877,11 @@ impl AgentTurns {
         // SOLO: after the earlier turn's end is recorded, not in place of
         // it: its changes would skip the review (G59).
         let earlier = terminal._end_task.take();
+        let (done_sender, done_receiver) = oneshot::channel::<()>();
+        terminal.end_signal = Some(done_receiver.shared());
         terminal._end_task = Some(cx.spawn(async move |this, cx| {
+            // Dropped when the end is done, however it ends.
+            let _done = done_sender;
             if let Some(earlier) = earlier {
                 earlier.await;
             }
@@ -894,7 +931,8 @@ impl AgentTurns {
                 .read_with(cx, |this, _| {
                     this.terminals
                         .get(&terminal_id)
-                        .map_or(0, |terminal| terminal.landed_ms)
+                        .and_then(|terminal| terminal.landed_ms.get(&directory).copied())
+                        .unwrap_or(0)
                 })
                 .unwrap_or(0);
             let window_start = if window_start > 0 {
@@ -902,9 +940,6 @@ impl AgentTurns {
             } else {
                 started_ms
             };
-            // The files this turn's end registers are kept by the next turn's
-            // start until it's done.
-            let mut _ending: Option<EndingGuard> = None;
             let started = if started.recorded {
                 let prepared = cx
                     .background_spawn({
@@ -924,10 +959,17 @@ impl AgentTurns {
                     .await;
                 match prepared {
                     Ok((before, unrecorded, created, paths, taken)) => {
-                        _ending = Some(EndingGuard {
-                            store: started.store.clone(),
-                            owner: terminal_id.as_u64(),
-                        });
+                        // The files the hook kept notes of are the agent's,
+                        // whichever turn made the change (the last turn may have
+                        // failed).
+                        for original in taken
+                            .iter()
+                            .filter(|original| original.kept != originals::Kept::Skipped)
+                        {
+                            if !edited.contains(&original.path) {
+                                edited.push(original.path.clone());
+                            }
+                        }
                         unrecorded_edits = unrecorded;
                         Arc::new(StartedTurn {
                             store: started.store.clone(),
@@ -1190,9 +1232,11 @@ impl AgentTurns {
                     .unwrap_or(false);
             }
             if landed {
+                let key = directory.clone();
                 this.update(cx, |this, _| {
                     if let Some(terminal) = this.terminals.get_mut(&terminal_id) {
-                        terminal.landed_ms = terminal.landed_ms.max(ended_ms);
+                        let landed = terminal.landed_ms.entry(key).or_insert(0);
+                        *landed = (*landed).max(ended_ms);
                     }
                 })
                 .ok();
@@ -1673,6 +1717,21 @@ impl AgentTurns {
             turns.offer_last_turn = false;
             cx.notify();
         }
+    }
+
+    /// SOLO: The files with pending changes in `directory`'s folder.
+    fn pending_paths(&self, terminal_id: EntityId, directory: &Path) -> Vec<String> {
+        self.terminals
+            .get(&terminal_id)
+            .map(|terminal| {
+                terminal
+                    .changes
+                    .iter()
+                    .filter(|changes| changes.directory == directory)
+                    .flat_map(|changes| changes.files.keys().cloned())
+                    .collect()
+            })
+            .unwrap_or_default()
     }
 
     fn storage_root(&self) -> PathBuf {
@@ -3059,11 +3118,16 @@ fn prepare_recorded_turn(
                 created.push(relative.clone());
                 recorded.push(relative);
             }
+            // Nothing was kept, but the note stays (read) until the file's
+            // entry in the list by name is dealt with.
             originals::Kept::Skipped => {}
         }
         taken.push(original);
     }
-    let (before, _) = store.tree_with_files(&started.before, &copies)?;
+    // What the hook kept is the file before that edit: more exact than the
+    // snapshot at the start, which may have been taken after it, or after a
+    // turn that failed.
+    let before = store.tree_with_originals(&started.before, &copies)?;
     let at_start: Vec<String> = store
         .tree_entries(&started.before)?
         .into_iter()
@@ -3072,7 +3136,7 @@ fn prepare_recorded_turn(
     // Not marked read here: the turn's end marks them once its pending
     // changes are recorded (the snapshot after this can still fail).
     let taken: Vec<originals::Original> = taken.into_iter().cloned().collect();
-    store.mark_ending(owner, recorded.into_iter().chain(at_start));
+    store.track(owner, recorded.into_iter().chain(at_start));
     let tracked_paths = store.tracked_of(owner);
     let tracked: HashSet<String> = tracked_paths.iter().cloned().collect();
     let unrecorded = edited
@@ -5843,12 +5907,11 @@ mod tests {
         assert_eq!(entries, vec!["a.txt".to_string()]);
     }
 
-    /// SOLO: A file whose turn's end hadn't landed in the pending changes
-    /// when the next turn started lands after, and stays pending as it was
-    /// (the next turn's start doesn't drop it from what's snapshotted, which
-    /// would judge it deleted).
+    /// SOLO: The next turn starts the moment the last one's end is called:
+    /// the file the last turn edited stays pending with its content, and the
+    /// next turn's edit of another file is its own.
     #[gpui::test]
-    async fn test_a_file_landing_after_the_next_turn_started_stays_pending(
+    async fn test_a_turn_starting_right_after_the_last_ends_keeps_its_files(
         cx: &mut TestAppContext,
     ) {
         crate::tests::init_test(cx).await;
@@ -5857,15 +5920,10 @@ mod tests {
         let folder = temp.path().join("big");
         std::fs::create_dir_all(&folder).unwrap();
         for name in ["a.txt", "b.txt", "c.txt", "d.txt"] {
-            std::fs::write(
-                folder.join(name),
-                "v0
-",
-            )
-            .unwrap();
+            std::fs::write(folder.join(name), "v0\n").unwrap();
         }
         let storage = temp.path().join("storage");
-        const KEY: &str = "tINTERL2";
+        const KEY: &str = "tRIGHTAFT";
         let originals_directory = originals::directory(&storage, KEY);
         let terminal_view = display_terminal(cx);
         let terminal_id = terminal_view.entity_id();
@@ -5888,43 +5946,31 @@ mod tests {
                     cx,
                 )
             });
-            cx.run_until_parked();
         };
         let end = |cx: &mut TestAppContext| {
             turns.update(cx, |turns, cx| {
                 turns.end_turn(terminal_view.clone(), None, cx)
             });
-            cx.run_until_parked();
+        };
+        let edit = |name: &str, text: &str, cx: &mut TestAppContext| {
+            keep_original(&originals_directory, &folder.join(name), "file");
+            std::fs::write(folder.join(name), text).unwrap();
+            turns.update(cx, |turns, cx| {
+                turns.file_edited(terminal_id, folder.join(name), cx)
+            });
         };
         start(cx);
-        keep_original(&originals_directory, &folder.join("a.txt"), "file");
-        std::fs::write(
-            folder.join("a.txt"),
-            "v1
-",
-        )
-        .unwrap();
-        turns.update(cx, |turns, cx| {
-            turns.file_edited(terminal_id, folder.join("a.txt"), cx)
-        });
+        cx.run_until_parked();
+        edit("a.txt", "a1\n", cx);
+        // Its end, and the next turn right after, which edits b.txt.
         end(cx);
-        // The pending changes don't have a.txt yet when the next turn starts,
-        // and the turn that registered it is still ending.
-        let store = turns.read_with(cx, |turns, _| {
-            turns.turn(terminal_id, 1).unwrap().store.clone()
-        });
-        store.mark_ending(terminal_id.as_u64(), ["a.txt".to_string()]);
-        let landed = turns.update(cx, |turns, _| {
-            let changes = &mut turns.terminals.get_mut(&terminal_id).unwrap().changes[0];
-            changes.files.remove("a.txt").unwrap()
-        });
         start(cx);
-        turns.update(cx, |turns, _| {
-            let changes = &mut turns.terminals.get_mut(&terminal_id).unwrap().changes[0];
-            changes.files.insert("a.txt".to_string(), landed);
-        });
-        store.finish_ending(terminal_id.as_u64());
+        // (The clock has milliseconds: the edit is after the end's time.)
+        std::thread::sleep(std::time::Duration::from_millis(20));
+        edit("b.txt", "b1\n", cx);
+        cx.run_until_parked();
         end(cx);
+        cx.run_until_parked();
         let pending = turns.read_with(cx, |turns, _| {
             turns
                 .pending_changes(terminal_id)
@@ -5945,19 +5991,18 @@ mod tests {
         });
         assert_eq!(
             pending,
-            vec![(
-                "a.txt".to_string(),
-                Some(
-                    "v0
-"
-                    .to_string()
+            vec![
+                (
+                    "a.txt".to_string(),
+                    Some("v0\n".to_string()),
+                    Some("a1\n".to_string())
                 ),
-                Some(
-                    "v1
-"
-                    .to_string()
-                )
-            )]
+                (
+                    "b.txt".to_string(),
+                    Some("v0\n".to_string()),
+                    Some("b1\n".to_string())
+                ),
+            ]
         );
     }
 
@@ -6074,18 +6119,115 @@ mod tests {
         std::thread::sleep(std::time::Duration::from_millis(2_500));
         start(cx);
         end(cx);
-        // It took the note (the file as it was before turn 1's edit, which
-        // nothing else has), rather than removing it as an old one.
+        // It took the note: the file as it was before turn 1's edit
+        // overrides the start's snapshot, so turn 1's change is counted in
+        // turn 2, where it can be rejected or rolled back.
         let notes = originals::read(&originals_directory);
         assert_eq!(notes.len(), 1);
         assert!(notes[0].ingested);
-        let turn = turns.read_with(cx, |turns, _| turns.turn(terminal_id, 2).cloned().unwrap());
+        let pending = turns.read_with(cx, |turns, _| {
+            turns.pending_changes(terminal_id).map(|changes| {
+                changes
+                    .files
+                    .iter()
+                    .map(|(path, file)| {
+                        (
+                            path.clone(),
+                            file.accepted.text().map(str::to_string),
+                            file.left.text().map(str::to_string),
+                        )
+                    })
+                    .collect::<Vec<_>>()
+            })
+        });
         assert_eq!(
-            turn.store.file_contents(&turn.before, "a.txt").unwrap(),
-            b"v0
-"
-            .to_vec()
+            pending,
+            Some(vec![(
+                "a.txt".to_string(),
+                Some("v0\n".to_string()),
+                Some("v1\n".to_string())
+            )])
         );
+    }
+
+    /// SOLO: A folder already recorded file by file whose pending file can't
+    /// be read when a turn starts doesn't fall back to recording for that
+    /// turn: the turn's snapshot fails, and that's all.
+    #[cfg(windows)]
+    #[gpui::test]
+    async fn test_an_unreadable_file_at_the_start_does_not_change_how_a_folder_is_recorded(
+        cx: &mut TestAppContext,
+    ) {
+        use std::os::windows::fs::OpenOptionsExt;
+        crate::tests::init_test(cx).await;
+        cx.executor().allow_parking();
+        let temp = tempfile::tempdir().unwrap();
+        let folder = temp.path().join("big");
+        std::fs::create_dir_all(&folder).unwrap();
+        for name in ["a.txt", "b.txt", "c.txt", "d.txt"] {
+            std::fs::write(folder.join(name), "v0\n").unwrap();
+        }
+        let storage = temp.path().join("storage");
+        const KEY: &str = "tLOCKSTAR";
+        let originals_directory = originals::directory(&storage, KEY);
+        let terminal_view = display_terminal(cx);
+        let terminal_id = terminal_view.entity_id();
+        let turns = cx.update(|cx| AgentTurns::global(cx));
+        turns.update(cx, |turns, _| {
+            turns.storage_root = Some(storage.clone());
+            turns.max_files_outside_repository = Some(2);
+            let terminal = turns.terminals.entry(terminal_id).or_default();
+            terminal.key = Some(KEY.to_string());
+            terminal.reviews_open = 1;
+        });
+        let start = |cx: &mut TestAppContext| {
+            turns.update(cx, |turns, cx| {
+                turns.start_turn(
+                    terminal_view.clone(),
+                    Some(folder.clone()),
+                    None,
+                    WeakEntity::new_invalid(),
+                    DiagnosticsBefore::default(),
+                    cx,
+                )
+            });
+            cx.run_until_parked();
+        };
+        let end = |cx: &mut TestAppContext| {
+            turns.update(cx, |turns, cx| {
+                turns.end_turn(terminal_view.clone(), None, cx)
+            });
+            cx.run_until_parked();
+        };
+        // Turn 1 edits a.txt, which is pending after it.
+        start(cx);
+        keep_original(&originals_directory, &folder.join("a.txt"), "file");
+        std::fs::write(folder.join("a.txt"), "v1\n").unwrap();
+        turns.update(cx, |turns, cx| {
+            turns.file_edited(terminal_id, folder.join("a.txt"), cx)
+        });
+        end(cx);
+        let store = turns.read_with(cx, |turns, _| {
+            turns.terminals[&terminal_id]
+                .stores
+                .values()
+                .next()
+                .unwrap()
+                .clone()
+        });
+        assert!(store.is_recorded());
+        // Turn 2 starts while a.txt is locked.
+        let lock = std::fs::OpenOptions::new()
+            .read(true)
+            .write(true)
+            .share_mode(0)
+            .open(folder.join("a.txt"))
+            .unwrap();
+        start(cx);
+        assert!(store.is_recorded());
+        assert!(!store.is_recorded_for_turn());
+        drop(lock);
+        end(cx);
     }
 
     /// SOLO: A turn doesn't take the notes from before the last turn that
@@ -6141,7 +6283,9 @@ mod tests {
             turns.file_edited(terminal_id, folder.join("a.txt"), cx)
         });
         end(cx);
-        let landed = turns.read_with(cx, |turns, _| turns.terminals[&terminal_id].landed_ms);
+        let landed = turns.read_with(cx, |turns, _| {
+            turns.terminals[&terminal_id].landed_ms[&folder]
+        });
         // A note of b.txt from just before that turn ended, unread (of an
         // agent that was still running): turn 2 starts right after, within
         // the slack of it.
