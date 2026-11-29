@@ -402,52 +402,55 @@ impl AgentContext {
                 message
             }
             AgentContext::PageComments { url, comments } => {
-                let mut message = format!("Comments on {url}:\n");
-                for comment in comments {
-                    // Continuation lines are indented to keep each comment one item.
-                    let text = comment.comment.trim().replace('\n', "\n  ");
-                    let quote = comment.text.replace('"', "'");
-                    if quote.is_empty() {
-                        message.push_str(&format!("- {} — {text}\n", comment.selector));
-                    } else {
-                        message.push_str(&format!("- {} \"{quote}\" — {text}\n", comment.selector));
-                    }
-                    if let Some(source) = &comment.source {
-                        let line = page_source_line(source, util::i18n::is_chinese());
-                        message.push_str(&format!(
-                            "  {line}
-"
-                        ));
-                    }
-                    if !comment.html.is_empty() {
-                        // On one line, so the HTML can't look like more items.
-                        let html = comment
-                            .html
-                            .lines()
-                            .map(str::trim)
-                            .filter(|line| !line.is_empty())
-                            .collect::<Vec<_>>()
-                            .join(" ");
-                        message.push_str(&format!("  html: {html}\n"));
-                    }
-                    if !comment.styles.is_empty() {
-                        let styles = comment
-                            .styles
-                            .iter()
-                            .map(|(name, value)| format!("{name} {value}"))
-                            .collect::<Vec<_>>()
-                            .join("; ");
-                        message.push_str(&format!("  style: {styles}\n"));
-                    }
-                    if let Some(screenshot) = &comment.screenshot {
-                        let screenshot = screenshot.to_string_lossy().replace('\\', "/");
-                        message.push_str(&format!("  screenshot: {screenshot}\n"));
-                    }
-                }
-                message
+                page_comments_message(url, comments, util::i18n::is_chinese())
             }
         }
     }
+}
+
+/// The text for comments on a page. `chinese` is the language of the labels
+/// Solo adds, so a test can ask for either.
+fn page_comments_message(url: &str, comments: &[PageComment], chinese: bool) -> String {
+    let mut message = format!("Comments on {url}:\n");
+    for comment in comments {
+        // Continuation lines are indented to keep each comment one item.
+        let text = comment.comment.trim().replace('\n', "\n  ");
+        let quote = comment.text.replace('"', "'");
+        if quote.is_empty() {
+            message.push_str(&format!("- {} — {text}\n", comment.selector));
+        } else {
+            message.push_str(&format!("- {} \"{quote}\" — {text}\n", comment.selector));
+        }
+        if let Some(source) = &comment.source {
+            let line = page_source_line(source, chinese);
+            message.push_str(&format!("  {line}\n"));
+        }
+        if !comment.html.is_empty() {
+            // On one line, so the HTML can't look like more items.
+            let html = comment
+                .html
+                .lines()
+                .map(str::trim)
+                .filter(|line| !line.is_empty())
+                .collect::<Vec<_>>()
+                .join(" ");
+            message.push_str(&format!("  html: {html}\n"));
+        }
+        if !comment.styles.is_empty() {
+            let styles = comment
+                .styles
+                .iter()
+                .map(|(name, value)| format!("{name} {value}"))
+                .collect::<Vec<_>>()
+                .join("; ");
+            message.push_str(&format!("  style: {styles}\n"));
+        }
+        if let Some(screenshot) = &comment.screenshot {
+            let screenshot = screenshot.to_string_lossy().replace('\\', "/");
+            message.push_str(&format!("  screenshot: {screenshot}\n"));
+        }
+    }
+    message
 }
 
 /// Where a commented element is in the page's source: the file and line, and
@@ -455,10 +458,19 @@ impl AgentContext {
 fn page_source_line(source: &PageSource, chinese: bool) -> String {
     let location = source.location();
     // On one line, whatever the page put in the names.
-    let component = source
-        .component
-        .as_deref()
-        .map(|name| name.replace('\n', " "));
+    let one_line = |text: &str| -> String {
+        text.chars()
+            .map(|character| {
+                if character.is_control() {
+                    ' '
+                } else {
+                    character
+                }
+            })
+            .collect()
+    };
+    let location = one_line(&location);
+    let component = source.component.as_deref().map(one_line);
     match (chinese, component) {
         (true, Some(name)) => format!("源码：{location}（组件 {name}）"),
         (true, None) => format!("源码：{location}"),
@@ -1204,6 +1216,31 @@ mod tests {
         assert_eq!(page_source_line(&file_only, true), "源码：src/App.vue");
     }
 
+    /// The message in each language, whatever the language of the computer
+    /// the test runs on; a page can't add lines of its own through the source.
+    #[test]
+    fn test_page_comments_message_with_a_source_in_both_languages() {
+        let comments = vec![PageComment {
+            selector: "li".into(),
+            comment: "gray out".into(),
+            source: Some(PageSource {
+                file: "src/a.tsx\n- injected".into(),
+                line: Some(2),
+                component: Some("A\r\nB".into()),
+                ..Default::default()
+            }),
+            ..Default::default()
+        }];
+        assert_eq!(
+            page_comments_message("http://h/", &comments, true),
+            "Comments on http://h/:\n- li — gray out\n  源码：src/a.tsx - injected:2（组件 A  B）\n"
+        );
+        assert_eq!(
+            page_comments_message("http://h/", &comments, false),
+            "Comments on http://h/:\n- li — gray out\n  source: src/a.tsx - injected:2 (component A  B)\n"
+        );
+    }
+
     #[gpui::test]
     async fn test_page_comments_with_a_source_without_an_agent_go_to_the_clipboard(
         cx: &mut gpui::TestAppContext,
@@ -1245,10 +1282,7 @@ mod tests {
         assert_eq!(
             pasted,
             format!(
-                "Comments on http://localhost:5173/:
-- li.todo — gray out when done
-  {expected}
-"
+                "Comments on http://localhost:5173/:\n- li.todo — gray out when done\n  {expected}\n"
             )
         );
     }

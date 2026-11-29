@@ -159,6 +159,7 @@ const soloPickSource = (() => {
       const mapResponse = await withTimeout(env.fetch(mapUrl), "fetch map");
       return mapResponse.ok ? await mapResponse.json() : null;
     })().catch(() => null);
+    if (cache.size >= 50) cache.clear();
     cache.set(url, task);
     return task;
   };
@@ -232,11 +233,22 @@ const soloPickSource = (() => {
     });
   };
 
+  // Svelte 4 and 5 both put their major version in `window.__svelte.v` (a
+  // set of strings); only 5 numbers the lines in `__svelte_meta` from 1.
+  const isSvelte5 = (win) => {
+    const versions = win && win.__svelte && win.__svelte.v;
+    if (!versions || typeof versions[Symbol.iterator] !== "function") return false;
+    return Array.from(versions).some((version) => String(version).startsWith("5"));
+  };
+
+  // Kept for the page's life: a module is fetched once, not at every click.
+  const moduleMaps = new Map();
+
   const environment = (win) => ({
     fetch: (url) => win.fetch(url, { credentials: "same-origin" }),
     atob: (text) => win.atob(text),
-    svelte5: !!win.__svelte,
-    cache: new Map(),
+    svelte5: isSvelte5(win),
+    cache: moduleMaps,
   });
 
   // The source of `element`, or null. React, then Vue, then Svelte.
@@ -256,7 +268,7 @@ const soloPickSource = (() => {
   const resolve = (element, win) =>
     Promise.race([sourceOf(element, win), new Promise((done) => setTimeout(() => done(null), 1500))]);
 
-  return { resolve, sourceOf, originalPosition, frameOfStack, environment, clean };
+  return { resolve, sourceOf, originalPosition, frameOfStack, environment, clean, isSvelte5 };
 })();
 
 if (typeof module === "object" && module && module.exports && typeof window === "undefined") {

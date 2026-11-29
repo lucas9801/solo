@@ -9,12 +9,18 @@
 const root = new URLSearchParams(location.search).get("root") || "";
 function TodoItem() {}
 for (const li of document.querySelectorAll("li")) {
+  // React 19 has no _debugSource: the element's creation stack names the served module.
+  const stack = [
+    "Error: react-stack-top-frame",
+    "    at exports.jsxDEV (" + location.origin + "/node_modules/.vite/deps/react_jsx-dev-runtime.js?v=1:250:50)",
+    "    at TodoItem (" + location.origin + "/src/components/TodoItem.tsx?t=1:30:5)",
+    "    at Object.react_stack_bottom_frame (" + location.origin + "/node_modules/.vite/deps/react-dom_client.js?v=1:1:1)",
+  ].join("\n");
   li.__reactFiber$test = {
     tag: 5,
+    type: "li",
     _debugOwner: { tag: 0, type: TodoItem },
-    _debugStack: { stack: "Error: react-stack-top-frame
-    at exports.jsxDEV (" + location.origin + "/node_modules/.vite/deps/react_jsx-dev-runtime.js?v=1:250:50)
-    at TodoItem (" + location.origin + "/src/components/TodoItem.tsx?t=1:30:5)" },
+    _debugStack: { stack },
     return: null,
   };
 }

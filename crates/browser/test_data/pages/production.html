@@ -9,6 +9,7 @@
 const root = new URLSearchParams(location.search).get("root") || "";
 function TodoItem() {}
 for (const li of document.querySelectorAll("li")) {
-
+  // A production React build keeps no _debugSource or _debugStack.
+  li.__reactFiber$test = { tag: 5, type: "li", return: { tag: 0, type: TodoItem, return: null } };
 }
 </script></body></html>

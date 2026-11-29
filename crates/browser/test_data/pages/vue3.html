@@ -9,6 +9,7 @@
 const root = new URLSearchParams(location.search).get("root") || "";
 function TodoItem() {}
 for (const li of document.querySelectorAll("li")) {
+  // @vitejs/plugin-vue sets __file to the absolute path of the component.
   li.__vueParentComponent = { type: { __file: root + "/src/components/TodoItem.vue", __name: "TodoItem" } };
 }
 </script></body></html>

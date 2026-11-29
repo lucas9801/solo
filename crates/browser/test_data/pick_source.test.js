@@ -228,3 +228,41 @@ test("frameOfStack skips React and library frames", () => {
   assert.equal(soloPickSource.frameOfStack("Error\n    at f (http://h/@vite/client:1:1)"), null);
   assert.equal(soloPickSource.frameOfStack(undefined), null);
 });
+
+test("Svelte 4 and 5 are told apart by the version in window.__svelte, not by its presence", async () => {
+  // Both put a set of major versions there.
+  const four = { __svelte: { v: new Set(["4"]) } };
+  const five = { __svelte: { v: new Set(["5"]) } };
+  assert.equal(soloPickSource.isSvelte5(four), false);
+  assert.equal(soloPickSource.isSvelte5(five), true);
+  assert.equal(soloPickSource.isSvelte5({}), false);
+  assert.equal(soloPickSource.isSvelte5({ __svelte: {} }), false);
+  const element = {
+    __svelte_meta: { loc: { file: "src/lib/TodoItem.svelte", line: 23, column: 2 } },
+  };
+  const lineIn = async (win) =>
+    (await soloPickSource.sourceOf(element, win, soloPickSource.environment(win))).line;
+  assert.equal(await lineIn(four), 24, "Svelte 4 counts lines from 0");
+  assert.equal(await lineIn(five), 23, "Svelte 5 counts lines from 1");
+  assert.equal(await lineIn({}), 24);
+});
+
+test("source maps are kept between clicks", () => {
+  assert.equal(soloPickSource.environment({}).cache, soloPickSource.environment({}).cache);
+});
+
+test("every test page is a script node can parse", () => {
+  const fs = require("node:fs");
+  const path = require("node:path");
+  const vm = require("node:vm");
+  const pages = path.join(__dirname, "pages");
+  const names = fs.readdirSync(pages).filter((name) => name.endsWith(".html"));
+  assert.ok(names.length >= 5, "the sample pages are there");
+  for (const name of names) {
+    const html = fs.readFileSync(path.join(pages, name), "utf8");
+    const scripts = [...html.matchAll(/<script>([\s\S]*?)<\/script>/g)].map((match) => match[1]);
+    for (const code of scripts) {
+      assert.doesNotThrow(() => new vm.Script(code, { filename: name }), name);
+    }
+  }
+});

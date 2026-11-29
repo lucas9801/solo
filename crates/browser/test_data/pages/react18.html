@@ -9,8 +9,10 @@
 const root = new URLSearchParams(location.search).get("root") || "";
 function TodoItem() {}
 for (const li of document.querySelectorAll("li")) {
+  // react-jsx-source: the file name is an absolute path, the line is the JSX's.
   li.__reactFiber$test = {
     tag: 5,
+    type: "li",
     _debugSource: { fileName: root + "/src/components/TodoItem.tsx", lineNumber: 24, columnNumber: 7 },
     _debugOwner: { tag: 0, type: TodoItem },
     return: { tag: 0, type: TodoItem, return: null },

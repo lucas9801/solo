@@ -18,7 +18,7 @@ use ui::{
     ButtonStyle, ContextMenu, Icon, IconButton, IconName, IconSize, Label, LabelSize, PopoverMenu,
     Tooltip, prelude::*,
 };
-use util::i18n::tr;
+use util::{ResultExt as _, i18n::tr};
 use workspace::{
     ItemId, OpenOptions, OpenVisible, Workspace, WorkspaceId,
     item::{Item, ItemEvent, SerializableItem, TabContentParams},
@@ -120,6 +120,8 @@ pub struct BrowserView {
     surface_bounds: Rc<Cell<Option<Bounds<Pixels>>>>,
     workspace: WeakEntity<Workspace>,
     picking: bool,
+    /// The newest click of the pick script that was taken in.
+    last_pick_seq: u64,
     comments: Vec<PageComment>,
     popup: Option<CommentPopup>,
     _subscriptions: Vec<Subscription>,
@@ -268,6 +270,7 @@ impl BrowserView {
             surface_bounds,
             workspace,
             picking: false,
+            last_pick_seq: 0,
             comments: Vec::new(),
             popup: None,
             _subscriptions: subscriptions,
@@ -727,6 +730,7 @@ impl BrowserView {
         }
         self.picking = picking;
         if picking {
+            self.last_pick_seq = 0;
             self.inject_pick_script();
         } else {
             self.popup = None;
@@ -794,8 +798,13 @@ impl BrowserView {
                     self.open_popup(Some(index), comment, anchor, window, cx);
                 }
             }
-            Some("pick") => match serde_json::from_value::<PickedElement>(value) {
-                Ok(picked) => self.picked(picked, window, cx),
+            // Only while picking: the page can post anything else at any time.
+            Some("pick") if self.picking => match serde_json::from_value::<PickedElement>(value) {
+                Ok(picked) if picked.seq < self.last_pick_seq => {}
+                Ok(picked) => {
+                    self.last_pick_seq = picked.seq;
+                    self.picked(picked, window, cx)
+                }
                 Err(error) => log::warn!("pick message: {error}"),
             },
             _ => {}
@@ -806,10 +815,16 @@ impl BrowserView {
         let selector =
             unique_selector(&picked.document, &picked.path).unwrap_or_else(|| "body".into());
         let screenshot = pick_screenshot_path();
-        let source = picked.source.as_ref().map(|reported| {
-            let roots = self.project_folders(cx);
-            resolve_source(reported, &roots, &|path| path.is_file())
-        });
+        let screenshot_id = screenshot.clone();
+        let resolved = picked
+            .source
+            .as_ref()
+            .map(|reported| resolve_source(reported, &self.project_folders(cx)));
+        let candidates = resolved
+            .as_ref()
+            .map(|resolved| resolved.candidates.clone())
+            .unwrap_or_default();
+        let source = resolved.map(|resolved| resolved.source);
         let draft = PageComment {
             selector,
             text: short_text(&picked.text, 20),
@@ -827,6 +842,50 @@ impl BrowserView {
             px((picked.rect.y + picked.rect.height) as f32),
         );
         self.open_popup(None, draft, anchor, window, cx);
+        self.find_source_file(screenshot_id, candidates, cx);
+    }
+
+    /// Finds which of the files a source may be exists, without blocking the
+    /// UI, and makes the comment's source row openable. A remote project's
+    /// files aren't on this computer: its sources are only shown.
+    fn find_source_file(
+        &self,
+        comment: std::path::PathBuf,
+        candidates: Vec<std::path::PathBuf>,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(workspace) = self.workspace.upgrade() else {
+            return;
+        };
+        let project = workspace.read(cx).project().clone();
+        let (fs, local) =
+            project.read_with(cx, |project, _| (project.fs().clone(), project.is_local()));
+        if !local || candidates.is_empty() {
+            return;
+        }
+        cx.spawn(async move |this, cx| {
+            for candidate in candidates {
+                if !fs.is_file(&candidate).await {
+                    continue;
+                }
+                this.update(cx, |this, cx| {
+                    let sources = this
+                        .popup
+                        .iter_mut()
+                        .map(|popup| &mut popup.draft)
+                        .chain(this.comments.iter_mut())
+                        .filter(|in_view| in_view.screenshot.as_deref() == Some(comment.as_path()))
+                        .filter_map(|in_view| in_view.source.as_mut());
+                    for source in sources {
+                        source.abs_path = Some(candidate.clone());
+                    }
+                    cx.notify();
+                })
+                .log_err();
+                break;
+            }
+        })
+        .detach();
     }
 
     fn project_folders(&self, cx: &App) -> Vec<std::path::PathBuf> {
@@ -1505,7 +1564,7 @@ fn restored_address(saved: Option<String>) -> Option<String> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use gpui::TestAppContext;
+    use gpui::{TestAppContext, VisualTestContext};
     use settings::SettingsStore;
 
     fn init_test(cx: &mut TestAppContext) {
@@ -1519,32 +1578,38 @@ mod tests {
         });
     }
 
-    fn pick_message(source: &str) -> String {
+    fn pick_message(source: &str, seq: u64) -> String {
         format!(
-            r#"{{"type":"pick","path":[1,0],"text":"Buy milk","html":"<li>Buy milk</li>","styles":[],"rect":{{"x":10,"y":20,"width":100,"height":30}},"document":{{"t":"html","k":[{{"t":"head"}},{{"t":"body","k":[{{"t":"li","c":["todo-item"]}}]}}]}}{source}}}"#
+            r#"{{"type":"pick","seq":{seq},"path":[1,0],"text":"Buy milk","html":"<li>Buy milk</li>","styles":[],"rect":{{"x":10,"y":20,"width":100,"height":30}},"document":{{"t":"html","k":[{{"t":"head"}},{{"t":"body","k":[{{"t":"li"}}]}}]}}{source}}}"#
         )
     }
 
-    /// Picking an element of a development page shows where it is in the
-    /// project's source, and clicking the row opens that line. A page that
-    /// says nothing, or says it badly, is picked like before.
-    #[gpui::test]
-    async fn test_picked_element_shows_its_source_and_opens_it(cx: &mut TestAppContext) {
+    fn source_of(file: &str) -> String {
+        let file = serde_json::Value::from(file);
+        format!(r#","source":{{"file":{file},"line":24,"column":7,"component":"TodoItem"}}"#)
+    }
+
+    /// A project with a source file, and a file outside it that a page must
+    /// not be able to open.
+    async fn browser_in_project(
+        cx: &mut TestAppContext,
+    ) -> (
+        Entity<BrowserView>,
+        Entity<Workspace>,
+        &mut VisualTestContext,
+    ) {
         init_test(cx);
         let fs = fs::FakeFs::new(cx.executor());
         let lines = (1..=40)
-            .map(|line| {
-                format!(
-                    "line {line}
-"
-                )
-            })
+            .map(|line| format!("line {line}\n"))
             .collect::<String>();
         fs.insert_tree(
             "/proj",
             serde_json::json!({ "src": { "components": { "TodoItem.tsx": lines } } }),
         )
         .await;
+        fs.insert_tree("/outside", serde_json::json!({ "secret.tsx": "secret\n" }))
+            .await;
         let project = Project::test(fs, ["/proj".as_ref()], cx).await;
         let (multi_workspace, cx) = cx.add_window_view(|window, cx| {
             workspace::MultiWorkspace::test_new(project.clone(), window, cx)
@@ -1556,35 +1621,45 @@ mod tests {
             view
         });
         cx.run_until_parked();
+        (view, workspace, cx)
+    }
 
-        let message = pick_message(
-            r#","source":{"file":"/proj/src/components/TodoItem.tsx","line":24,"column":7,"component":"TodoItem"}"#,
-        );
+    fn pick(view: &Entity<BrowserView>, message: &str, cx: &mut VisualTestContext) {
         view.update_in(cx, |view, window, cx| {
-            view.handle_pick_message(&message, window, cx)
+            view.handle_pick_message(message, window, cx)
         });
-        let source = view.read_with(cx, |view, _| {
+        cx.run_until_parked();
+    }
+
+    fn draft_source(view: &Entity<BrowserView>, cx: &mut VisualTestContext) -> Option<PageSource> {
+        view.read_with(cx, |view, _| {
             view.popup
                 .as_ref()
-                .and_then(|popup| popup.draft.source.clone())
-                .expect("the comment box has the source")
-        });
-        assert_eq!(source.location(), "src/components/TodoItem.tsx:24");
-        assert_eq!(source.component.as_deref(), Some("TodoItem"));
+                .expect("the comment box is open")
+                .draft
+                .source
+                .clone()
+        })
+    }
 
-        view.update_in(cx, |view, window, cx| view.open_source(&source, window, cx));
-        cx.run_until_parked();
-        let (path, row) = workspace.update_in(cx, |workspace, window, cx| {
+    fn start_picking(view: &Entity<BrowserView>, cx: &mut VisualTestContext) {
+        view.update(cx, |view, cx| view.set_picking(true, cx));
+    }
+
+    fn active_editor_path(
+        workspace: &Entity<Workspace>,
+        cx: &mut VisualTestContext,
+    ) -> Option<(String, u32)> {
+        workspace.update_in(cx, |workspace, _, cx| {
             let editor = workspace
                 .active_item(cx)
-                .and_then(|item| item.act_as::<Editor>(cx))
-                .expect("the file is open in an editor");
+                .and_then(|item| item.act_as::<Editor>(cx))?;
             let path = editor
                 .read(cx)
                 .buffer()
                 .read(cx)
                 .as_singleton()
-                .and_then(|buffer| buffer.read(cx).file().map(|file| file.path().clone()));
+                .and_then(|buffer| buffer.read(cx).file().map(|file| file.path().clone()))?;
             let row = editor.update(cx, |editor, cx| {
                 editor
                     .selections
@@ -1592,46 +1667,133 @@ mod tests {
                     .head()
                     .row
             });
-            let _ = window;
-            (path, row)
-        });
+            Some((path.as_unix_str().to_string(), row))
+        })
+    }
+
+    /// Picking an element of a development page shows where it is in the
+    /// project's source, and clicking the row opens that line. A page that
+    /// says nothing, or says it badly, is picked like before.
+    #[gpui::test]
+    async fn test_picked_element_shows_its_source_and_opens_it(cx: &mut TestAppContext) {
+        let (view, workspace, cx) = browser_in_project(cx).await;
+        start_picking(&view, cx);
+        pick(
+            &view,
+            &pick_message(&source_of("/proj/src/components/TodoItem.tsx"), 1),
+            cx,
+        );
+        let source = draft_source(&view, cx).expect("the comment box has the source");
+        assert_eq!(source.location(), "src/components/TodoItem.tsx:24");
+        assert_eq!(source.component.as_deref(), Some("TodoItem"));
+        assert!(
+            source.abs_path.is_some(),
+            "the file was found in the project"
+        );
+
+        view.update_in(cx, |view, window, cx| view.open_source(&source, window, cx));
+        cx.run_until_parked();
         assert_eq!(
-            path.map(|path| path.as_unix_str().to_string()),
+            active_editor_path(&workspace, cx),
+            Some(("src/components/TodoItem.tsx".to_string(), 23)),
+            "line 24 is row 23"
+        );
+
+        for (second, seq) in [
+            ("", 2),
+            (r#","source":{"file":7}"#, 3),
+            (r#","source":{"file":"src/nowhere.tsx","line":"x"}"#, 4),
+        ] {
+            pick(&view, &pick_message(second, seq), cx);
+            assert_eq!(draft_source(&view, cx), None);
+        }
+    }
+
+    /// A page names any file it likes: only files of the project open, and
+    /// the others are shown, not linked.
+    #[gpui::test]
+    async fn test_a_page_cannot_make_the_row_open_files_outside_the_project(
+        cx: &mut TestAppContext,
+    ) {
+        let (view, workspace, cx) = browser_in_project(cx).await;
+        start_picking(&view, cx);
+        let before = active_editor_path(&workspace, cx);
+        for (seq, file) in [
+            "/proj/../outside/secret.tsx",
+            "/outside/secret.tsx",
+            "../outside/secret.tsx",
+            "src/../../outside/secret.tsx",
+            "http://localhost:5173/@fs//outside/secret.tsx",
+            "//server/share/secret.tsx",
+            r"\\server\share\secret.tsx",
+            r"\\?\C:\Windows\win.ini",
+            "file://server/share/secret.tsx",
+            "/src/missing.tsx",
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            pick(&view, &pick_message(&source_of(file), seq as u64 + 1), cx);
+            let source = draft_source(&view, cx).expect("the source is shown");
+            assert_eq!(source.abs_path, None, "{file} is only shown");
+            view.update_in(cx, |view, window, cx| view.open_source(&source, window, cx));
+            cx.run_until_parked();
+            assert_eq!(active_editor_path(&workspace, cx), before, "{file}");
+        }
+    }
+
+    /// The page can post a pick at any time, and a click that was still
+    /// looking up its source can arrive after Pick was turned off.
+    #[gpui::test]
+    async fn test_picks_are_only_taken_while_picking(cx: &mut TestAppContext) {
+        let (view, _, cx) = browser_in_project(cx).await;
+        let message = pick_message(&source_of("/proj/src/components/TodoItem.tsx"), 1);
+        pick(&view, &message, cx);
+        assert!(
+            view.read_with(cx, |view, _| view.popup.is_none()),
+            "not picking: the message is dropped"
+        );
+        start_picking(&view, cx);
+        view.update(cx, |view, cx| view.set_picking(false, cx));
+        pick(&view, &message, cx);
+        assert!(
+            view.read_with(cx, |view, _| view.popup.is_none()),
+            "Pick was turned off before the result came"
+        );
+    }
+
+    /// Two clicks in a row: the lookups may finish in either order, and the
+    /// comment box is for the last click.
+    #[gpui::test]
+    async fn test_an_old_click_does_not_replace_the_last_one(cx: &mut TestAppContext) {
+        let (view, _, cx) = browser_in_project(cx).await;
+        start_picking(&view, cx);
+        pick(
+            &view,
+            &pick_message(&source_of("/proj/src/components/TodoItem.tsx"), 2),
+            cx,
+        );
+        pick(
+            &view,
+            &pick_message(&source_of("/proj/src/other.tsx"), 1),
+            cx,
+        );
+        assert_eq!(
+            draft_source(&view, cx).map(|source| source.file),
             Some("src/components/TodoItem.tsx".to_string())
         );
-        assert_eq!(row, 23, "line 24 is row 23");
-
-        for source in [
-            "",
-            r#","source":{"file":7}"#,
-            r#","source":{"file":"src/nowhere.tsx","line":"x"}"#,
-        ] {
-            view.update_in(cx, |view, window, cx| {
-                view.handle_pick_message(&pick_message(source), window, cx)
-            });
-            let source = view.read_with(cx, |view, _| {
-                let popup = view.popup.as_ref().expect("the comment box is open");
-                assert_eq!(popup.draft.selector, "li");
-                popup.draft.source.clone()
-            });
-            assert_eq!(source, None);
-        }
-        // A file the project doesn't have is shown as the page wrote it, and
-        // there is nothing to open.
-        view.update_in(cx, |view, window, cx| {
-            view.handle_pick_message(
-                &pick_message(r#","source":{"file":"/src/missing.tsx","line":3}"#),
-                window,
-                cx,
-            )
-        });
-        let source = view
-            .read_with(cx, |view, _| {
-                view.popup.as_ref().unwrap().draft.source.clone()
-            })
-            .expect("the source is kept");
-        assert_eq!(source.location(), "src/missing.tsx:3");
-        assert_eq!(source.abs_path, None);
+        // Picking again starts counting again.
+        view.update(cx, |view, cx| view.set_picking(false, cx));
+        start_picking(&view, cx);
+        pick(
+            &view,
+            &pick_message(&source_of("/proj/src/other.tsx"), 1),
+            cx,
+        );
+        assert_eq!(
+            draft_source(&view, cx).map(|source| source.file),
+            Some("src/other.tsx".to_string())
+        );
     }
 
     #[test]
