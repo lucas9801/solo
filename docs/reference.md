@@ -163,7 +163,7 @@ terminal settings, under `"terminal"`: `shell_integration`, `input_editor`,
 `program_notifications`, `agent_input_notifications`,
 `agent_stopped_notifications`, `check_pull_requests`,
 `auto_send_pr_feedback`, `restore_contents`, `agent_commands`,
-`claude_code_hooks`, `codex_hooks`, `codex_edit_hooks`, `copilot_hooks`, `opencode_hooks`, `keep_running_on_quit`,
+`claude_code_hooks`, `claude_code_cite_paths`, `codex_hooks`, `codex_edit_hooks`, `copilot_hooks`, `opencode_hooks`, `keep_running_on_quit`,
 `follow_working_directory`, `confirm_close`, `agent_task_command`,
 `agent_control`, `ai_command_agent`, `ai_command_include_last_failure`.
 

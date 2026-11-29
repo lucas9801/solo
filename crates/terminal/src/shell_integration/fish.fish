@@ -96,6 +96,17 @@ end
 # A claude function of the user's own stays.
 if set -q SOLO_CLAUDE_SETTINGS; and not functions -q claude
     function claude
+        # The citation request (claude_code_cite_paths), unless the user sets the prompt.
+        set -l append
+        if set -q SOLO_CLAUDE_APPEND_PROMPT; and test -n "$SOLO_CLAUDE_APPEND_PROMPT"
+            set append --append-system-prompt "$SOLO_CLAUDE_APPEND_PROMPT"
+            for arg in $argv
+                if string match -q -r -- '^--(append-system-prompt|append-system-prompt-file|system-prompt|system-prompt-file)(=|$)' $arg
+                    set append
+                    break
+                end
+            end
+        end
         # Subcommands, background sessions and the user's own --settings run as typed.
         if contains -- "$argv[1]" agents attach auth auto-mode doctor gateway import install logs mcp plugin plugins purge respawn rm setup-token stop kill ultrareview update upgrade
             or contains -- --settings $argv
@@ -107,9 +118,9 @@ if set -q SOLO_CLAUDE_SETTINGS; and not functions -q claude
         else if set -q SOLO_CLAUDE_MCP_CONFIG; and test -r "$SOLO_CLAUDE_MCP_CONFIG"
             # Solo's MCP servers: its browser, its IDE tools (before --settings,
             # which ends --mcp-config's list of files).
-            command claude --mcp-config "$SOLO_CLAUDE_MCP_CONFIG" --settings "$SOLO_CLAUDE_SETTINGS" $argv
+            command claude --mcp-config "$SOLO_CLAUDE_MCP_CONFIG" --settings "$SOLO_CLAUDE_SETTINGS" $append $argv
         else
-            command claude --settings "$SOLO_CLAUDE_SETTINGS" $argv
+            command claude --settings "$SOLO_CLAUDE_SETTINGS" $append $argv
         end
     end
 end

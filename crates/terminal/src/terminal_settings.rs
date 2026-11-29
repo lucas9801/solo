@@ -74,6 +74,8 @@ pub struct TerminalSettings {
     pub restore_contents: bool,
     pub agent_commands: Vec<String>,
     pub claude_code_hooks: bool,
+    /// SOLO: Claude Code is asked to write `path:line` for every citation.
+    pub claude_code_cite_paths: bool,
     pub codex_hooks: bool,
     /// SOLO: Codex's `apply_patch` edits reported by a hook (`codex_edit_hooks`).
     pub codex_edit_hooks: bool,
@@ -186,6 +188,7 @@ impl settings::Settings for TerminalSettings {
             restore_contents: user_content.restore_contents.unwrap(),
             agent_commands: user_content.agent_commands.unwrap(),
             claude_code_hooks: user_content.claude_code_hooks.unwrap(),
+            claude_code_cite_paths: user_content.claude_code_cite_paths.unwrap_or(false),
             codex_hooks: user_content.codex_hooks.unwrap(),
             codex_edit_hooks: user_content.codex_edit_hooks.unwrap_or(false),
             copilot_hooks: user_content.copilot_hooks.unwrap(),
@@ -258,6 +261,20 @@ mod tests {
                 path: rel_path(path),
             }))
             .path_hyperlink_regexes
+    }
+
+    #[gpui::test]
+    fn test_claude_code_cite_paths_is_off_until_turned_on(cx: &mut gpui::App) {
+        let mut store = SettingsStore::new(cx, &settings::default_settings());
+        let cite_paths =
+            |store: &SettingsStore| store.get::<TerminalSettings>(None).claude_code_cite_paths;
+        assert!(!cite_paths(&store));
+        // The status hooks, whose wrappers add the request, are on by default.
+        assert!(store.get::<TerminalSettings>(None).claude_code_hooks);
+        store
+            .set_user_settings(r#"{"terminal": {"claude_code_cite_paths": true}}"#, cx)
+            .expect("user terminal settings must parse");
+        assert!(cite_paths(&store));
     }
 
     #[gpui::test]

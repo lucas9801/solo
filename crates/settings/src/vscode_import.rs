@@ -999,6 +999,7 @@ impl VsCodeSettings {
             restore_contents: None,
             agent_commands: None,
             claude_code_hooks: None,
+            claude_code_cite_paths: None,
             codex_hooks: None,
             codex_edit_hooks: None,
             copilot_hooks: None,

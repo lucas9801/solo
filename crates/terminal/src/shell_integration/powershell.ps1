@@ -130,6 +130,10 @@ if ($env:SOLO_CLAUDE_SETTINGS -and -not (Get-Command -Name claude -CommandType F
         $settings = @()
         if (-not $asTyped -and (__SoloEnsureFiles -Agent claude -Paths @($env:SOLO_CLAUDE_SETTINGS, $env:SOLO_CLAUDE_MCP_CONFIG))) {
             $settings = @('--settings', $env:SOLO_CLAUDE_SETTINGS)
+            # The citation request (claude_code_cite_paths), unless the user sets the prompt.
+            if ($env:SOLO_CLAUDE_APPEND_PROMPT -and -not ($args | Where-Object { "$_" -cmatch '^--(append-system-prompt|append-system-prompt-file|system-prompt|system-prompt-file)(=|$)' })) {
+                $settings += @('--append-system-prompt', $env:SOLO_CLAUDE_APPEND_PROMPT)
+            }
             # Solo's MCP servers (its browser, its IDE tools). --mcp-config adds to
             # the user's own MCP servers; it takes several files, so it goes
             # before --settings, which ends the list.

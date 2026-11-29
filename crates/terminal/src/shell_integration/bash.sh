@@ -140,7 +140,7 @@ __solo_ensure_files() {
 # A claude function of the user's own stays.
 if [[ -n "${SOLO_CLAUDE_SETTINGS-}" ]] && ! declare -F claude >/dev/null; then
     claude() {
-        local arg
+        local arg own_prompt="" append=()
         # Subcommands, background sessions and the user's own --settings run as typed.
         case "${1-}" in
             agents|attach|auth|auto-mode|doctor|gateway|import|install|logs|mcp|plugin|plugins|purge|respawn|rm|setup-token|stop|kill|ultrareview|update|upgrade)
@@ -154,16 +154,23 @@ if [[ -n "${SOLO_CLAUDE_SETTINGS-}" ]] && ! declare -F claude >/dev/null; then
                     command claude "$@"
                     return
                     ;;
+                --append-system-prompt | --append-system-prompt=* | --append-system-prompt-file | --append-system-prompt-file=* | --system-prompt | --system-prompt=* | --system-prompt-file | --system-prompt-file=*)
+                    own_prompt=1
+                    ;;
             esac
         done
+        # The citation request (claude_code_cite_paths), unless the user sets the prompt.
+        if [[ -n "${SOLO_CLAUDE_APPEND_PROMPT-}" && -z "$own_prompt" ]]; then
+            append=(--append-system-prompt "$SOLO_CLAUDE_APPEND_PROMPT")
+        fi
         if __solo_ensure_files claude "$SOLO_CLAUDE_SETTINGS" "${SOLO_CLAUDE_MCP_CONFIG-}"; then
             # Solo's MCP servers (its browser, its IDE tools). --mcp-config adds to
             # the user's own MCP servers; it takes several files, so it goes
             # before --settings, which ends the list.
             if [[ -n "${SOLO_CLAUDE_MCP_CONFIG-}" && -r "$SOLO_CLAUDE_MCP_CONFIG" ]]; then
-                command claude --mcp-config "$SOLO_CLAUDE_MCP_CONFIG" --settings "$SOLO_CLAUDE_SETTINGS" "$@"
+                command claude --mcp-config "$SOLO_CLAUDE_MCP_CONFIG" --settings "$SOLO_CLAUDE_SETTINGS" ${append[@]+"${append[@]}"} "$@"
             else
-                command claude --settings "$SOLO_CLAUDE_SETTINGS" "$@"
+                command claude --settings "$SOLO_CLAUDE_SETTINGS" ${append[@]+"${append[@]}"} "$@"
             fi
         else
             command claude "$@"
