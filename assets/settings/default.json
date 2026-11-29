@@ -2367,7 +2367,10 @@
     // never a bare :line, so links open the right file. Solo adds the request
     // with `claude --append-system-prompt`; a Claude Code you start with your
     // own --append-system-prompt or --system-prompt option keeps yours. Needs
-    // "claude_code_hooks" on. Takes effect in new terminals.
+    // "claude_code_hooks" on. Takes effect in new terminals, and only for new
+    // conversations: one you continue with --resume or --continue keeps the
+    // system prompt it started with until it is compacted (Claude Code's
+    // behavior).
     "claude_code_cite_paths": false,
     // Let Codex started in a terminal with shell integration report what it's
     // doing through hooks Solo adds for that session with `codex -c hooks...`,
