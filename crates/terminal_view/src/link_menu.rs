@@ -446,7 +446,7 @@ fn icon_for(item: &LinkMenuItem) -> ui::IconName {
             IconName::ArrowUpRight
         }
         LinkMenuItem::RunWithDefaultProgram(_) => IconName::Warning,
-        LinkMenuItem::OpenInSolo(_) => IconName::Public,
+        LinkMenuItem::OpenInSolo(_) => IconName::ToolWeb,
         LinkMenuItem::CopyLink(_) | LinkMenuItem::CopyPath(_) => IconName::Copy,
         LinkMenuItem::RevealInFileManager(_) => IconName::Folder,
         LinkMenuItem::Open(_)

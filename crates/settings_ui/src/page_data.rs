@@ -9522,7 +9522,7 @@ fn without_threads_sidebar(
 
 /// SOLO: Solo's built-in browser.
 fn browser_page() -> SettingsPage {
-    fn browser_section() -> [SettingsPageItem; 3] {
+    fn browser_section() -> [SettingsPageItem; 4] {
         [
             SettingsPageItem::SectionHeader("Browser"),
             SettingsPageItem::SettingItem(SettingItem {
@@ -9563,6 +9563,16 @@ fn browser_page() -> SettingsPage {
                     },
                 }),
                 metadata: None,
+                files: USER,
+            }),
+            SettingsPageItem::ActionLink(ActionLink {
+                title: "Clear Browsing History".into(),
+                description: Some("Forget the pages Solo's browser has opened, which the address bar suggests from. Open tabs and the zoom set for each site stay.".into()),
+                button_text: "Clear".into(),
+                button_text_fn: None,
+                on_click: Arc::new(|_, _, cx| {
+                    cx.dispatch_action(&solo_actions::browser::ClearBrowsingHistory);
+                }),
                 files: USER,
             }),
         ]

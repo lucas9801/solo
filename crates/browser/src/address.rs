@@ -195,6 +195,154 @@ pub fn same_page(a: &str, b: &str) -> bool {
     key(a) == key(b)
 }
 
+/// A page visited before, as the history keeps it.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct HistoryEntry {
+    pub url: String,
+    pub title: String,
+    pub visits: u32,
+    pub last_visited: i64,
+}
+
+/// A tab that is open now.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct OpenTab {
+    pub url: String,
+    pub title: String,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum SuggestionSource {
+    /// The tab at this position of the list given to [`suggest`].
+    OpenTab(usize),
+    History,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Suggestion {
+    pub url: String,
+    pub title: String,
+    pub source: SuggestionSource,
+}
+
+pub const MAX_SUGGESTIONS: usize = 8;
+
+/// What the address bar lists for `typed`: open tabs first, then pages
+/// visited (the most visited first, then the most recent), at most
+/// [`MAX_SUGGESTIONS`]. Every word typed has to be in the address or title.
+pub fn suggest(typed: &str, open_tabs: &[OpenTab], history: &[HistoryEntry]) -> Vec<Suggestion> {
+    let words: Vec<String> = typed
+        .split_whitespace()
+        .map(|word| word.to_lowercase())
+        .collect();
+    if words.is_empty() {
+        return Vec::new();
+    }
+    let matches = |url: &str, title: &str| {
+        let haystack = format!("{} {}", display_address(url), title).to_lowercase();
+        words.iter().all(|word| haystack.contains(word.as_str()))
+    };
+
+    let mut suggestions: Vec<Suggestion> = Vec::new();
+    let already_listed = |suggestions: &[Suggestion], url: &str| {
+        suggestions
+            .iter()
+            .any(|suggestion| same_page(&suggestion.url, url))
+    };
+    for (index, tab) in open_tabs.iter().enumerate() {
+        if !tab.url.is_empty()
+            && matches(&tab.url, &tab.title)
+            && !already_listed(&suggestions, &tab.url)
+        {
+            suggestions.push(Suggestion {
+                url: tab.url.clone(),
+                title: tab.title.clone(),
+                source: SuggestionSource::OpenTab(index),
+            });
+        }
+    }
+    let mut visited: Vec<&HistoryEntry> = history
+        .iter()
+        .filter(|entry| matches(&entry.url, &entry.title))
+        .collect();
+    visited.sort_by(|a, b| {
+        b.visits
+            .cmp(&a.visits)
+            .then(b.last_visited.cmp(&a.last_visited))
+    });
+    for entry in visited {
+        if !already_listed(&suggestions, &entry.url) {
+            suggestions.push(Suggestion {
+                url: entry.url.clone(),
+                title: entry.title.clone(),
+                source: SuggestionSource::History,
+            });
+        }
+    }
+    suggestions.truncate(MAX_SUGGESTIONS);
+    suggestions
+}
+
+/// The most characters of an address or title the history keeps.
+pub const MAX_HISTORY_TEXT: usize = 2048;
+
+/// Whether the history keeps `url`: web pages, and HTML files on this
+/// computer (not on another computer's share, and not PDFs).
+pub fn is_recordable(url: &str) -> bool {
+    let Ok(parsed) = Url::parse(url) else {
+        return false;
+    };
+    match parsed.scheme() {
+        "http" | "https" => parsed.host().is_some(),
+        "file" => {
+            parsed.host().is_none()
+                && std::path::Path::new(parsed.path())
+                    .extension()
+                    .is_some_and(|extension| {
+                        extension.eq_ignore_ascii_case("html")
+                            || extension.eq_ignore_ascii_case("htm")
+                    })
+        }
+        _ => false,
+    }
+}
+
+/// What the history keeps of `url`: no user name, password or fragment, which
+/// may be secrets and do not name another page. `None` for pages it leaves
+/// out, and for addresses too long to be one.
+pub fn history_url(url: &str) -> Option<String> {
+    if !is_recordable(url) {
+        return None;
+    }
+    let mut parsed = Url::parse(url).ok()?;
+    parsed.set_username("").ok();
+    parsed.set_password(None).ok();
+    parsed.set_fragment(None);
+    let kept = parsed.to_string();
+    (kept.len() <= MAX_HISTORY_TEXT).then_some(kept)
+}
+
+/// The title the history keeps for the page at `url`: none when the page has
+/// no title (the web view then reports its address).
+pub fn history_title(title: &str, url: &str) -> Option<String> {
+    let title = title.trim();
+    let bare = |text: &str| text.trim_end_matches('/').to_string();
+    if title.is_empty() || bare(title) == bare(url) || bare(title) == bare(&display_address(url)) {
+        return None;
+    }
+    Some(title.chars().take(MAX_HISTORY_TEXT).collect())
+}
+
+/// The site `url` belongs to, which zoom is remembered for: the host of a web
+/// address. Local files have none.
+pub fn site_of(url: &str) -> Option<String> {
+    let parsed = Url::parse(url).ok()?;
+    match parsed.scheme() {
+        "http" | "https" => parsed.host_str().map(|host| host.to_ascii_lowercase()),
+        _ => None,
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -284,15 +432,27 @@ mod tests {
         // A web address ending in .pdf is allowed because it is a web address.
         assert!(allowed("https://example.com/a.pdf"));
         assert_eq!(
-            link_target("file:///C:/reports/capture.pdf", OpenLinksIn::LocalInSolo, false),
+            link_target(
+                "file:///C:/reports/capture.pdf",
+                OpenLinksIn::LocalInSolo,
+                false
+            ),
             LinkTarget::Solo
         );
         assert_eq!(
-            link_target("file:///C:/reports/capture.pdf", OpenLinksIn::AllInSystem, false),
+            link_target(
+                "file:///C:/reports/capture.pdf",
+                OpenLinksIn::AllInSystem,
+                false
+            ),
             LinkTarget::System
         );
         assert_eq!(
-            link_target("file:///C:/reports/capture.docx", OpenLinksIn::AllInSolo, false),
+            link_target(
+                "file:///C:/reports/capture.docx",
+                OpenLinksIn::AllInSolo,
+                false
+            ),
             LinkTarget::System
         );
     }
@@ -363,5 +523,147 @@ mod tests {
             "http://localhost:5173/a",
             "http://localhost:5173/b"
         ));
+    }
+
+    fn entry(url: &str, title: &str, visits: u32, last_visited: i64) -> HistoryEntry {
+        HistoryEntry {
+            url: url.into(),
+            title: title.into(),
+            visits,
+            last_visited,
+        }
+    }
+
+    #[test]
+    fn suggestions_list_open_tabs_before_visited_pages() {
+        let open = [
+            OpenTab {
+                url: "http://localhost:5173/".into(),
+                title: "Todo".into(),
+            },
+            OpenTab {
+                url: "https://example.com/".into(),
+                title: "Example".into(),
+            },
+        ];
+        let history = [
+            entry("http://localhost:3000/docs", "API docs", 2, 100),
+            entry("http://localhost:5173/", "Todo", 9, 300),
+            entry("http://localhost:8080/", "", 2, 200),
+            entry("https://example.com/", "Example", 5, 50),
+        ];
+        let urls: Vec<_> = suggest("loc", &open, &history)
+            .into_iter()
+            .map(|suggestion| (suggestion.url, suggestion.source))
+            .collect();
+        assert_eq!(
+            urls,
+            [
+                (
+                    "http://localhost:5173/".to_string(),
+                    SuggestionSource::OpenTab(0)
+                ),
+                // Same visits: the more recent one first. The open tab is not listed twice.
+                (
+                    "http://localhost:8080/".to_string(),
+                    SuggestionSource::History
+                ),
+                (
+                    "http://localhost:3000/docs".to_string(),
+                    SuggestionSource::History
+                ),
+            ]
+        );
+    }
+
+    #[test]
+    fn suggestions_rank_by_visits_then_recency_and_stop_at_eight() {
+        let history: Vec<_> = (0..12)
+            .map(|index| {
+                entry(
+                    &format!("http://localhost:{}/", 3000 + index),
+                    "",
+                    1,
+                    index as i64,
+                )
+            })
+            .chain([entry("http://localhost:9999/", "", 7, 0)])
+            .collect();
+        let suggestions = suggest("localhost", &[], &history);
+        assert_eq!(suggestions.len(), MAX_SUGGESTIONS);
+        assert_eq!(suggestions[0].url, "http://localhost:9999/");
+        assert_eq!(suggestions[1].url, "http://localhost:3011/");
+        assert_eq!(suggestions[7].url, "http://localhost:3005/");
+    }
+
+    #[test]
+    fn suggestions_match_every_word_in_address_or_title() {
+        let history = [entry(
+            "https://github.com/lucas/solo",
+            "Solo repository",
+            1,
+            1,
+        )];
+        assert_eq!(suggest("github solo", &[], &history).len(), 1);
+        assert_eq!(suggest("repository HUB", &[], &history).len(), 1);
+        assert!(suggest("github gitlab", &[], &history).is_empty());
+        assert!(suggest("  ", &[], &history).is_empty());
+        // The scheme is not part of what is shown, so it is not matched.
+        assert!(suggest("https", &[], &history).is_empty());
+    }
+
+    #[test]
+    fn history_keeps_web_pages_and_html_files_only() {
+        assert!(is_recordable("http://localhost:5173/"));
+        assert!(is_recordable("https://example.com/a?b=1"));
+        assert!(is_recordable("file:///C:/site/index.html"));
+        assert!(!is_recordable("file:///C:/reports/capture.pdf"));
+        assert!(!is_recordable("file:///C:/notes/readme.txt"));
+        assert!(!is_recordable("about:blank"));
+        assert!(!is_recordable("javascript:alert(1)"));
+        assert!(!is_recordable(""));
+    }
+
+    #[test]
+    fn sites_are_hosts_without_port_or_case() {
+        assert_eq!(
+            site_of("http://localhost:5173/a").as_deref(),
+            Some("localhost")
+        );
+        assert_eq!(
+            site_of("https://GitHub.com/x").as_deref(),
+            Some("github.com")
+        );
+        assert_eq!(site_of("file:///C:/site/index.html"), None);
+        assert_eq!(site_of("about:blank"), None);
+    }
+
+    #[test]
+    fn history_keeps_no_secrets_and_no_shares() {
+        assert_eq!(
+            history_url("https://user:secret@example.com/a?b=1#section").as_deref(),
+            Some("https://example.com/a?b=1")
+        );
+        assert_eq!(history_url("file://server/share/index.html"), None);
+        assert!(!is_recordable("file://server/share/index.html"));
+        assert!(!is_recordable("file:///C:/reports/folder.html/capture.pdf"));
+        assert!(is_recordable("file:///C:/site/INDEX.HTM"));
+        let long = format!("https://example.com/{}", "a".repeat(MAX_HISTORY_TEXT));
+        assert_eq!(history_url(&long), None);
+    }
+
+    #[test]
+    fn pages_without_a_title_have_none_in_the_history() {
+        let url = "http://localhost:5173/";
+        assert_eq!(history_title("", url), None);
+        assert_eq!(history_title("localhost:5173/", url), None);
+        assert_eq!(history_title("localhost:5173", url), None);
+        assert_eq!(history_title(url, url), None);
+        assert_eq!(history_title(" Todo ", url).as_deref(), Some("Todo"));
+        let long = "t".repeat(MAX_HISTORY_TEXT + 10);
+        assert_eq!(
+            history_title(&long, url).map(|title| title.len()),
+            Some(MAX_HISTORY_TEXT)
+        );
     }
 }

@@ -29,6 +29,9 @@ mod stub {
         NewWindow(NewWindowRequest),
         GotFocus,
         WebMessage(String),
+        Favicon(Option<Vec<u8>>),
+        ZoomChanged(f64),
+        NavigationSucceeded,
     }
 
     #[derive(Debug)]
@@ -153,6 +156,18 @@ impl Host {
         self.inner.reload(bypass_cache);
         #[cfg(not(target_os = "windows"))]
         let _ = bypass_cache;
+    }
+
+    pub fn clear_browsing_history(&self) {
+        #[cfg(target_os = "windows")]
+        self.inner.clear_browsing_history();
+    }
+
+    pub fn set_zoom(&self, factor: f64) {
+        #[cfg(target_os = "windows")]
+        self.inner.set_zoom(factor);
+        #[cfg(not(target_os = "windows"))]
+        let _ = factor;
     }
 
     pub fn open_devtools(&self) {

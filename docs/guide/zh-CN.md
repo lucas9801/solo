@@ -67,7 +67,7 @@ Solo 不会修改你的 Claude Code 配置（见第 8 节），所以那边没�
 | --- | --- |
 | `%APPDATA%\Solo` | 设置目录：`settings.json`、`keymap.json`、`tasks.json`、`debug.json`、`AGENTS.md`、`workflows.json`（保存的命令） |
 | `%LOCALAPPDATA%\Solo` | 数据目录：`logs\`（日志）、`db\`（工作区和会话状态）、`extensions\`、`languages\`（自动下载的语言服务器）、`node\`、`external_agents\`、`terminal_sessions\`（终端内容恢复，30 天后清理）、`agent_turns\`（agent 轮次快照）、`terminal-host\`（终端宿主进程的副本）、`hang_traces\` |
-| `%LOCALAPPDATA%\Solo\browser` | 内置浏览器的 Cookie、网站数据和元素截图（`picks\`，保留一周） |
+| `%LOCALAPPDATA%\Solo\browser` | 内置浏览器的 Cookie、网站数据和元素截图（`picks\`，保留一周）。去过的网页（地址栏建议用）和各网站的缩放比例存在 `db\` 里，和 Solo 的其他状态放在一起 |
 | `%LOCALAPPDATA%\Solo\solo-shell-integration` | shell 集成脚本，以及 agent 状态 hooks 用到的文件（Claude Code 的设置、Copilot 的插件、OpenCode 和 Pi 的插件等）。Solo Code 放在自己的包目录里。Solo 2.5.2 及更早版本用的是 `%TEMP%\solo-shell-integration`；这个文件夹还在时，Solo 会继续往里面写一份，供旧版 Solo 开的终端使用 |
 | `%TEMP%\solo-update` | GitHub 安装版下载的更新安装程序和安装日志 |
 | 项目里的 `.solo\` | 项目设置、任务和调试配置（也会读 Zed 的 `.zed\`） |
@@ -160,9 +160,12 @@ PR 出现失败的检查、新的评论或者可以合并时，各发一次桌�
 
 - **打开网页**：在终端、Markdown 预览或时间线里 `ctrl`+点击链接。打开到哪里由 设置 › 浏览器 › **链接打开方式** 决定：默认本机地址（localhost、127.0.0.1、[::1]、*.localhost）用 Solo 浏览器，其他用系统浏览器；也可以都用 Solo 浏览器，或都用系统浏览器。`ctrl+shift`+点击换另一种方式打开。已经打开的同一网址会切过去，不会再开一个。编辑器窗格“+”菜单里的 **新建网页** 和命令面板里的 **浏览器: 新建网页** 都会打开一个空标签页。
 - **工具栏**：后退、前进、刷新（右键：不用缓存刷新）、地址栏（`5173` 和 `localhost:5173` 都等于 `http://localhost:5173/`；只打开 http、https 和本机的 HTML、PDF 文件）、视口（桌面、平板 768×1024、手机 390×844）、**选取**，以及 `⋯` 菜单：开发者工具（`f12`）、在页面中查找（`ctrl+f`）、在系统浏览器中打开、复制网址。
+- **标签图标**：标签显示网页自己的图标（16 像素，用的是页面加载时已经下载好的，Solo 不为图标另外联网）；网页没有图标或还没加载完时显示地球图标。
+- **地址栏建议**：在地址栏输入时弹出列表，先列出已打开的其他标签（右侧标“已打开”，选中就切换过去），再列去过的网址，按访问次数、再按最近时间排，最多 8 条；输入的每个词都要出现在网址或标题里。`↓` `↑` 选择（首尾循环），`enter` 打开选中的，`esc` 关闭列表；没有选中任何一条时，`enter` 打开输入的地址。只记录 http、https 网页和本机的 HTML 文件，同一个网址刷新多少次只算一次，记录时去掉网址里的用户名、密码和 `#` 后面的部分。记录存在本机 Solo 的数据库里。设置 › 浏览器 › **清除浏览历史** 可以全部删除（已打开的标签和缩放比例不受影响）。
+- **缩放**：`ctrl`+滚轮、`ctrl`+加减号缩放网页。缩放不是 100% 时，地址栏右端显示一个比例按钮（比如 90%），点一下回到 100%。每个网站（按主机名，不管端口）记住自己的比例，任何标签打开这个网站都沿用；本机文件没有“网站”，不记。
 - 网页里打开新窗口的链接在 Solo 里开新标签页。重启 Solo 后恢复打开的网页（只保存网址）。
 - 网页有焦点时，Solo 带 `ctrl`、`alt` 的快捷键和功能键照样有效，但网页编辑文字要用的留给网页：`ctrl+a/c/v/x/z/y`、按词移动和删除、`ctrl+b/i/u/k`、`ctrl+enter`。`esc` 和 `tab` 也留给网页。
-- Cookie 和网站数据存在 `%LOCALAPPDATA%\Solo\browser`。
+- Cookie 和网站数据存在 `%LOCALAPPDATA%\Solo\browser`；去过的网页和各网站的缩放比例存在 Solo 的数据库里（`%LOCALAPPDATA%\Solo\db`）。
 
 **给网页元素写批注。** 点 **选取** 后，鼠标下的元素会加框并显示选择器和尺寸；点击元素（不会触发网页自己的点击）弹出批注框。加过的元素在页面上显示编号，点编号可以改或删除。`esc` 退出选取。**发送给 agent · n** 把批注粘贴到最近用过的 agent 的输入里（不自动发送），旁边的箭头可以选别的 agent。每条带上元素的选择器、文字、HTML（超过约 1 KB 截断）、几项计算后的样式和元素截图的路径；截图存在 `%LOCALAPPDATA%\Solo\browser\picks`，保留一周。没有 agent 在运行时，批注复制到剪贴板。刷新或热更新后，按选择器重新找到元素。
 

@@ -1125,6 +1125,9 @@ pub mod browser {
         [
             /// Opens a new tab of Solo's browser in the editor area.
             OpenBrowser,
+            /// Deletes the list of pages Solo's browser has opened, which the
+            /// address bar suggests from.
+            ClearBrowsingHistory,
         ]
     );
 
