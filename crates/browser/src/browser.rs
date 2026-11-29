@@ -203,7 +203,8 @@ pub(crate) fn open_new_window(
         .ok();
 }
 
-/// Switches to the tab already showing `url`, or opens a new one.
+/// Switches to the tab already showing `url`, or opens a new one. Tabs with
+/// the agents' browsing data are not the person's: a link never lands there.
 fn show_page(
     workspace: &mut Workspace,
     weak: WeakEntity<Workspace>,
@@ -214,7 +215,11 @@ fn show_page(
     cx: &mut Context<Workspace>,
 ) {
     let existing = workspace.items_of_type::<BrowserView>(cx).find(|view| {
-        let open = view.read(cx).url();
+        let view = view.read(cx);
+        if view.profile == host::Profile::Agent {
+            return false;
+        }
+        let open = view.url();
         address::same_page(open, &url) || (reuse_origin && address::same_origin(open, &url))
     });
     if let Some(existing) = existing {
@@ -596,5 +601,88 @@ mod tests {
         assert_eq!(tabs(cx), 3);
         open("http://localhost:5174/", true, cx);
         assert_eq!(tabs(cx), 4);
+    }
+
+    /// A tab an agent opened has the agents' browsing data: neither a link to
+    /// its page nor a preview of its origin switches to it.
+    #[gpui::test]
+    async fn test_links_and_previews_skip_the_tabs_of_agents(cx: &mut TestAppContext) {
+        init_test(cx);
+        let fs = fs::FakeFs::new(cx.executor());
+        let project = Project::test(fs, [], cx).await;
+        let (multi_workspace, cx) = cx.add_window_view(|window, cx| {
+            workspace::MultiWorkspace::test_new(project.clone(), window, cx)
+        });
+        let workspace = multi_workspace.read_with(cx, |multi, _| multi.workspace().clone());
+        let agent = workspace.update_in(cx, |workspace, window, cx| {
+            let weak = cx.entity().downgrade();
+            let view = cx.new(|cx| BrowserView::for_agent("claude".into(), weak, window, cx));
+            workspace.add_item_to_active_pane(Box::new(view.clone()), None, true, window, cx);
+            view
+        });
+        agent.update(cx, |view, cx| {
+            view.navigate_for_agent("http://localhost:5173/".to_string(), cx)
+        });
+        cx.run_until_parked();
+        assert_eq!(
+            agent.read_with(cx, |view, _| view.profile()),
+            host::Profile::Agent
+        );
+
+        let open = |url: &str, reuse_origin: bool, cx: &mut VisualTestContext| {
+            let action = OpenUrl {
+                url: url.to_string(),
+                in_solo: Some(true),
+                reuse_origin,
+                ..Default::default()
+            };
+            workspace.update_in(cx, |workspace, window, cx| {
+                open_url(workspace, &action, window, cx)
+            });
+            cx.run_until_parked();
+        };
+        let tabs = |cx: &mut VisualTestContext| {
+            workspace.update(cx, |workspace, cx| {
+                workspace.items_of_type::<BrowserView>(cx).count()
+            })
+        };
+        let active = |cx: &mut VisualTestContext| {
+            workspace.update(cx, |workspace, cx| {
+                workspace
+                    .active_item(cx)
+                    .and_then(|item| item.act_as::<BrowserView>(cx))
+                    .expect("a browser tab is active")
+            })
+        };
+
+        // The very page the agent's tab shows: the person gets a tab of their own.
+        open("http://localhost:5173/", false, cx);
+        assert_eq!(tabs(cx), 2);
+        let mine = active(cx);
+        assert_ne!(mine, agent);
+        assert_eq!(
+            mine.read_with(cx, |view, _| view.profile()),
+            host::Profile::User
+        );
+
+        // A preview of the origin goes to the person's tab, not the agent's.
+        workspace.update_in(cx, |workspace, window, cx| {
+            workspace.activate_item(&agent, true, true, window, cx);
+        });
+        open("http://127.0.0.1:5173/", true, cx);
+        assert_eq!(tabs(cx), 2);
+        assert_eq!(active(cx), mine);
+
+        // With only the agent's tab on that origin, a preview opens a new one.
+        let pane = workspace.read_with(cx, |workspace, _| workspace.active_pane().clone());
+        pane.update_in(cx, |pane, window, cx| {
+            pane.close_item_by_id(mine.entity_id(), workspace::SaveIntent::Skip, window, cx)
+                .detach();
+        });
+        cx.run_until_parked();
+        assert_eq!(tabs(cx), 1);
+        open("http://localhost:5173/dashboard", true, cx);
+        assert_eq!(tabs(cx), 2);
+        assert_ne!(active(cx), agent);
     }
 }
