@@ -6,7 +6,7 @@
 
 Solo 是给 AI 编程 agent 用的编辑器，基于 [Zed](https://github.com/zed-industries/zed)：终端占满窗口，Claude Code、Codex 这些 agent 在真终端里跑，用的是你自己装的命令行工具和订阅；需要看代码时，完整的代码编辑器从右边打开，随时看 agent 改了什么。
 
-<img src="docs/media/zh/hero.png" alt="Solo 窗口：godot 工作区左边的终端拆成上下各两个，Claude Code 等你确认改文件，Codex 在跑测试，一个 agent 做完了、标签上显示待审的文件数，普通终端里测试失败、命令块带红色退出码；右边的编辑器里是待审改动，每块都能保留或拒绝；标题栏上 godot、api-server、demo-app、UnrealEngine、todo-cli 五个工作区标签各带着状态" width="100%">
+<img src="docs/media/zh/hero.png" alt="Solo 窗口：左边的 Agent 看板列出正在运行的 agent，以及两个任务和它们的 PR，一个检查失败、有新评论，一个可以合并；godot 工作区里四个终端上下各两个：Claude Code 按审阅意见改完一轮、标签上显示 3 个文件待审，Codex 在构建测试，另一个 Claude Code 问要不要一起改文档示例，普通终端里测试全部通过；每个 agent 下面的用量条显示上下文、模型和响应速度；右边的编辑器开着一个网页、待审改动和两个代码文件，node.cpp 停在改动的那一行；标题栏上是 godot、api-server、demo-app、todo-cli、UnrealEngine 五个工作区标签" width="100%">
 
 **下载**：[Windows x64 安装程序](https://github.com/lucas9801/solo/releases/latest/download/Solo-Setup.exe)（[所有版本](https://github.com/lucas9801/solo/releases)）。安装程序没有签名，SmartScreen 提示时点"更多信息"，再点"仍要运行"。也可以从 [Microsoft Store](https://get.microsoft.com/installer/download/9NBW452JVWN6)（[商店页面](https://apps.microsoft.com/detail/9NBW452JVWN6)）安装：由微软签名，通过商店更新，版本可能比 GitHub 晚一个。
 
