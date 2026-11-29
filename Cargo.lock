@@ -15000,6 +15000,7 @@ name = "solo_agent_hook"
 version = "0.1.0"
 dependencies = [
  "serde_json",
+ "tempfile",
  "windows_resources",
 ]
 

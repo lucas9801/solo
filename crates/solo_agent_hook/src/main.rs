@@ -33,6 +33,13 @@ fn main() {
         .skip(1)
         .map(|arg| arg.to_string_lossy().into_owned())
         .collect();
+    // SOLO: before an agent's edit tool runs: keep the file as it is. It
+    // never fails the agent's edit, whatever happens here.
+    if args.first().map(String::as_str) == Some(RECORD_ORIGINAL) {
+        let input = read_hook_input(std::io::stdin().lock());
+        record_originals(&input);
+        return;
+    }
     let nonce = terminal_nonce();
     if args.first().map(String::as_str) == Some("report") {
         match report_sequence(&args[1..], &sent_at_ms, &nonce) {
@@ -398,6 +405,19 @@ fn working_directory_of(input: &str, project_directory: Option<&str>) -> Option<
 /// or `notebook_path`), absolute (against the hook's `cwd` if it isn't),
 /// percent-encoded for the escape sequence.
 fn edited_files_of(input: &str) -> Vec<String> {
+    let mut files = Vec::new();
+    for path in edited_paths_of(input) {
+        let file = percent_encode(&path.to_string_lossy());
+        if !files.contains(&file) {
+            files.push(file);
+        }
+    }
+    files
+}
+
+/// SOLO: The absolute paths of the files an edit tool's input names (see
+/// [`edited_files_of`]).
+fn edited_paths_of(input: &str) -> Vec<std::path::PathBuf> {
     let Ok(event) = serde_json::from_str::<serde_json::Value>(input) else {
         return Vec::new();
     };
@@ -425,7 +445,7 @@ fn edited_files_of(input: &str) -> Vec<String> {
         }
     }
     let cwd = event.get("cwd").and_then(|cwd| cwd.as_str()).map(str::trim);
-    let mut files = Vec::new();
+    let mut files: Vec<std::path::PathBuf> = Vec::new();
     for path in &paths {
         let path = path.trim();
         if path.is_empty() {
@@ -439,11 +459,8 @@ fn edited_files_of(input: &str) -> Vec<String> {
         } else {
             continue;
         };
-        if path.is_absolute() {
-            let file = percent_encode(&path.to_string_lossy());
-            if !files.contains(&file) {
-                files.push(file);
-            }
+        if path.is_absolute() && !files.contains(&path) {
+            files.push(path);
         }
     }
     files
@@ -502,6 +519,261 @@ fn patch_files(text: &str) -> impl Iterator<Item = &str> {
         .find_map(|prefix| line.strip_prefix(prefix))
         .map(str::trim)
     })
+}
+
+/// SOLO: The hook's argument for keeping a file as it is before the agent's
+/// edit tool changes it.
+const RECORD_ORIGINAL: &str = "record";
+
+/// SOLO: Files bigger than this aren't kept (the limit of untracked files in
+/// snapshots).
+const MAX_ORIGINAL_BYTES: u64 = 50 * 1024 * 1024;
+
+/// SOLO: Where the terminal's originals go: `SOLO_AGENT_ORIGINALS`, set by
+/// Solo for the terminal (`<data>/agent_turns/originals/<terminal id>`).
+fn originals_directory() -> Option<std::path::PathBuf> {
+    let directory = std::path::PathBuf::from(std::env::var_os("SOLO_AGENT_ORIGINALS")?);
+    directory.is_absolute().then_some(directory)
+}
+
+/// SOLO: Keeps each file an edit tool is about to change as it is now, in
+/// the terminal's originals folder, unless it's kept there already: the
+/// original of a file is what it was before the agent first edited it since
+/// the review last accepted it. Solo reads them when the turn ends.
+///
+/// Whatever goes wrong is logged and swallowed: this must never stop the
+/// agent's edit. A file that can't be kept (too big, unreadable) still gets
+/// a note, so a later edit doesn't keep the already edited file as its
+/// original.
+fn record_originals(input: &str) {
+    let Some(directory) = originals_directory() else {
+        return;
+    };
+    // Only for files in a folder Solo records files one by one in (it lists
+    // them in this file): elsewhere, nothing is kept.
+    let (roots, excluded) = enabled_folders(&directory);
+    if roots.is_empty() {
+        return;
+    }
+    let result = std::panic::catch_unwind(|| {
+        for path in edited_paths_of(input) {
+            if !roots.iter().any(|root| is_inside(&path, root))
+                || excluded.iter().any(|folder| is_inside(&path, folder))
+            {
+                continue;
+            }
+            if let Err(error) = record_original(&directory, &path) {
+                log_failure(
+                    &directory,
+                    &format!("failed to keep {path:?} as it is: {error}"),
+                );
+            }
+        }
+    });
+    if result.is_err() {
+        log_failure(&directory, "failed to keep the files as they are");
+    }
+}
+
+/// SOLO: The file in the originals folder whose presence tells the hook to
+/// keep files (Solo writes it for a folder it records files one by one in).
+const ENABLED_FILE: &str = "enabled";
+
+/// SOLO: The folders the switch lists: where the hook keeps files, and the
+/// folders below those where it keeps none.
+fn enabled_folders(
+    directory: &std::path::Path,
+) -> (Vec<std::path::PathBuf>, Vec<std::path::PathBuf>) {
+    let Ok(contents) = std::fs::read(directory.join(ENABLED_FILE)) else {
+        return (Vec::new(), Vec::new());
+    };
+    let Ok(enabled) = serde_json::from_slice::<serde_json::Value>(&contents) else {
+        return (Vec::new(), Vec::new());
+    };
+    let folders = |name: &str| -> Vec<std::path::PathBuf> {
+        enabled
+            .get(name)
+            .and_then(|folders| folders.as_array())
+            .map(|folders| {
+                folders
+                    .iter()
+                    .filter_map(|folder| folder.as_str())
+                    .map(std::path::PathBuf::from)
+                    .collect()
+            })
+            .unwrap_or_default()
+    };
+    (folders("roots"), folders("excluded"))
+}
+
+/// SOLO: The parts of `path`, for telling whether one is below another: on
+/// Windows without letter case, with `/` as `\`, and without the `\\?\`
+/// prefix (`\\?\UNC\` is `\\`). Not canonicalized: that would follow links
+/// and ask the disk.
+fn path_parts(path: &std::path::Path) -> Vec<String> {
+    let text = path.to_string_lossy();
+    let parts: Vec<String> = if !cfg!(windows) {
+        text.split('/')
+            .filter(|part| !part.is_empty())
+            .map(str::to_string)
+            .collect()
+    } else {
+        let mut text = text.replace('/', "\\").to_lowercase();
+        if let Some(unc) = text.strip_prefix("\\\\?\\unc\\") {
+            text = format!("\\\\{unc}");
+        } else if let Some(plain) = text.strip_prefix("\\\\?\\") {
+            text = plain.to_string();
+        }
+        text.split('\\')
+            .filter(|part| !part.is_empty())
+            .map(str::to_string)
+            .collect()
+    };
+    // `.` and `..` are resolved by their text, not the disk's links.
+    let mut resolved: Vec<String> = Vec::new();
+    for part in parts {
+        match part.as_str() {
+            "." => {}
+            ".." => {
+                resolved.pop();
+            }
+            _ => resolved.push(part),
+        }
+    }
+    resolved
+}
+
+/// SOLO: Whether `path` is `root` or below it, by whole parts (`Engine2` is
+/// not in `Engine`).
+fn is_inside(path: &std::path::Path, root: &std::path::Path) -> bool {
+    let (path, root) = (path_parts(path), path_parts(root));
+    path.len() >= root.len() && path[..root.len()] == root[..]
+}
+
+/// SOLO: Where failures are logged, next to stderr (which nobody sees).
+const LOG_FILE: &str = "hook.log";
+
+/// SOLO: The most `hook.log` holds: past this it starts over.
+const MAX_LOG_BYTES: u64 = 1024 * 1024;
+
+/// SOLO: Writes `message` to stderr and appends it to the log next to the
+/// terminal's folder (which is removed when nothing needs it), if that can
+/// be written.
+fn log_failure(directory: &std::path::Path, message: &str) {
+    use std::io::Write as _;
+
+    eprintln!("solo-agent-hook: {message}");
+    let path = directory.parent().unwrap_or(directory).join(LOG_FILE);
+    let too_long = std::fs::metadata(&path).is_ok_and(|metadata| metadata.len() > MAX_LOG_BYTES);
+    let file = std::fs::OpenOptions::new()
+        .create(true)
+        .write(true)
+        .append(!too_long)
+        .truncate(too_long)
+        .open(&path);
+    if let Ok(mut file) = file {
+        let at_ms = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .map(|elapsed| elapsed.as_millis())
+            .unwrap_or_default();
+        file.write_all(format!("{at_ms} {message}\n").as_bytes())
+            .ok();
+    }
+}
+
+/// SOLO: The name the original of `path` is kept under: FNV-1a of the path
+/// (lowercase on Windows, whose paths are case-insensitive).
+fn original_name(path: &std::path::Path) -> String {
+    let text = path_parts(path).join("/");
+    let hash = text.bytes().fold(0xcbf29ce484222325u64, |hash, byte| {
+        (hash ^ byte as u64).wrapping_mul(0x100000001b3)
+    });
+    format!("{hash:016x}")
+}
+
+/// SOLO: The copy of a read-only file is read-only too, which would keep it
+/// from being deleted later.
+#[allow(
+    clippy::permissions_set_readonly_false,
+    reason = "a private copy in Solo's folder, and Windows has no other bits"
+)]
+fn make_writable(path: &std::path::Path) -> std::io::Result<()> {
+    let mut permissions = std::fs::metadata(path)?.permissions();
+    if permissions.readonly() {
+        permissions.set_readonly(false);
+        std::fs::set_permissions(path, permissions)?;
+    }
+    Ok(())
+}
+
+/// SOLO: `<name>.json` tells what became of the file (`file`: its copy is
+/// `<name>.orig`; `absent`: there was none; `skipped`: it couldn't be
+/// kept) and `ingested`, which Solo sets once it has read the copy.
+fn record_original(directory: &std::path::Path, path: &std::path::Path) -> std::io::Result<()> {
+    use std::io::Write as _;
+
+    std::fs::create_dir_all(directory)?;
+    let name = original_name(path);
+    let note_path = directory.join(format!("{name}.json"));
+    if note_path.exists() {
+        return Ok(());
+    }
+    let copy = directory.join(format!("{name}.{}.tmp", std::process::id()));
+    let state = match std::fs::metadata(path) {
+        Ok(metadata) if metadata.is_dir() || metadata.len() > MAX_ORIGINAL_BYTES => "skipped",
+        Ok(_) => match std::fs::copy(path, &copy).and_then(|_| make_writable(&copy)) {
+            Ok(()) => "file",
+            Err(error) => {
+                std::fs::remove_file(&copy).ok();
+                log_failure(directory, &format!("failed to copy {path:?}: {error}"));
+                "skipped"
+            }
+        },
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => "absent",
+        Err(error) => {
+            log_failure(directory, &format!("failed to read {path:?}: {error}"));
+            "skipped"
+        }
+    };
+    let note = |state: &str| {
+        let at_ms = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .map(|elapsed| elapsed.as_millis() as u64)
+            .unwrap_or_default();
+        serde_json::json!({
+            "path": path.to_string_lossy(),
+            "state": state,
+            "ingested": false,
+            "at_ms": at_ms,
+        })
+        .to_string()
+    };
+    // Whoever creates the note first keeps its copy.
+    let mut claimed = match std::fs::OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .open(&note_path)
+    {
+        Ok(file) => file,
+        Err(error) => {
+            std::fs::remove_file(&copy).ok();
+            return if error.kind() == std::io::ErrorKind::AlreadyExists {
+                Ok(())
+            } else {
+                Err(error)
+            };
+        }
+    };
+    claimed.write_all(note(state).as_bytes())?;
+    drop(claimed);
+    if state == "file"
+        && let Err(error) = std::fs::rename(&copy, directory.join(format!("{name}.orig")))
+    {
+        std::fs::remove_file(&copy).ok();
+        std::fs::write(&note_path, note("skipped"))?;
+        return Err(error);
+    }
+    Ok(())
 }
 
 /// Everything but printable ASCII, `;` and `%` as `%XX` bytes of UTF-8, so
@@ -1080,5 +1352,173 @@ mod tests {
             ),
             None
         );
+    }
+
+    /// SOLO: A file is kept as it was before the agent's first edit, once.
+    #[test]
+    fn originals_are_kept_once() {
+        let directory = tempfile::tempdir().unwrap();
+        let originals = directory.path().join("originals");
+        let file = directory.path().join("a.txt");
+        std::fs::write(&file, b"one\r\ntwo").unwrap();
+        record_original(&originals, &file).unwrap();
+        std::fs::write(&file, b"changed").unwrap();
+        record_original(&originals, &file).unwrap();
+        let name = original_name(&file);
+        assert_eq!(
+            std::fs::read(originals.join(format!("{name}.orig"))).unwrap(),
+            b"one\r\ntwo"
+        );
+        let note: serde_json::Value =
+            serde_json::from_slice(&std::fs::read(originals.join(format!("{name}.json"))).unwrap())
+                .unwrap();
+        assert_eq!(note["state"], "file");
+        assert_eq!(note["ingested"], false);
+    }
+
+    /// SOLO: The copy of a read-only file can be removed, as Solo does once
+    /// it has read it.
+    #[test]
+    fn copies_of_read_only_files_can_be_removed() {
+        let directory = tempfile::tempdir().unwrap();
+        let originals = directory.path().join("originals");
+        let file = directory.path().join("locked.txt");
+        std::fs::write(&file, b"v0").unwrap();
+        let mut permissions = std::fs::metadata(&file).unwrap().permissions();
+        permissions.set_readonly(true);
+        std::fs::set_permissions(&file, permissions).unwrap();
+        record_original(&originals, &file).unwrap();
+        let copy = originals.join(format!("{}.orig", original_name(&file)));
+        assert!(!std::fs::metadata(&copy).unwrap().permissions().readonly());
+        std::fs::remove_file(&copy).unwrap();
+        // Let the temporary folder go.
+        let mut permissions = std::fs::metadata(&file).unwrap().permissions();
+        #[allow(clippy::permissions_set_readonly_false, reason = "a test file")]
+        permissions.set_readonly(false);
+        std::fs::set_permissions(&file, permissions).unwrap();
+    }
+
+    /// SOLO: A file that isn't there yet is noted as absent, and one that
+    /// can't be kept as skipped, so a later edit doesn't keep it as it was.
+    #[test]
+    fn originals_of_new_and_unkept_files_are_noted() {
+        let directory = tempfile::tempdir().unwrap();
+        let originals = directory.path().join("originals");
+        let new_file = directory.path().join("new.txt");
+        record_original(&originals, &new_file).unwrap();
+        std::fs::write(&new_file, b"created").unwrap();
+        record_original(&originals, &new_file).unwrap();
+        let name = original_name(&new_file);
+        let note: serde_json::Value =
+            serde_json::from_slice(&std::fs::read(originals.join(format!("{name}.json"))).unwrap())
+                .unwrap();
+        assert_eq!(note["state"], "absent");
+        assert!(!originals.join(format!("{name}.orig")).exists());
+
+        let big = directory.path().join("big.bin");
+        let handle = std::fs::File::create(&big).unwrap();
+        handle.set_len(MAX_ORIGINAL_BYTES + 1).unwrap();
+        drop(handle);
+        record_original(&originals, &big).unwrap();
+        let name = original_name(&big);
+        let note: serde_json::Value =
+            serde_json::from_slice(&std::fs::read(originals.join(format!("{name}.json"))).unwrap())
+                .unwrap();
+        assert_eq!(note["state"], "skipped");
+        assert!(!originals.join(format!("{name}.orig")).exists());
+    }
+
+    /// SOLO: The paths of an edit tool's input, whatever the field.
+    #[test]
+    fn edited_paths_come_from_the_tool_input() {
+        let (file, directory) = if cfg!(windows) {
+            (r"C:\repo\a.rs", r"C:\repo")
+        } else {
+            ("/repo/a.rs", "/repo")
+        };
+        let input = serde_json::json!({
+            "hook_event_name": "PreToolUse",
+            "tool_name": "Edit",
+            "cwd": directory,
+            "tool_input": { "file_path": file },
+        })
+        .to_string();
+        assert_eq!(
+            edited_paths_of(&input),
+            vec![std::path::PathBuf::from(file)]
+        );
+        let relative = serde_json::json!({
+            "tool_name": "NotebookEdit",
+            "cwd": directory,
+            "tool_input": { "notebook_path": "n.ipynb" },
+        })
+        .to_string();
+        assert_eq!(
+            edited_paths_of(&relative),
+            vec![std::path::Path::new(directory).join("n.ipynb")]
+        );
+        assert!(edited_paths_of("not json").is_empty());
+    }
+
+    /// SOLO: Whether a path is in a folder doesn't depend on how it's
+    /// spelled, and goes by whole parts.
+    #[test]
+    fn paths_are_inside_folders_by_whole_parts() {
+        use std::path::Path;
+        // The folder itself, below it, and a sibling whose name starts the same.
+        assert!(is_inside(
+            Path::new("/repo/Engine"),
+            Path::new("/repo/Engine")
+        ));
+        assert!(is_inside(
+            Path::new("/repo/Engine/a.rs"),
+            Path::new("/repo/Engine")
+        ));
+        assert!(!is_inside(
+            Path::new("/repo/Engine2/a.rs"),
+            Path::new("/repo/Engine")
+        ));
+        assert!(!is_inside(Path::new("/repo"), Path::new("/repo/Engine")));
+        assert!(is_inside(
+            Path::new("/repo/Engine/../Engine/a.rs"),
+            Path::new("/repo/Engine")
+        ));
+        assert!(is_inside(
+            Path::new("/repo/Engine/./a.rs"),
+            Path::new("/repo/Engine/")
+        ));
+        assert!(!is_inside(
+            Path::new("/repo/Engine/../Other/a.rs"),
+            Path::new("/repo/Engine")
+        ));
+        // The same file is kept under one name, however it's spelled.
+        assert_eq!(
+            original_name(Path::new("/repo/Engine/a.rs")),
+            original_name(Path::new("/repo/Other/../Engine/./a.rs"))
+        );
+        if cfg!(windows) {
+            let inside = |path: &str, root: &str| is_inside(Path::new(path), Path::new(root));
+            // Letter case, and either slash.
+            assert!(inside(r"C:\Repo\ENGINE\a.rs", r"c:\repo\engine"));
+            assert!(inside("C:/repo/Engine/a.rs", r"C:\repo\Engine"));
+            assert!(inside(r"C:\repo\Engine\a.rs", "C:/repo/Engine/"));
+            // The verbatim prefix.
+            assert!(inside(r"\\?\C:\repo\Engine\a.rs", r"C:\repo\Engine"));
+            assert!(inside(r"C:\repo\Engine\a.rs", r"\\?\C:\repo\Engine"));
+            // Network shares, whichever way they're written.
+            assert!(inside(
+                r"\\server\share\dir\a.rs",
+                r"\\?\UNC\server\share\dir"
+            ));
+            assert!(inside("//server/share/dir/a.rs", r"\\server\share\dir"));
+            assert!(!inside(r"\\server\share2\dir\a.rs", r"\\server\share\dir"));
+            // Dots are resolved by their text.
+            assert!(inside(r"C:\repo\Engine\..\Engine\a.rs", r"C:\repo\Engine"));
+            assert!(inside(r"C:\repo\Engine\.\a.rs", r"C:\repo\Engine"));
+            assert!(!inside(r"C:\repo\Engine\..\Other\a.rs", r"C:\repo\Engine"));
+            // Another drive.
+            assert!(!inside(r"D:\repo\Engine\a.rs", r"C:\repo\Engine"));
+            assert!(!inside(r"C:\repo\Engine2\a.rs", r"C:\repo\Engine"));
+        }
     }
 }

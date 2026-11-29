@@ -21,7 +21,7 @@
     reason = "runs git synchronously, only from background tasks"
 )]
 
-use std::collections::{HashMap, HashSet};
+use std::collections::{BTreeSet, HashMap, HashSet};
 use std::io::Write as _;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Output, Stdio};
@@ -112,6 +112,12 @@ static GIT_LOCK: Mutex<()> = Mutex::new(());
 /// SOLO: Stores opened by this process, and what it knows of each.
 static STORES: LazyLock<Mutex<HashMap<PathBuf, StoreState>>> =
     LazyLock::new(|| Mutex::new(HashMap::new()));
+/// SOLO: The stores (by their folders) that record the files an agent edits
+/// one by one instead of snapshotting the work tree: ones too big to
+/// snapshot. Remembered until Solo quits, so each turn doesn't count the
+/// files again.
+static RECORDED_STORES: LazyLock<Mutex<HashSet<PathBuf>>> =
+    LazyLock::new(|| Mutex::new(HashSet::new()));
 /// SOLO: Whether this process checked the stores' total size yet.
 static TOTAL_CHECKED: AtomicBool = AtomicBool::new(false);
 
@@ -132,6 +138,69 @@ struct StoreState {
     unrecorded: HashSet<TreeId>,
     /// `live/<pid>.lock`, held locked while this process runs.
     live_lock: Option<std::fs::File>,
+    /// SOLO: The files a store that records them one by one snapshots
+    /// (see [`SnapshotStore::track`]).
+    tracked: HashMap<u64, BTreeSet<String>>,
+    /// SOLO: The files a rollback to a tree (or its undo) looks at, in a
+    /// store that records files one by one: those of the tree, and the ones
+    /// the turns it undoes created. Nothing else is touched.
+    rollback_paths: HashMap<TreeId, RollbackInfo>,
+    /// The order those were remembered in, oldest first: the oldest go when
+    /// there are too many.
+    rollback_order: std::collections::VecDeque<TreeId>,
+    /// SOLO: Terminals that are gone: nothing is registered for them again
+    /// (a turn of theirs can still be ending).
+    released: HashSet<u64>,
+    /// Trees of files recorded one by one whose files were forgotten for
+    /// being too many: a rollback to one is refused, not compared with the
+    /// whole folder.
+    rollback_forgotten: HashSet<TreeId>,
+}
+
+/// SOLO: What a rollback to a tree covers.
+#[derive(Clone, Debug, Default)]
+struct RollbackInfo {
+    /// The files it looks at.
+    covered: Option<Vec<String>>,
+    /// The files it leaves alone because another terminal's agent has
+    /// them too.
+    left_alone: Vec<String>,
+}
+
+/// SOLO: How many rollbacks' files a store remembers.
+const MAX_ROLLBACK_PATHS: usize = 256;
+
+impl StoreState {
+    fn remember_rollback_paths(
+        &mut self,
+        tree: TreeId,
+        covered: Vec<String>,
+        left_alone: Vec<String>,
+    ) {
+        let info = RollbackInfo {
+            covered: Some(covered),
+            left_alone,
+        };
+        if self.rollback_paths.insert(tree.clone(), info).is_none() {
+            self.rollback_order.push_back(tree);
+        }
+        while self.rollback_order.len() > MAX_ROLLBACK_PATHS {
+            if let Some(oldest) = self.rollback_order.pop_front() {
+                self.rollback_paths.remove(&oldest);
+                self.rollback_forgotten.insert(oldest);
+            }
+        }
+    }
+}
+
+/// SOLO: What a snapshot is of.
+enum SnapshotMode {
+    /// The whole work tree.
+    Whole,
+    /// These files only, as a store that records files one by one does.
+    Files(Vec<String>),
+    /// As the store is set up now.
+    Auto,
 }
 
 fn with_state<R>(store_dir: &Path, f: impl FnOnce(&mut StoreState) -> R) -> R {
@@ -268,6 +337,55 @@ pub(crate) struct Restored {
     pub large_files: Vec<String>,
 }
 
+/// SOLO: The snapshots a rollback to before a turn goes by (see
+/// [`SnapshotStore::rollback_tree`]).
+#[derive(Clone, Debug, Default)]
+pub(crate) struct RollbackTurns {
+    /// The first and last snapshots of the turns from that one on, oldest
+    /// first.
+    pub turns: Vec<(TreeId, TreeId)>,
+    /// The last snapshot of the turn before it, in the same store.
+    pub previous_after: Option<TreeId>,
+    /// The files those turns created: what rolling back deletes.
+    pub created: Vec<String>,
+    /// For each of those turns, whether it was recorded file by file (not
+    /// snapshotted as a whole).
+    pub recorded: Vec<bool>,
+    /// The terminal rolling back: the files other terminals' agents have are
+    /// left alone.
+    pub owner: u64,
+}
+
+/// SOLO: A rollback to a tree recorded file by file whose files aren't
+/// remembered anymore: comparing it with the whole folder could delete files
+/// in bulk, so it's refused.
+#[derive(Debug)]
+pub(crate) struct RollbackForgotten;
+
+impl std::fmt::Display for RollbackForgotten {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "the files this rollback covers are no longer remembered")
+    }
+}
+
+impl std::error::Error for RollbackForgotten {}
+
+/// SOLO: A rollback over turns some of which were recorded file by file and
+/// some snapshotted as a whole: their snapshots can't be compared.
+#[derive(Debug)]
+pub(crate) struct MixedRollback;
+
+impl std::fmt::Display for MixedRollback {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(
+            f,
+            "these turns were recorded in different ways (the folder was too big to snapshot for some), so they can't be rolled back together"
+        )
+    }
+}
+
+impl std::error::Error for MixedRollback {}
+
 #[derive(Debug)]
 pub(crate) struct SnapshotStore {
     work_tree: PathBuf,
@@ -281,13 +399,123 @@ pub(crate) struct SnapshotStore {
     max_files_outside_repository: usize,
     /// SOLO: How big an untracked file may be to be snapshotted.
     max_untracked_file_bytes: u64,
+    /// SOLO: Whether a snapshot is only of the files the agent edited, as
+    /// they are (see [`Self::track`]), for a folder too big to snapshot.
+    recorded: AtomicBool,
+    /// SOLO: Whether `recorded` is only for the turn that couldn't snapshot
+    /// the folder (see [`Self::record_for_turn`]).
+    recorded_for_turn: AtomicBool,
 }
 
 impl SnapshotStore {
     /// The store for the repository containing `directory`, or for
     /// `directory` itself when it isn't in one. Stores live in `storage_root`.
     pub(crate) fn open(directory: &Path, storage_root: &Path) -> Result<Self> {
-        Self::open_inner(directory, storage_root, false)
+        let store = Self::open_inner(directory, storage_root, false)?;
+        let recorded = RECORDED_STORES
+            .lock()
+            .is_ok_and(|stores| stores.contains(&store.store_dir));
+        store.recorded.store(recorded, Ordering::SeqCst);
+        Ok(store)
+    }
+
+    /// SOLO: From now on this store only snapshots the files the agent edited
+    /// ([`Self::track`]), and so does every store opened for its folder until
+    /// Solo quits: the folder is too big to snapshot.
+    pub(crate) fn record_by_file(&self) {
+        if let Ok(mut stores) = RECORDED_STORES.lock() {
+            stores.insert(self.store_dir.clone());
+        }
+        self.recorded.store(true, Ordering::SeqCst);
+        self.recorded_for_turn.store(false, Ordering::SeqCst);
+    }
+
+    /// SOLO: Stops snapshotting for `owner` (a terminal that's gone), and
+    /// registers nothing for it again: a turn of its that's still ending
+    /// would.
+    pub(crate) fn forget_tracked(&self, owner: u64) {
+        with_state(&self.store_dir, |state| {
+            state.tracked.remove(&owner);
+            state.released.insert(owner);
+        });
+    }
+
+    /// Whether the recording is only for the turn under way.
+    #[cfg(test)]
+    pub(crate) fn is_recorded_for_turn(&self) -> bool {
+        self.recorded_for_turn.load(Ordering::SeqCst)
+    }
+
+    /// SOLO: This store records the files the agent edits for now, until the
+    /// next turn tries to snapshot the folder again: the snapshot failed,
+    /// but not for a reason that stays (unlike too many files).
+    pub(crate) fn record_for_turn(&self) {
+        self.recorded.store(true, Ordering::SeqCst);
+        self.recorded_for_turn.store(true, Ordering::SeqCst);
+    }
+
+    /// SOLO: Gives up what [`Self::record_for_turn`] did, before a turn tries
+    /// to snapshot the folder.
+    pub(crate) fn forget_recording_for_turn(&self) {
+        if self.recorded_for_turn.swap(false, Ordering::SeqCst) {
+            self.recorded.store(false, Ordering::SeqCst);
+        }
+    }
+
+    /// Sets how the store records, as the folder growing or shrinking
+    /// between turns would.
+    #[cfg(test)]
+    pub(crate) fn set_recorded_for_test(&self, recorded: bool) {
+        if !recorded && let Ok(mut stores) = RECORDED_STORES.lock() {
+            stores.remove(&self.store_dir);
+        }
+        self.recorded.store(recorded, Ordering::SeqCst);
+        self.recorded_for_turn.store(false, Ordering::SeqCst);
+    }
+
+    /// SOLO: Whether the store records the files the agent edits one by
+    /// one, rather than snapshotting the whole work tree.
+    pub(crate) fn is_recorded(&self) -> bool {
+        self.recorded.load(Ordering::SeqCst)
+    }
+
+    /// SOLO: For a store that records files one by one: the files `owner`
+    /// (a terminal) has snapshotted, in place of the ones it had.
+    pub(crate) fn set_tracked(&self, owner: u64, paths: impl IntoIterator<Item = String>) {
+        with_state(&self.store_dir, |state| {
+            if !state.released.contains(&owner) {
+                state.tracked.insert(owner, paths.into_iter().collect());
+            }
+        });
+    }
+
+    /// SOLO: [`Self::set_tracked`], adding to the files `owner` has.
+    pub(crate) fn track(&self, owner: u64, paths: impl IntoIterator<Item = String>) {
+        with_state(&self.store_dir, |state| {
+            if !state.released.contains(&owner) {
+                state.tracked.entry(owner).or_default().extend(paths);
+            }
+        });
+    }
+
+    /// SOLO: The files `owner` (a terminal) has snapshotted.
+    pub(crate) fn tracked_of(&self, owner: u64) -> Vec<String> {
+        with_state(&self.store_dir, |state| {
+            state
+                .tracked
+                .get(&owner)
+                .map(|paths| paths.iter().cloned().collect())
+                .unwrap_or_default()
+        })
+    }
+
+    /// SOLO: The files a store that records files one by one snapshots: those
+    /// of all the terminals using it.
+    pub(crate) fn tracked(&self) -> Vec<String> {
+        with_state(&self.store_dir, |state| {
+            let all: BTreeSet<&String> = state.tracked.values().flatten().collect();
+            all.into_iter().cloned().collect()
+        })
     }
 
     /// SOLO: `borrowed`: another store reads this one's objects, so they're
@@ -371,6 +599,7 @@ impl SnapshotStore {
                 log::warn!("failed to mark {store_dir:?} as in use: {error:#}");
             }
             if !TOTAL_CHECKED.swap(true, Ordering::SeqCst) {
+                super::originals::remove_stale(storage_root);
                 trim_stores(storage_root, MAX_TOTAL_BYTES);
             }
         }
@@ -416,6 +645,8 @@ impl SnapshotStore {
             store_dir,
             max_files_outside_repository: MAX_FILES_OUTSIDE_REPOSITORY,
             max_untracked_file_bytes: MAX_UNTRACKED_FILE_BYTES,
+            recorded: AtomicBool::new(false),
+            recorded_for_turn: AtomicBool::new(false),
         };
         // SOLO: and what only earlier sessions' turns kept goes when another
         // Solo keeps the rest (G51).
@@ -486,12 +717,75 @@ impl SnapshotStore {
     }
 
     /// SOLO: [`Self::snapshot`], with the large untracked files it left out.
+    #[cfg(test)]
     pub(crate) fn snapshot_with_large_files(&self) -> Result<(TreeId, Vec<LargeFile>)> {
         let _lock = GIT_LOCK
             .lock()
             .map_err(|_| anyhow!("snapshot lock poisoned"))?;
         let _store_lock = self.lock_store()?;
         self.snapshot_locked()
+    }
+
+    /// SOLO: A snapshot for a turn of the terminal `owner`: in a store that
+    /// records files one by one, of the files that terminal has recorded,
+    /// not those of others using the folder.
+    ///
+    /// `recorded` is how the turn is recorded, which doesn't change with the
+    /// store's setting while the turn is under way.
+    pub(crate) fn snapshot_owned(
+        &self,
+        owner: u64,
+        recorded: bool,
+    ) -> Result<(TreeId, Vec<LargeFile>)> {
+        let _lock = GIT_LOCK
+            .lock()
+            .map_err(|_| anyhow!("snapshot lock poisoned"))?;
+        let _store_lock = self.lock_store()?;
+        if recorded {
+            self.snapshot_locked_for(SnapshotMode::Files(self.tracked_of(owner)))
+        } else {
+            self.snapshot_locked_for(SnapshotMode::Whole)
+        }
+    }
+
+    /// SOLO: The work tree as a rollback to `target` sees it: in a store that
+    /// records files one by one, the files of `target` and those created by
+    /// the turns it undoes (see [`Self::rollback_tree`]).
+    pub(crate) fn snapshot_for_rollback(&self, target: &str) -> Result<(TreeId, Vec<LargeFile>)> {
+        let _lock = GIT_LOCK
+            .lock()
+            .map_err(|_| anyhow!("snapshot lock poisoned"))?;
+        let _store_lock = self.lock_store()?;
+        self.rollback_snapshot_locked(target)
+            .map(|(snapshot, _)| snapshot)
+    }
+
+    /// The rollback's snapshot, with the files it covers.
+    fn rollback_snapshot_locked(
+        &self,
+        target: &str,
+    ) -> Result<((TreeId, Vec<LargeFile>), Option<Vec<String>>)> {
+        // By the target, not by how the store is set up now: a rollback to a
+        // whole snapshot compares with a whole one, one to what was recorded
+        // file by file only looks at those files.
+        let (registered, forgotten) = with_state(&self.store_dir, |state| {
+            (
+                state.rollback_paths.get(target).cloned(),
+                state.rollback_forgotten.contains(target),
+            )
+        });
+        let paths = match registered {
+            Some(info) => info.covered,
+            // Recorded file by file, but not remembered: never the whole
+            // folder.
+            None if forgotten => return Err(RollbackForgotten.into()),
+            None => None,
+        };
+        let Some(paths) = paths else {
+            return Ok((self.snapshot_locked_for(SnapshotMode::Whole)?, None));
+        };
+        let snapshot = self.snapshot_locked_for(SnapshotMode::Files(paths.clone()))?;
+        Ok((snapshot, Some(paths)))
     }
 
     /// Excludes other processes from the store until the file is dropped.
@@ -507,10 +801,21 @@ impl SnapshotStore {
     }
 
     fn snapshot_locked(&self) -> Result<(TreeId, Vec<LargeFile>)> {
+        self.snapshot_locked_for(SnapshotMode::Auto)
+    }
+
+    fn snapshot_locked_for(&self, mode: SnapshotMode) -> Result<(TreeId, Vec<LargeFile>)> {
         if let Err(error) = std::fs::write(self.store_dir.join(LAST_USED_FILE), b"") {
             log::warn!("failed to mark {:?} as used: {error}", self.store_dir);
         }
-        let (tree, large_files) = self.snapshot_and_retry()?;
+        let (tree, large_files) = match mode {
+            SnapshotMode::Files(paths) => self.write_tracked_snapshot(paths)?,
+            SnapshotMode::Whole => self.snapshot_and_retry()?,
+            SnapshotMode::Auto if self.is_recorded() => {
+                self.write_tracked_snapshot(self.tracked())?
+            }
+            SnapshotMode::Auto => self.snapshot_and_retry()?,
+        };
         // SOLO: remembered for rolling back, and kept until the next
         // collection at least (G51).
         let trees = with_state(&self.store_dir, |state| {
@@ -537,6 +842,9 @@ impl SnapshotStore {
             // `git gc`); git trusts the index for files that look unchanged,
             // so every snapshot would fail. Starting the index over hashes
             // the files again (R3 M12).
+            // SOLO: not starting over for a folder known to be too big (or
+            // broad, or remote): that counts its files again.
+            Err(error) if error.downcast_ref::<SnapshotUnavailable>().is_some() => Err(error),
             Err(error) => {
                 log::warn!(
                     "snapshot of {:?} failed, starting its index over: {error:#}",
@@ -1045,7 +1353,13 @@ impl SnapshotStore {
             .lock()
             .map_err(|_| anyhow!("snapshot lock poisoned"))?;
         let _store_lock = self.lock_store()?;
-        let (current, current_large) = self.snapshot_locked()?;
+        let ((current, current_large), covered) = self.rollback_snapshot_locked(target)?;
+        // Its undo looks at the same files.
+        if let Some(covered) = covered {
+            with_state(&self.store_dir, |state| {
+                state.remember_rollback_paths(current.clone(), covered, Vec::new());
+            });
+        }
         if shown.is_some_and(|shown| shown != current) {
             return Err(WorkTreeChanged.into());
         }
@@ -1169,6 +1483,387 @@ impl SnapshotStore {
             changed,
             skipped,
             large_files,
+        })
+    }
+
+    /// Stores each of `contents` as a blob, as it is; the store's locks are
+    /// held. The ids, in order.
+    fn write_blobs_locked(&self, contents: &[&[u8]]) -> Result<Vec<String>> {
+        if contents.is_empty() {
+            return Ok(Vec::new());
+        }
+        let store = self;
+        let directory = store.store_dir.join("pending-blobs");
+        std::fs::create_dir_all(&directory).with_context(|| format!("creating {directory:?}"))?;
+        let mut paths = Vec::with_capacity(contents.len());
+        let mut list = Vec::new();
+        let result = (|| {
+            for (ix, bytes) in contents.iter().enumerate() {
+                let path = directory.join(ix.to_string());
+                std::fs::write(&path, bytes).with_context(|| format!("writing {path:?}"))?;
+                list.extend_from_slice(path.to_string_lossy().as_bytes());
+                list.push(b'\n');
+                paths.push(path);
+            }
+            store.run_with_input(
+                &store.index_path(),
+                &["hash-object", "-w", "--no-filters", "--stdin-paths"],
+                std::mem::take(&mut list),
+            )
+        })();
+        for path in &paths {
+            std::fs::remove_file(path).ok();
+        }
+        let output = result?;
+        let ids: Vec<String> = String::from_utf8_lossy(&output)
+            .lines()
+            .map(|line| line.trim().to_string())
+            .collect();
+        anyhow::ensure!(
+            ids.len() == contents.len(),
+            "git hash-object stored {} of {} blobs",
+            ids.len(),
+            contents.len()
+        );
+        Ok(ids)
+    }
+
+    /// A tree of `(path, blob id)` entries, paths relative to the work tree
+    /// with `/` separators.
+    fn write_tree_locked(&self, entries: &[(String, String)]) -> Result<TreeId> {
+        let store = self;
+        let index = store.store_dir.join("pending-index");
+        std::fs::remove_file(&index).ok();
+        let result = (|| {
+            run(store.command(&index).args(["read-tree", "--empty"]))?;
+            let mut input = Vec::new();
+            for (path, blob) in entries {
+                input.extend_from_slice(format!("100644 {blob}\t{path}").as_bytes());
+                input.push(0);
+            }
+            if !input.is_empty() {
+                store.run_with_input(&index, &["update-index", "-z", "--index-info"], input)?;
+            }
+            run(store.command(&index).arg("write-tree"))
+        })();
+        std::fs::remove_file(&index).ok();
+        let tree = String::from_utf8_lossy(&result?).trim().to_string();
+        with_state(&store.store_dir, |state| {
+            state.recent.insert(tree.clone());
+        });
+        Ok(tree)
+    }
+
+    /// SOLO: `paths` as they are now, as a tree: a snapshot of a store that
+    /// records files one by one. A file over the size snapshots take isn't in
+    /// it, but listed, so a rollback leaves it alone. The store's locks are
+    /// held.
+    fn write_tracked_snapshot(&self, tracked: Vec<String>) -> Result<(TreeId, Vec<LargeFile>)> {
+        let mut paths = Vec::new();
+        let mut files = Vec::new();
+        let mut large_files = Vec::new();
+        for path in tracked {
+            if path.contains(['\n', '\r']) {
+                continue;
+            }
+            let abs_path = self.abs_path(&path);
+            match std::fs::metadata(&abs_path) {
+                Ok(metadata)
+                    if metadata.is_file() && metadata.len() <= self.max_untracked_file_bytes => {}
+                Ok(metadata) if metadata.is_file() => {
+                    large_files.push(LargeFile {
+                        path,
+                        size: metadata.len(),
+                        modified: metadata.modified().ok(),
+                    });
+                    continue;
+                }
+                Ok(_) => continue,
+                Err(error) if error.kind() == std::io::ErrorKind::NotFound => continue,
+                // A file that can't be read fails the snapshot as a whole: a
+                // tree without it would say it isn't there.
+                Err(error) => {
+                    return Err(error).with_context(|| format!("reading {abs_path:?}"));
+                }
+            }
+            paths.push(path);
+            files.push(abs_path);
+        }
+        large_files.sort_by(|a, b| a.path.cmp(&b.path));
+        let blobs = self.hash_files_locked(&files)?;
+        let entries: Vec<(String, String)> = paths.into_iter().zip(blobs).collect();
+        Ok((self.write_tree_locked(&entries)?, large_files))
+    }
+
+    /// SOLO: Stores the files at `abs_paths` as blobs, byte for byte: the
+    /// ids, in order. The store's locks are held.
+    fn hash_files_locked(&self, abs_paths: &[PathBuf]) -> Result<Vec<String>> {
+        if abs_paths.is_empty() {
+            return Ok(Vec::new());
+        }
+        let mut input = Vec::new();
+        for path in abs_paths {
+            input.extend_from_slice(path.to_string_lossy().as_bytes());
+            input.push(b'\n');
+        }
+        let output = self.run_with_input(
+            &self.index_path(),
+            &["hash-object", "-w", "--no-filters", "--stdin-paths"],
+            input,
+        )?;
+        let ids: Vec<String> = String::from_utf8_lossy(&output)
+            .lines()
+            .map(|line| line.trim().to_string())
+            .collect();
+        anyhow::ensure!(
+            ids.len() == abs_paths.len(),
+            "git hash-object stored {} of {} files",
+            ids.len(),
+            abs_paths.len()
+        );
+        Ok(ids)
+    }
+
+    /// SOLO: The files of `tree` with their blobs, by path.
+    pub(crate) fn tree_entries(&self, tree: &str) -> Result<Vec<(String, String)>> {
+        let output = run(self.command(&self.index_path()).args([
+            "ls-tree",
+            "-r",
+            "-z",
+            "--full-tree",
+            tree,
+        ]))?;
+        let mut entries = Vec::new();
+        for record in output.split(|byte| *byte == 0) {
+            let Ok(record) = std::str::from_utf8(record) else {
+                continue;
+            };
+            let Some((meta, path)) = record.split_once('\t') else {
+                continue;
+            };
+            let mut parts = meta.split(' ');
+            if let (Some(_mode), Some("blob"), Some(id)) =
+                (parts.next(), parts.next(), parts.next())
+            {
+                entries.push((path.to_string(), id.to_string()));
+            }
+        }
+        Ok(entries)
+    }
+
+    /// SOLO: `base` with `files` as they are in the copies, replacing what
+    /// `base` has of them: for a snapshot taken while the agent was already
+    /// editing, with what the hook kept before its first edit.
+    pub(crate) fn tree_with_originals(
+        &self,
+        base: &str,
+        files: &[(String, PathBuf)],
+    ) -> Result<TreeId> {
+        if files.is_empty() {
+            return Ok(base.to_string());
+        }
+        let mut entries = self.tree_entries(base)?;
+        let sources: Vec<PathBuf> = files.iter().map(|(_, source)| source.clone()).collect();
+        let lock = self.lock()?;
+        let blobs = self.hash_files_locked(&sources)?;
+        for ((path, _), blob) in files.iter().zip(blobs) {
+            match entries.iter_mut().find(|(known, _)| known == path) {
+                Some(entry) => entry.1 = blob,
+                None => entries.push((path.clone(), blob)),
+            }
+        }
+        lock.write_tree(&entries)
+    }
+
+    /// SOLO: What the work tree was at the start of the earliest of `trees`
+    /// (turns' first and last snapshots, oldest first): for a store that records
+    /// files one by one, also the files only later ones have, as they were
+    /// when the agent first edited them. Rolling back to it is rolling back
+    /// to the first turn.
+    pub(crate) fn rollback_tree(&self, rollback: &RollbackTurns) -> Result<TreeId> {
+        let turns = &rollback.turns;
+        let Some((first, _)) = turns.first() else {
+            return Err(anyhow!("no snapshot to roll back to"));
+        };
+        let recorded = rollback
+            .recorded
+            .iter()
+            .filter(|recorded| **recorded)
+            .count();
+        if recorded != 0 && recorded != rollback.recorded.len() {
+            return Err(MixedRollback.into());
+        }
+        // Whole snapshots: the first is what to go back to.
+        if recorded == 0 {
+            return Ok(first.clone());
+        }
+        // The files another terminal's agent has too aren't this rollback's
+        // to undo: they're left as they are, and listed.
+        let others: HashSet<String> = with_state(&self.store_dir, |state| {
+            state
+                .tracked
+                .iter()
+                .filter(|(owner, _)| **owner != rollback.owner)
+                .flat_map(|(_, paths)| paths.iter().cloned())
+                .collect()
+        });
+        let mut entries: Vec<(String, String)> = Vec::new();
+        // A file an earlier turn had (before or after) isn't taken from a
+        // later turn's start: it was created by then, or already taken.
+        let mut seen: HashSet<String> = HashSet::new();
+        for (before, after) in turns {
+            for (path, blob) in self.tree_entries(before)? {
+                if seen.insert(path.clone()) {
+                    entries.push((path, blob));
+                }
+            }
+            seen.extend(self.tree_entries(after)?.into_iter().map(|(path, _)| path));
+        }
+        // A turn can start before the one before it is recorded, so its first
+        // snapshot lacks what that one changed. Those files aren't new: they
+        // stay as they are now, whatever turns and the user did since.
+        let lock = self.lock()?;
+        if let Some(previous) = &rollback.previous_after {
+            let taken: HashSet<&String> = entries.iter().map(|(path, _)| path).collect();
+            let mut left_alone = Vec::new();
+            for (path, _) in self.tree_entries(previous)? {
+                if !taken.contains(&path) && self.abs_path(&path).is_file() {
+                    left_alone.push(path);
+                }
+            }
+            let files: Vec<PathBuf> = left_alone.iter().map(|path| self.abs_path(path)).collect();
+            let blobs = self.hash_files_locked(&files)?;
+            entries.extend(left_alone.into_iter().zip(blobs));
+        }
+        // Only the files of the tree and those the turns created are looked
+        // at: a file another terminal's agent changed in the same folder is
+        // neither, so it stays as it is.
+        let mut covered: Vec<String> = entries.iter().map(|(path, _)| path.clone()).collect();
+        for path in &rollback.created {
+            if !covered.contains(path) {
+                covered.push(path.clone());
+            }
+        }
+        let left_alone: Vec<String> = covered
+            .iter()
+            .filter(|path| others.contains(*path))
+            .cloned()
+            .collect();
+        covered.retain(|path| !others.contains(path));
+        entries.retain(|(path, _)| !others.contains(path));
+        let tree = lock.write_tree(&entries)?;
+        with_state(&self.store_dir, |state| {
+            state.remember_rollback_paths(tree.clone(), covered, left_alone);
+        });
+        Ok(tree)
+    }
+
+    /// SOLO: The files a rollback to `target` leaves alone because another
+    /// terminal's agent has them too.
+    pub(crate) fn rollback_left_alone(&self, target: &str) -> Vec<String> {
+        with_state(&self.store_dir, |state| {
+            state
+                .rollback_paths
+                .get(target)
+                .map(|info| info.left_alone.clone())
+                .unwrap_or_default()
+        })
+    }
+
+    /// SOLO: A snapshot of these files only, as a turn recorded file by file
+    /// takes at its end: the set doesn't depend on what the terminal has
+    /// registered since.
+    pub(crate) fn snapshot_files(&self, paths: Vec<String>) -> Result<(TreeId, Vec<LargeFile>)> {
+        let _lock = GIT_LOCK
+            .lock()
+            .map_err(|_| anyhow!("snapshot lock poisoned"))?;
+        let _store_lock = self.lock_store()?;
+        self.snapshot_locked_for(SnapshotMode::Files(paths))
+    }
+
+    /// SOLO: `path` as a path in the work tree (relative, with `/`), if it's
+    /// inside it, in the casing the files have on disk (Windows takes any).
+    pub(crate) fn relative_path(&self, path: &Path) -> Option<String> {
+        let relative = self.relative_path_as_given(path)?;
+        Some(self.on_disk_casing(&relative))
+    }
+
+    /// `relative` with each part in the casing the file system has for it, as
+    /// far as the path exists. Trees, tracked files and pending changes are
+    /// keyed by these strings, which are case-sensitive.
+    fn on_disk_casing(&self, relative: &str) -> String {
+        if !cfg!(windows) {
+            return relative.to_string();
+        }
+        let mut directory = self.work_tree.clone();
+        let mut parts: Vec<String> = Vec::new();
+        let mut exists = true;
+        for part in relative.split('/') {
+            let mut actual = part.to_string();
+            if exists {
+                let found = std::fs::read_dir(&directory).ok().and_then(|entries| {
+                    let mut similar = None;
+                    for entry in entries.flatten() {
+                        let name = entry.file_name().to_string_lossy().into_owned();
+                        if name == part {
+                            return Some(name);
+                        }
+                        if name.to_lowercase() == part.to_lowercase() {
+                            similar = Some(name);
+                        }
+                    }
+                    similar
+                });
+                match found {
+                    Some(name) => actual = name,
+                    None => exists = false,
+                }
+            }
+            directory.push(&actual);
+            parts.push(actual);
+        }
+        parts.join("/")
+    }
+
+    fn relative_path_as_given(&self, path: &Path) -> Option<String> {
+        let same = |left: &std::path::Component, right: &std::path::Component| {
+            if cfg!(windows) {
+                left.as_os_str().to_string_lossy().to_lowercase()
+                    == right.as_os_str().to_string_lossy().to_lowercase()
+            } else {
+                left == right
+            }
+        };
+        let root: Vec<std::path::Component> = self.work_tree.components().collect();
+        let components: Vec<std::path::Component> = path.components().collect();
+        let inside = |components: &[std::path::Component]| -> Option<String> {
+            if components.len() <= root.len()
+                || !root
+                    .iter()
+                    .zip(components)
+                    .all(|(root, part)| same(root, part))
+            {
+                return None;
+            }
+            let parts: Vec<String> = components[root.len()..]
+                .iter()
+                .map(|component| match component {
+                    std::path::Component::Normal(part) => part.to_str().map(str::to_string),
+                    _ => None,
+                })
+                .collect::<Option<_>>()?;
+            Some(parts.join("/"))
+        };
+        inside(&components).or_else(|| {
+            let (_, relative) = path_in(path, &self.work_tree)?;
+            let parts: Vec<String> = relative
+                .components()
+                .map(|component| match component {
+                    std::path::Component::Normal(part) => part.to_str().map(str::to_string),
+                    _ => None,
+                })
+                .collect::<Option<_>>()?;
+            (!parts.is_empty()).then(|| parts.join("/"))
         })
     }
 
@@ -1334,70 +2029,13 @@ pub(crate) struct StoreLock<'a> {
 impl StoreLock<'_> {
     /// Stores each of `contents` as a blob, as it is: the ids, in order.
     pub(crate) fn write_blobs(&self, contents: &[&[u8]]) -> Result<Vec<String>> {
-        if contents.is_empty() {
-            return Ok(Vec::new());
-        }
-        let store = self.store;
-        let directory = store.store_dir.join("pending-blobs");
-        std::fs::create_dir_all(&directory)
-            .with_context(|| format!("creating {directory:?}"))?;
-        let mut paths = Vec::with_capacity(contents.len());
-        let mut list = Vec::new();
-        let result = (|| {
-            for (ix, bytes) in contents.iter().enumerate() {
-                let path = directory.join(ix.to_string());
-                std::fs::write(&path, bytes).with_context(|| format!("writing {path:?}"))?;
-                list.extend_from_slice(path.to_string_lossy().as_bytes());
-                list.push(b'\n');
-                paths.push(path);
-            }
-            store.run_with_input(
-                &store.index_path(),
-                &["hash-object", "-w", "--no-filters", "--stdin-paths"],
-                std::mem::take(&mut list),
-            )
-        })();
-        for path in &paths {
-            std::fs::remove_file(path).ok();
-        }
-        let output = result?;
-        let ids: Vec<String> = String::from_utf8_lossy(&output)
-            .lines()
-            .map(|line| line.trim().to_string())
-            .collect();
-        anyhow::ensure!(
-            ids.len() == contents.len(),
-            "git hash-object stored {} of {} blobs",
-            ids.len(),
-            contents.len()
-        );
-        Ok(ids)
+        self.store.write_blobs_locked(contents)
     }
 
     /// A tree of `(path, blob id)` entries, paths relative to the work tree
     /// with `/` separators.
     pub(crate) fn write_tree(&self, entries: &[(String, String)]) -> Result<TreeId> {
-        let store = self.store;
-        let index = store.store_dir.join("pending-index");
-        std::fs::remove_file(&index).ok();
-        let result = (|| {
-            run(store.command(&index).args(["read-tree", "--empty"]))?;
-            let mut input = Vec::new();
-            for (path, blob) in entries {
-                input.extend_from_slice(format!("100644 {blob}\t{path}").as_bytes());
-                input.push(0);
-            }
-            if !input.is_empty() {
-                store.run_with_input(&index, &["update-index", "-z", "--index-info"], input)?;
-            }
-            run(store.command(&index).arg("write-tree"))
-        })();
-        std::fs::remove_file(&index).ok();
-        let tree = String::from_utf8_lossy(&result?).trim().to_string();
-        with_state(&store.store_dir, |state| {
-            state.recent.insert(tree.clone());
-        });
-        Ok(tree)
+        self.store.write_tree_locked(entries)
     }
 
     /// Records the pending changes of the terminal `key`. The JSON's
@@ -1748,6 +2386,8 @@ fn trim_stores(storage_root: &Path, max_bytes: u64) {
     let mut stores: Vec<(PathBuf, u64, Option<SystemTime>)> = entries
         .flatten()
         .filter(|entry| entry.file_type().is_ok_and(|file_type| file_type.is_dir()))
+        // SOLO: the originals the agent hook keeps aren't a store.
+        .filter(|entry| entry.file_name() != "originals")
         .map(|entry| {
             let path = entry.path();
             let size =
@@ -1758,7 +2398,9 @@ fn trim_stores(storage_root: &Path, max_bytes: u64) {
             (path, size, used)
         })
         .collect();
-    let mut total: u64 = stores.iter().map(|(_, size, _)| size).sum();
+    // SOLO: what the agent hook keeps can't be emptied here, but counts.
+    let originals = directory_size(&storage_root.join("originals"));
+    let mut total: u64 = stores.iter().map(|(_, size, _)| size).sum::<u64>() + originals;
     if total <= max_bytes {
         return;
     }
@@ -2981,6 +3623,8 @@ mod tests {
             &files,
             &[],
             &Default::default(),
+            &[],
+            &[],
         )
         .unwrap();
         // Kept through a collection, and read back.
@@ -2993,6 +3637,116 @@ mod tests {
 
     /// SOLO: Recording many pending files, as quitting with many terminals
     /// does: how long it takes (G59).
+    /// A file that can't be read (locked by another program) fails the
+    /// snapshot as a whole: a tree without it would say it isn't there.
+    #[cfg(windows)]
+    #[test]
+    fn test_a_locked_file_fails_the_snapshot() {
+        use std::os::windows::fs::OpenOptionsExt;
+        let (_temp, repository, storage) = repository();
+        std::fs::write(repository.join("locked.txt"), "x\n").unwrap();
+        std::fs::write(repository.join("free.txt"), "y\n").unwrap();
+        let store = SnapshotStore::open(&repository, &storage).unwrap();
+        let lock = std::fs::OpenOptions::new()
+            .read(true)
+            .write(true)
+            .share_mode(0)
+            .open(repository.join("locked.txt"))
+            .unwrap();
+        let paths = vec!["locked.txt".to_string(), "free.txt".to_string()];
+        assert!(store.snapshot_files(paths.clone()).is_err());
+        drop(lock);
+        let (tree, _) = store.snapshot_files(paths).unwrap();
+        assert_eq!(store.tree_entries(&tree).unwrap().len(), 2);
+    }
+
+    /// What the hook kept of a file overrides what the tree already has of it,
+    /// not only fills in for a file the tree lacks.
+    #[test]
+    fn test_kept_files_override_the_tree() {
+        let (_temp, repository, storage) = repository();
+        std::fs::write(repository.join("a.txt"), "after the edit\n").unwrap();
+        let kept = repository.join("a.kept");
+        std::fs::write(&kept, "before the edit\n").unwrap();
+        let store = SnapshotStore::open(&repository, &storage).unwrap();
+        let (base, _) = store.snapshot_files(vec!["a.txt".to_string()]).unwrap();
+        let tree = store
+            .tree_with_originals(&base, &[("a.txt".to_string(), kept)])
+            .unwrap();
+        assert_eq!(
+            store.file_contents(&tree, "a.txt").unwrap(),
+            b"before the edit\n".to_vec()
+        );
+    }
+
+    /// Nothing is registered for a terminal that's gone: a turn of its that's
+    /// still ending would.
+    #[test]
+    fn test_nothing_is_tracked_for_a_terminal_that_is_gone() {
+        let (_temp, repository, storage) = repository();
+        let store = SnapshotStore::open(&repository, &storage).unwrap();
+        store.track(7, ["a.txt".to_string()]);
+        assert_eq!(store.tracked_of(7), vec!["a.txt".to_string()]);
+        store.forget_tracked(7);
+        store.track(7, ["late.txt".to_string()]);
+        store.set_tracked(7, ["late.txt".to_string()]);
+        assert!(store.tracked_of(7).is_empty());
+    }
+
+    /// A rollback to a tree recorded file by file whose files were forgotten
+    /// is refused, never compared with the whole folder.
+    #[test]
+    fn test_forgotten_rollback_paths_are_refused() {
+        let (_temp, repository, storage) = repository();
+        let store = SnapshotStore::open(&repository, &storage).unwrap();
+        let tree = store.snapshot().unwrap();
+        with_state(&store.store_dir, |state| {
+            state.remember_rollback_paths(tree.clone(), vec!["file.txt".to_string()], Vec::new());
+            // Too many others after it: it's forgotten.
+            for ix in 0..=MAX_ROLLBACK_PATHS {
+                state.remember_rollback_paths(format!("{ix:040}"), Vec::new(), Vec::new());
+            }
+        });
+        let error = store.snapshot_for_rollback(&tree).unwrap_err();
+        assert!(
+            error.downcast_ref::<RollbackForgotten>().is_some(),
+            "{error:#}"
+        );
+        // Nor can the rollback be undone: its undo tree is such a tree too.
+        let error = store.restore(&tree).unwrap_err();
+        assert!(
+            error.downcast_ref::<RollbackForgotten>().is_some(),
+            "{error:#}"
+        );
+        // A tree that was never recorded file by file is a whole snapshot.
+        assert!(store.snapshot_for_rollback(&"f".repeat(40)).is_ok());
+    }
+
+    /// Windows takes any casing of a path: the relative path is in the
+    /// casing the file has, which trees and pending changes are keyed by.
+    #[cfg(windows)]
+    #[test]
+    fn test_relative_path_has_the_casing_on_disk() {
+        let (_temp, repository, storage) = repository();
+        std::fs::create_dir_all(repository.join("Assets")).unwrap();
+        std::fs::write(repository.join("Assets").join("Main.rs"), "x\n").unwrap();
+        let store = SnapshotStore::open(&repository, &storage).unwrap();
+        assert_eq!(
+            store
+                .relative_path(&repository.join("ASSETS").join("MAIN.RS"))
+                .as_deref(),
+            Some("Assets/Main.rs")
+        );
+        // A file that isn't there (deleted) keeps the casing it was given
+        // below the directories that are.
+        assert_eq!(
+            store
+                .relative_path(&repository.join("ASSETS").join("Gone.rs"))
+                .as_deref(),
+            Some("Assets/Gone.rs")
+        );
+    }
+
     #[test]
     fn test_recording_many_pending_files_is_quick() {
         use super::super::pending::{self, PendingFile, Version};
@@ -3029,6 +3783,8 @@ mod tests {
                 &files,
                 &[],
                 &Default::default(),
+                &[],
+                &[],
             )
             .unwrap();
         }

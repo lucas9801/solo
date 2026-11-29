@@ -245,13 +245,24 @@ the agent's own commands changed. For an agent that doesn't report its edits,
 the turn is everything that changed in the folder, and the page says some of
 it may not be the agent's.
 
-When the folder can't be snapshotted (say, it isn't a git repository and has
-more than 20000 files), Solo notes the files in the project that change during
-the turn (only those in the agent's working directory and not ignored), and the
-tab still shows **"N files changed"**: it opens a list of the files, where a
-click opens one in the editor, and says why the turn has no diff or roll back.
-Then only changes in folders open in the project are seen, and files other
-programs change at the same time count too.
+When the folder is too big to snapshot (it isn't a git repository and has more
+than 20000 files, say an engine's source tree), Solo doesn't snapshot it, and
+doesn't count its files again until the next start. Instead, for Claude Code,
+a hook keeps each file as it is just before the agent first edits it (a file
+that isn't there yet is noted as new; rejecting it moves it to the recycle
+bin). Those files have pending changes, keep, reject, comments, sending to the
+agent and roll back like any other: what you accepted of a file is what it was
+before the agent's first edit since you last accepted it. Files over 50 MB
+aren't kept, and the hook never stops the agent's edit, whatever goes wrong.
+Files changed by a command, a script or a build, and files the hook couldn't
+keep, have no earlier version: they're listed on the page by name (with "No
+earlier version" at the right; a click opens one) with no keep or reject. Rolling
+back to before a turn only rolls back the files that were kept, and the
+confirmation lists the others apart. A folder that isn't a git repository and whose snapshot failed for another reason (it can't be read, say) is recorded file by file in the same way for that turn; a git repository whose snapshot failed, a drive or home folder (too broad) and a folder on a network share only list the files that changed, by name. Rolling back across turns that were recorded in different ways (some file by file, some snapshotted as a whole) is refused, with the reason on the page: roll those turns back one at a time. Known limit: if the agent edits a file that's already pending again right at the start of the next turn, or after a failed turn or an Esc interrupt, that edit may be counted as kept along with the earlier ones. Only Claude Code's hooks keep
+files, so the files other agents (Codex, say) change in such a folder also
+show on the page, by name only, with no diff, keep, reject or roll back: Solo
+notes the files that change during the turn (only those in the agent's working
+directory and not ignored; folders open in the project only).
 
 Solo doesn't open the files an agent changes while it works.
 

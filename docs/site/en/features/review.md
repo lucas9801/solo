@@ -35,6 +35,7 @@ Read code in the review as you would anywhere: go to definition, find references
 - Snapshots are stored in Solo's data folder. They don't change your branch, HEAD, index or stash, and don't write to the git object database.
 - Rejecting a hunk restores only that hunk; other changes in the same file stay.
 - Files ignored by `.gitignore` aren't snapshotted.
+- A folder that isn't a git repository and has more than 20000 files (an engine's source tree, say) isn't snapshotted at all. For Claude Code, Solo keeps each file as it was just before the agent first edits it, so pending changes, keep, reject, comments and roll back work for the files it edits. Files a command or a build changed are listed by name only, with "No earlier version" and no keep or reject, and a roll back leaves them alone. Other agents get that list for every file they change. A folder that isn't a git repository and whose snapshot failed for another reason (it can't be read, say) is recorded file by file in the same way for that turn; a git repository whose snapshot failed, a drive or home folder (too broad) and a folder on a network share only list the files that changed, by name. Rolling back across turns that were recorded in different ways (some file by file, some snapshotted as a whole) is refused, with the reason on the page: roll those turns back one at a time.
 
 ## Which agents
 

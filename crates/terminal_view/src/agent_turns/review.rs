@@ -38,10 +38,13 @@ use workspace::{
 };
 
 use super::diagnostics::{TurnDiagnostic, TurnDiagnostics};
-use super::pending::{self, PendingFile, Rejection, ReviewComment, Version, normalized_text};
+use super::pending::{
+    self, PendingFile, Rejection, ReviewComment, UnrecordedFile, Version, normalized_text,
+};
 use super::snapshot::{
-    ChangedFile, FileChange, MAX_UNTRACKED_FILE_BYTES, PartlyRestored, SnapshotStore, TreeId,
-    TreePin, WorkTreeChanged, changed_large_files, linked_ancestor,
+    ChangedFile, FileChange, MAX_UNTRACKED_FILE_BYTES, MixedRollback, PartlyRestored,
+    RollbackForgotten, SnapshotStore, TreeId, TreePin, WorkTreeChanged, changed_large_files,
+    linked_ancestor,
 };
 use super::{AgentTurn, AgentTurns, locked_files};
 use crate::TerminalView;
@@ -198,6 +201,12 @@ pub(crate) struct AgentTurnReview {
     files: Vec<ReviewFile>,
     /// Files not shown because they aren't text.
     skipped_files: usize,
+    /// SOLO: The files rolling back leaves alone because another terminal's
+    /// agent has them too (the confirmation lists them).
+    other_terminal_files: Vec<String>,
+    /// SOLO: Undoing the rollback was refused (the files it covered aren't
+    /// remembered): there's no button for it.
+    undo_refused: bool,
     /// SOLO: Large untracked files that changed, which no snapshot has: not
     /// shown, and not rolled back (G51).
     large_files: Vec<String>,
@@ -413,6 +422,8 @@ impl AgentTurnReview {
             focus_handle: cx.focus_handle(),
             files: Vec::new(),
             skipped_files: 0,
+            other_terminal_files: Vec::new(),
+            undo_refused: false,
             large_files: Vec::new(),
             mode: Mode::Pending,
             loading: false,
@@ -468,6 +479,9 @@ impl AgentTurnReview {
         self.mode = mode;
         self.status = None;
         self.show_history = false;
+        if matches!(self.mode, Mode::RolledBack { .. }) {
+            self.undo_refused = false;
+        }
         if reset {
             self.set_files(Vec::new(), 0, cx);
             self.shown = None;
@@ -546,15 +560,29 @@ impl AgentTurnReview {
         };
         self.loading = true;
         let project = self.project.clone();
+        // SOLO: in a folder too big to snapshot, rolling back goes to what
+        // each file was before the agent first edited it, in these turns.
+        let befores = AgentTurns::try_global(cx)
+            .map(|turns| {
+                turns
+                    .read(cx)
+                    .rollback_befores(self.terminal_id, number, turn.store.store_dir())
+            })
+            .unwrap_or_default();
         self.load_task = cx.spawn_in(window, async move |this, cx| {
             let store = turn.store.clone();
             let before = turn.before.clone();
             let loaded = cx
                 .background_spawn(async move {
+                    let before = if confirming && !befores.turns.is_empty() {
+                        store.rollback_tree(&befores)?
+                    } else {
+                        before
+                    };
                     // Rolling back discards everything since the turn started,
                     // not only what the turn changed.
                     let (after, changed, large_files) = if confirming {
-                        let (now, now_large) = store.snapshot_with_large_files()?;
+                        let (now, now_large) = store.snapshot_for_rollback(&before)?;
                         let changed = store.changed_files(&before, &now)?;
                         // SOLO: and the large files it can't restore (G51).
                         let large_files = changed_large_files(&turn.before_large, &now_large);
@@ -563,17 +591,24 @@ impl AgentTurnReview {
                         (turn.after.clone(), turn.changed.clone(), None)
                     };
                     let shown = confirming.then(|| after.clone());
+                    let left_alone = if confirming {
+                        store.rollback_left_alone(&before)
+                    } else {
+                        Vec::new()
+                    };
                     anyhow::Ok((
                         load_bases(&store, &before, &after, changed),
                         shown,
                         large_files,
+                        left_alone,
                     ))
                 })
                 .await;
             let (bases, mut skipped) = match loaded {
-                Ok((loaded, shown, large_files)) => {
+                Ok((loaded, shown, large_files, left_alone)) => {
                     this.update(cx, |this, _| {
                         this.confirmed_tree = shown;
+                        this.other_terminal_files = left_alone;
                         if let Some(large_files) = large_files {
                             this.large_files = large_files;
                         }
@@ -584,7 +619,7 @@ impl AgentTurnReview {
                 Err(error) => {
                     this.update(cx, |this, cx| {
                         this.loading = false;
-                        this.status = Some(format!("{error:#}").into());
+                        this.status = Some(refusal_message(&error));
                         cx.notify();
                     })
                     .ok();
@@ -1926,6 +1961,12 @@ impl AgentTurnReview {
         if self.filter != TurnFilter::All {
             return;
         }
+        if let Some(store_dir) = self.store_dir.clone() {
+            let terminal_id = self.terminal_id;
+            AgentTurns::global(cx).update(cx, |turns, cx| {
+                turns.clear_unrecorded(terminal_id, &store_dir, cx)
+            });
+        }
         let binary: Vec<String> = changes
             .files
             .iter()
@@ -1950,19 +1991,57 @@ impl AgentTurnReview {
         vec![editor::Anchor::Min..editor::Anchor::Max]
     }
 
+    /// SOLO: The confirmation page couldn't work out what rolling back would
+    /// discard (the turns can't be rolled back together, say): there's
+    /// nothing to confirm, only the reason in the status.
+    fn rollback_refused(&self) -> bool {
+        matches!(self.mode, Mode::ConfirmRollback(_))
+            && !self.loading
+            && self.confirmed_tree.is_none()
+    }
+
     fn confirm_rollback(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         let Mode::ConfirmRollback(number) = self.mode else {
             return;
         };
         let Some(turn) = self.turn(number, cx) else {
+            self.status = Some(tr("This turn is no longer available.", "这一轮已不可用。").into());
+            cx.notify();
             return;
         };
-        // SOLO: only what the page shows: not before it's loaded.
+        // SOLO: only what the page shows: not before it's loaded. Said, not
+        // silently ignored: the page has no list of changes to confirm when
+        // it couldn't work out what rolling back would do.
         let Some(shown) = self.confirmed_tree.clone() else {
+            if self.loading {
+                self.status = Some(
+                    tr(
+                        "Nothing was rolled back yet: the page is still working out what rolling back would discard.",
+                        "还没有回滚：页面还在计算回滚会丢弃哪些改动。",
+                    )
+                    .into(),
+                );
+            } else if self.status.is_none() {
+                self.status = Some(
+                    tr(
+                        "Nothing was rolled back: the page couldn't work out what rolling back would discard.",
+                        "没有回滚：页面无法确定回滚会丢弃哪些改动。",
+                    )
+                    .into(),
+                );
+            }
+            cx.notify();
             return;
         };
         let store = turn.store.clone();
-        let target = turn.before;
+        let first_before = turn.before;
+        let befores = AgentTurns::try_global(cx)
+            .map(|turns| {
+                turns
+                    .read(cx)
+                    .rollback_befores(self.terminal_id, number, store.store_dir())
+            })
+            .unwrap_or_default();
         // SOLO: what was pending, to put back if it's undone (G59).
         let previous = AgentTurns::try_global(cx).and_then(|turns| {
             turns
@@ -1975,7 +2054,14 @@ impl AgentTurnReview {
             let result = cx
                 .background_spawn({
                     let store = store.clone();
-                    async move { store.restore_if_unchanged(&target, &shown) }
+                    async move {
+                        let target = if befores.turns.is_empty() {
+                            first_before
+                        } else {
+                            store.rollback_tree(&befores)?
+                        };
+                        store.restore_if_unchanged(&target, &shown)
+                    }
                 })
                 .await;
             this.update_in(cx, |this, window, cx| match result {
@@ -2052,8 +2138,7 @@ impl AgentTurnReview {
                     );
                 }
                 Err(error) => {
-                    this.status =
-                        Some(format!("{}: {error:#}", tr("Rollback failed", "回滚失败")).into());
+                    this.status = Some(refusal_message(&error));
                     cx.notify();
                 }
             })
@@ -2106,6 +2191,9 @@ impl AgentTurnReview {
                                 "一部分文件已恢复，一部分没有。请关掉打开着这些文件的程序，再点一次“撤销回滚”。",
                             )
                         )
+                    } else if error.downcast_ref::<RollbackForgotten>().is_some() {
+                        this.undo_refused = true;
+                        refusal_undo_message()
                     } else {
                         format!("{}: {error:#}", tr("Undo failed", "撤销失败"))
                     };
@@ -2851,7 +2939,15 @@ impl AgentTurnReview {
                 }
                 Mode::ConfirmRollback(number) => {
                     let count = self.files.len() + self.skipped_files;
-                    let title = if is_chinese() {
+                    let refused = self.rollback_refused();
+                    let title = if refused {
+                        // SOLO: nothing to confirm: only why.
+                        if is_chinese() {
+                            format!("无法回滚到第 {number} 轮开始之前")
+                        } else {
+                            format!("Can't roll back to before turn {number}")
+                        }
+                    } else if is_chinese() {
                         format!("回滚到第 {number} 轮开始之前，将丢弃下面 {count} 个文件的改动")
                     } else {
                         format!(
@@ -2867,14 +2963,16 @@ impl AgentTurnReview {
                                 }),
                             ),
                         )
-                        .child(
-                            Button::new("confirm-rollback", tr("Roll Back", "回滚"))
-                                .style(ButtonStyle::Tinted(ui::TintColor::Error))
-                                .disabled(self.loading)
-                                .on_click(cx.listener(|this, _, window, cx| {
-                                    this.confirm_rollback(window, cx)
-                                })),
-                        )
+                        .when(!refused, |actions| {
+                            actions.child(
+                                Button::new("confirm-rollback", tr("Roll Back", "回滚"))
+                                    .style(ButtonStyle::Tinted(ui::TintColor::Error))
+                                    .disabled(self.loading)
+                                    .on_click(cx.listener(|this, _, window, cx| {
+                                        this.confirm_rollback(window, cx)
+                                    })),
+                            )
+                        })
                         .into_any_element();
                     (title, None, false, actions)
                 }
@@ -2897,12 +2995,14 @@ impl AgentTurnReview {
                     };
                     let actions = h_flex()
                         .gap_1()
-                        .child(
-                            Button::new("undo-rollback", tr("Undo Rollback", "撤销回滚"))
-                                .on_click(cx.listener(|this, _, window, cx| {
-                                    this.undo_rollback(window, cx)
-                                })),
-                        )
+                        .when(!self.undo_refused, |actions| {
+                            actions.child(
+                                Button::new("undo-rollback", tr("Undo Rollback", "撤销回滚"))
+                                    .on_click(cx.listener(|this, _, window, cx| {
+                                        this.undo_rollback(window, cx)
+                                    })),
+                            )
+                        })
                         .child(
                             Button::new("back-to-pending", tr("Back to Pending", "返回待审"))
                                 .on_click(cx.listener(|this, _, window, cx| {
@@ -3181,6 +3281,153 @@ impl AgentTurnReview {
                     .into_any_element()
             })
             .collect()
+    }
+
+    /// SOLO: The files the agent changed that nothing was kept of from
+    /// before the change (a folder too big to snapshot), by name: opening
+    /// one is all that can be done. When rolling back, they're the files it
+    /// leaves alone.
+    fn render_unrecorded_files(&self, cx: &mut Context<Self>) -> Option<AnyElement> {
+        let rolling_back = matches!(self.mode, Mode::ConfirmRollback(_));
+        if !(matches!(self.mode, Mode::Pending) || rolling_back)
+            || matches!(self.filter, TurnFilter::Turn(_))
+        {
+            return None;
+        }
+        // The folder shown: that of the turn rolled back, or of the pending
+        // changes page.
+        let store_dir = match self.mode {
+            Mode::ConfirmRollback(number) => self
+                .turn(number, cx)
+                .map(|turn| turn.store.store_dir().to_path_buf()),
+            _ => self.store_dir.clone(),
+        };
+        let turns = AgentTurns::try_global(cx)?.read(cx);
+        let changes = match &store_dir {
+            Some(store_dir) => turns.pending_changes_in(self.terminal_id, store_dir)?,
+            None => turns.pending_changes(self.terminal_id)?,
+        };
+        // Rolling back to before a turn leaves alone what turns from it on
+        // changed; what earlier turns did isn't part of it.
+        let files: Vec<&UnrecordedFile> = match self.mode {
+            Mode::ConfirmRollback(number) => changes
+                .unrecorded_history
+                .iter()
+                .filter(|file| file.turn >= number)
+                .collect(),
+            _ => changes.unrecorded.iter().collect(),
+        };
+        let note: SharedString = if rolling_back {
+            tr("Not rolled back", "不会回滚").into()
+        } else {
+            tr("No earlier version", "没有改动前的内容").into()
+        };
+        let mut entries: Vec<(String, FileChange, SharedString)> = files
+            .iter()
+            .map(|file| (file.path.clone(), file.change, note.clone()))
+            .collect();
+        if rolling_back {
+            let other: SharedString = tr(
+                "Not rolled back (another terminal changed it)",
+                "不会回滚（另一个终端改过它）",
+            )
+            .into();
+            for path in &self.other_terminal_files {
+                entries.push((path.clone(), FileChange::Modified, other.clone()));
+            }
+        }
+        if entries.is_empty() {
+            return None;
+        }
+        // Only the first rows are built: this is rendered every frame.
+        let (shown, more) = unrecorded_rows_shown(entries.len());
+        // At the cap of the list, there are more files than it has.
+        let capped = if rolling_back {
+            changes.unrecorded_history.len() >= super::MAX_UNRECORDED_HISTORY
+        } else {
+            changes.unrecorded.len() >= super::MAX_UNRECORDED
+        };
+        entries.truncate(shown);
+        let workspace = self.terminal_view.upgrade()?.read(cx).workspace.clone();
+        let colors = cx.theme().colors();
+        let more_row = (more > 0).then(|| {
+            let text = unrecorded_more_text(more, capped);
+            h_flex()
+                .w_full()
+                .h(rems_from_px(32_f32))
+                .flex_none()
+                .px_3()
+                .child(Label::new(text).size(LabelSize::XSmall).color(Color::Muted))
+                .into_any_element()
+        });
+        let rows: Vec<AnyElement> = entries
+            .iter()
+            .enumerate()
+            .map(|(ix, (path, change, note))| {
+                let (directory, name) = match path.rsplit_once('/') {
+                    Some((directory, name)) => (directory.to_string(), name.to_string()),
+                    None => (String::new(), path.clone()),
+                };
+                let abs_path = changes.store.abs_path(path);
+                let note = note.clone();
+                let openable = *change != FileChange::Deleted;
+                let workspace = workspace.clone();
+                h_flex()
+                    .id(("unrecorded-file", ix))
+                    .w_full()
+                    .h(rems_from_px(32_f32))
+                    .flex_none()
+                    .px_3()
+                    .gap_2()
+                    .border_b_1()
+                    .border_color(colors.border_variant)
+                    .bg(colors.editor_subheader_background)
+                    .when(openable, |row| {
+                        row.cursor_pointer()
+                            .hover(|style| style.bg(colors.element_hover))
+                            .on_click(move |_, window, cx| {
+                                workspace
+                                    .update(cx, |workspace, cx| {
+                                        workspace
+                                            .open_abs_path(
+                                                abs_path.clone(),
+                                                workspace::OpenOptions::default(),
+                                                window,
+                                                cx,
+                                            )
+                                            .detach_and_log_err(cx);
+                                    })
+                                    .ok();
+                            })
+                    })
+                    .child(
+                        Icon::new(IconName::File)
+                            .size(IconSize::Small)
+                            .color(Color::Muted),
+                    )
+                    .child(Label::new(name).size(LabelSize::Small))
+                    .child(
+                        Label::new(directory)
+                            .size(LabelSize::XSmall)
+                            .color(Color::Muted)
+                            .truncate(),
+                    )
+                    .child(div().flex_1())
+                    .child(Label::new(note).size(LabelSize::XSmall).color(Color::Muted))
+                    .into_any_element()
+            })
+            .collect();
+        Some(
+            v_flex()
+                .id("unrecorded-files")
+                .w_full()
+                .flex_none()
+                .max_h(rems_from_px(160_f32))
+                .overflow_y_scroll()
+                .children(rows)
+                .children(more_row)
+                .into_any_element(),
+        )
     }
 
     fn render_history(&self, cx: &mut Context<Self>) -> Vec<AnyElement> {
@@ -3498,6 +3745,66 @@ fn diagnostics_message(diagnostics: &[TurnDiagnostic], directory: &std::path::Pa
 
 /// The text files among `changed`, with their contents before `before` and
 /// in `after`; and how many weren't text.
+/// SOLO: Why a rollback can't be undone anymore.
+fn refusal_undo_message() -> String {
+    tr(
+        "The rollback can no longer be undone: Solo no longer remembers which files it covered (too many rollbacks were opened since). Nothing was changed.",
+        "无法再撤销这次回滚：Solo 已不记得它涉及哪些文件（之后打开过太多次回滚）。没有改动任何文件。",
+    )
+    .to_string()
+}
+
+/// SOLO: The line after the rows of files listed by name, for the rest.
+fn unrecorded_more_text(more: usize, capped: bool) -> String {
+    match (is_chinese(), capped) {
+        (true, false) => format!("另外还有 {more} 个文件"),
+        (true, true) => format!("另外至少还有 {more} 个文件（列表有上限）"),
+        (false, false) => format!("and {more} more files"),
+        (false, true) => format!("and at least {more} more files (the list is capped)"),
+    }
+}
+
+/// SOLO: How many rows of files listed by name the page builds.
+const MAX_UNRECORDED_ROWS: usize = 200;
+
+/// The rows built of `total` files, and how many more there are.
+fn unrecorded_rows_shown(total: usize) -> (usize, usize) {
+    let shown = total.min(MAX_UNRECORDED_ROWS);
+    (shown, total - shown)
+}
+
+/// SOLO: Why nothing was rolled back, for the page: in the UI's language.
+fn refusal_message(error: &anyhow::Error) -> SharedString {
+    if error.downcast_ref::<MixedRollback>().is_some() {
+        tr(
+            "Nothing was rolled back: these turns were recorded in different ways (the folder was too big to snapshot for some), so they can't be rolled back together. Roll back the turns one at a time.",
+            "没有回滚：这些轮的记录方式不同（有的轮文件夹太大无法整体快照），不能一起回滚。请逐轮回滚。",
+        )
+        .into()
+    } else if error.downcast_ref::<RollbackForgotten>().is_some() {
+        tr(
+            "Nothing was rolled back: Solo no longer remembers which files this rollback covers (too many rollbacks were opened). Close this page and open the turn again.",
+            "没有回滚：Solo 已不记得这次回滚涉及哪些文件（打开过太多次回滚）。请关掉这个页面，重新打开这一轮。",
+        )
+        .into()
+    } else if error.downcast_ref::<WorkTreeChanged>().is_some() {
+        tr(
+            "Files changed since this page was shown, so nothing was rolled back. Check the changes below and confirm again.",
+            "这个页面显示之后又有文件改动，所以没有回滚。请检查下面的改动后再确认。",
+        )
+        .into()
+    } else {
+        format!(
+            "{}: {error:#}",
+            tr(
+                "Nothing was rolled back. Rollback failed",
+                "没有回滚。回滚失败"
+            )
+        )
+        .into()
+    }
+}
+
 fn load_bases(
     store: &SnapshotStore,
     before: &str,
@@ -3918,6 +4225,8 @@ impl Render for AgentTurnReview {
         let empty = self.multibuffer.read(cx).is_empty();
         let locked = self.render_locked_files(cx);
         let any_locked = !locked.is_empty();
+        let unrecorded = self.render_unrecorded_files(cx);
+        let any_unrecorded = unrecorded.is_some();
         v_flex()
             .size_full()
             .track_focus(&self.focus_handle)
@@ -3925,10 +4234,14 @@ impl Render for AgentTurnReview {
             .child(self.render_header(cx))
             .children(self.render_diagnostics(cx))
             .children(locked)
+            .children(unrecorded)
             .child(if empty {
                 let message = if self.loading {
                     tr("Loading…", "正在加载…")
-                } else if matches!(self.mode, Mode::RolledBack { .. }) {
+                } else if matches!(self.mode, Mode::RolledBack { .. })
+                    || any_unrecorded
+                    || self.rollback_refused()
+                {
                     ""
                 } else if any_locked {
                     tr(
@@ -5387,6 +5700,77 @@ mod tests {
         assert_eq!(
             test.fs.load(&test.repository.join("a.txt")).await.unwrap(),
             ten_lines(&[(2, "TWO")])
+        );
+    }
+
+    /// SOLO: Undoing a rollback whose files aren't remembered says that it
+    /// can't be done, in the UI's language.
+    #[test]
+    fn test_the_undo_refusal_says_it_cant_be_done() {
+        assert!(refusal_undo_message().contains("can no longer be undone"));
+    }
+
+    /// SOLO: The files listed by name are built a screenful at a time, with
+    /// a line for the rest.
+    #[test]
+    fn test_the_more_line_says_when_the_list_is_capped() {
+        assert_eq!(unrecorded_more_text(7, false), "and 7 more files");
+        assert!(unrecorded_more_text(7, true).starts_with("and at least 7 more files"));
+    }
+
+    /// SOLO: As above.
+    #[test]
+    fn test_unrecorded_rows_are_capped() {
+        assert_eq!(unrecorded_rows_shown(3), (3, 0));
+        assert_eq!(
+            unrecorded_rows_shown(5000),
+            (MAX_UNRECORDED_ROWS, 5000 - MAX_UNRECORDED_ROWS)
+        );
+    }
+
+    /// SOLO: A rollback that's refused says why on the page, and the button
+    /// doesn't just do nothing: turns recorded in different ways can't be
+    /// rolled back together.
+    #[gpui::test]
+    async fn test_a_refused_rollback_says_why(cx: &mut TestAppContext) {
+        let mut test = mirrored(cx, &[("a.txt", "before\n")]).await;
+        test.start_turn();
+        test.write("a.txt", "one\n").await;
+        test.end_turn();
+        test.start_turn();
+        test.write("a.txt", "two\n").await;
+        test.end_turn();
+        let terminal_id = test.terminal_view.entity_id();
+        // The first turn was recorded file by file, the second as a whole.
+        test.turns.update(test.cx, |turns, _| {
+            let terminal = turns.terminals.get_mut(&terminal_id).unwrap();
+            terminal.turns.front_mut().unwrap().recorded = true;
+        });
+        let review = test.open_review();
+        review.update_in(test.cx, |review, window, cx| {
+            review.set_mode(Mode::ConfirmRollback(1), window, cx)
+        });
+        test.cx.run_until_parked();
+        let expected = "Nothing was rolled back: these turns were recorded in different ways";
+        review.read_with(test.cx, |review, _| {
+            let status = review.status.clone().unwrap_or_default();
+            assert!(status.starts_with(expected), "{status}");
+            assert!(review.confirmed_tree.is_none());
+        });
+        review.read_with(test.cx, |review, _| assert!(review.rollback_refused()));
+        // Confirming says it again, and changes nothing on disk.
+        review.update_in(test.cx, |review, window, cx| {
+            review.status = None;
+            review.confirm_rollback(window, cx)
+        });
+        test.cx.run_until_parked();
+        review.read_with(test.cx, |review, _| {
+            let status = review.status.clone().unwrap_or_default();
+            assert!(status.starts_with("Nothing was rolled back"), "{status}");
+        });
+        assert_eq!(
+            std::fs::read_to_string(test.repository.join("a.txt")).unwrap(),
+            "two\n"
         );
     }
 
