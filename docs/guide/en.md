@@ -424,6 +424,30 @@ without it, the tab says so and offers the download).
   is already open is switched to rather than opened again. The editor
   pane's **+** menu (**New Web Page**) and the command palette's
   **browser: open browser** open an empty tab.
+- **Dev server preview**: when a development server starts in a terminal (the
+  terminal printed a local address such as `Local: http://localhost:5173/` or
+  `listening on :3000`, and a program under that terminal's shell listens on
+  the port), a **localhost:5173 Preview** button shows at the right of the
+  directory line above the input. It opens the page in Solo (with the scheme
+  and base path the server printed, `https://` and Vite's `base` included), or
+  switches to the tab that already shows that server (same scheme, host and
+  port, also after the page went to another path). With several servers in one terminal the latest shows and the arrow
+  beside it picks another. The button goes when nothing listens on the port
+  any more. Settings > Browser > **When a Dev Server Starts**: show the
+  button (default), open the page automatically (without taking the focus),
+  or do nothing. "Open automatically" opens a server's page once per terminal
+  (not again after a restart of the server), not in a terminal connected
+  again after Solo restarted, and, when the window you work in isn't the
+  terminal's, leaves the button. Ports of debuggers (9229, 9222) and of
+  servers that don't answer HTTP (gRPC) don't count. Where the button
+  doesn't show, which also holds for servers an agent starts there: the
+  button sits in the input editor's line, so it's missing while a full screen
+  program runs in the terminal, when the input editor is turned off, when the
+  shell isn't integrated with Solo, and in terminals that run a task. A
+  server must print its address in the terminal: Claude Code's background
+  commands (`run_in_background`) keep their output out of the terminal. A
+  server running inside WSL, Docker or http.sys isn't found, as its listening
+  process isn't under the terminal's shell.
 - **Toolbar**: back, forward, reload (right-click: reload without the cache),
   the address (`5173` and `localhost:5173` both mean
   `http://localhost:5173/`; only http, https and local HTML and PDF files open), the

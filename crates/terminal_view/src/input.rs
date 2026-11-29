@@ -187,6 +187,8 @@ pub struct TerminalInput {
     /// rather than ending the history walk like edits by the user.
     replaced_text: Option<String>,
     git_branch: Option<(PathBuf, Option<String>)>,
+    /// SOLO: the dev server picked from the preview button's menu.
+    preview_choice: Option<u16>,
     /// SOLO: reads the git branch off the UI thread (R3 M11).
     _git_branch_read: Task<()>,
     /// A command being generated from a `#` request.
@@ -280,6 +282,7 @@ impl TerminalInput {
             show_auto_menu_hint: false,
             replaced_text: None,
             git_branch: None,
+            preview_choice: None,
             _git_branch_read: Task::ready(()),
             generating: None,
             generation_cancel: None,
@@ -295,6 +298,11 @@ impl TerminalInput {
             _complete: Task::ready(()),
             _subscriptions: subscriptions,
         }
+    }
+
+    pub(crate) fn choose_preview(&mut self, port: u16, cx: &mut Context<Self>) {
+        self.preview_choice = Some(port);
+        cx.notify();
     }
 
     pub fn editor(&self) -> &Entity<Editor> {
@@ -1274,6 +1282,13 @@ impl Render for TerminalInput {
             .git_branch
             .as_ref()
             .and_then(|(_, branch)| branch.clone());
+        let input_entity = cx.entity();
+        let preview = crate::dev_server_preview::render_preview_button(
+            &input_entity,
+            self.terminal.read(cx),
+            self.preview_choice,
+            cx,
+        );
 
         let voice_element = self.render_voice_input(running, cx);
         let colors = cx.theme().colors();
@@ -1423,8 +1438,12 @@ impl Render for TerminalInput {
                                 .truncate(),
                         )
                     })
+                    .when(!running || preview.is_some(), |this| {
+                        this.child(div().flex_1())
+                    })
+                    .children(preview)
                     .when(!running, |this| {
-                        this.child(div().flex_1()).child(
+                        this.child(
                             h_flex()
                                 .gap_0p5()
                                 .child(
@@ -2984,5 +3003,237 @@ mod tests {
         assert_eq!(request.context.len(), 1);
         assert_eq!(request.context[0].command.trim(), "git status");
         assert!(request.context[0].output.contains("On branch main"));
+    }
+
+    /// A terminal in the workspace whose "shell" is this test process, a
+    /// server listening in it, and the `OpenUrl` actions the workspace gets.
+    struct DevServerTest {
+        terminal: Entity<Terminal>,
+        view: Entity<TerminalView>,
+        listener: std::net::TcpListener,
+        window: gpui::WindowHandle<workspace::MultiWorkspace>,
+        opened: Rc<RefCell<Vec<solo_actions::browser::OpenUrl>>>,
+    }
+
+    async fn dev_server_test(cx: &mut TestAppContext, focus: bool) -> DevServerTest {
+        let (project, workspace, window) = crate::tests::init_test_with_window(cx).await;
+        let (_pane, terminal, view) =
+            crate::tests::add_display_only_terminal(&project, window, focus, false, cx);
+        terminal.update(cx, |terminal, _| {
+            terminal.set_shell_nonce("test-nonce");
+            terminal.set_dev_server_pid_for_test(std::process::id());
+        });
+        let opened = Rc::new(RefCell::new(Vec::new()));
+        workspace.update(cx, |workspace, _| {
+            let opened = opened.clone();
+            workspace.register_action(move |_, action: &solo_actions::browser::OpenUrl, _, _| {
+                opened.borrow_mut().push(action.clone());
+            });
+        });
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        DevServerTest {
+            terminal,
+            view,
+            listener,
+            window,
+            opened,
+        }
+    }
+
+    fn port_of(listener: &std::net::TcpListener) -> u16 {
+        listener.local_addr().unwrap().port()
+    }
+
+    fn print_address(terminal: &Entity<Terminal>, address: &str, cx: &mut VisualTestContext) {
+        write(
+            terminal,
+            format!("  \x1b[32m➜\x1b[0m  Local:   {address}\r\n").as_bytes(),
+            cx,
+        );
+        wait_for_ports(cx);
+    }
+
+    fn wait_for_ports(cx: &mut VisualTestContext) {
+        for _ in 0..6 {
+            cx.executor().advance_clock(Duration::from_secs(2));
+            draw(cx);
+        }
+    }
+
+    /// Where the preview button was drawn.
+    fn preview_button(cx: &mut VisualTestContext) -> Option<gpui::Bounds<gpui::Pixels>> {
+        cx.debug_bounds("dev-server-preview")
+    }
+
+    fn set_dev_server_preview(mode: settings::BrowserDevServerPreview, cx: &mut VisualTestContext) {
+        use gpui::UpdateGlobal as _;
+        cx.update(|_, cx| {
+            settings::SettingsStore::update_global(cx, |store, cx| {
+                store.update_user_settings(cx, |settings| {
+                    settings.browser.get_or_insert_default().dev_server_preview = Some(mode);
+                });
+            })
+        });
+    }
+
+    /// With no setting changed: the button is drawn while the server the
+    /// terminal printed the address of listens, and goes when it stops.
+    #[gpui::test]
+    async fn test_preview_button_follows_the_dev_server(cx: &mut TestAppContext) {
+        let test = dev_server_test(cx, true).await;
+        let cx = &mut VisualTestContext::from_window(test.window.into(), cx);
+        write(&test.terminal, SHELL_PROMPT, cx);
+        draw(cx);
+        assert!(preview_button(cx).is_none());
+
+        print_address(&test.terminal, &format!("http://localhost:{}/", port_of(&test.listener)), cx);
+        assert!(preview_button(cx).is_some());
+        // The default is a button, not opening the page by itself.
+        assert!(test.opened.borrow().is_empty());
+
+        drop(test.listener);
+        wait_for_ports(cx);
+        assert!(preview_button(cx).is_none());
+    }
+
+    /// While the command that started the server runs, the input shows what
+    /// runs, and the button is still on the directory line.
+    #[gpui::test]
+    async fn test_preview_button_shows_while_the_command_runs(cx: &mut TestAppContext) {
+        let test = dev_server_test(cx, true).await;
+        let cx = &mut VisualTestContext::from_window(test.window.into(), cx);
+        write(&test.terminal, SHELL_PROMPT, cx);
+        write(
+            &test.terminal,
+            b"npm run dev\r\n\x1b]633;E;npm run dev;test-nonce\x07\x1b]133;C\x07",
+            cx,
+        );
+        assert!(test.terminal.read_with(cx, |terminal, _| {
+            terminal
+                .shell_integration()
+                .blocks()
+                .last()
+                .is_some_and(|block| block.is_running())
+        }));
+        print_address(&test.terminal, &format!("http://localhost:{}/", port_of(&test.listener)), cx);
+        let button = preview_button(cx).expect("the button is drawn while the command runs");
+        assert!(button.size.width > gpui::px(0.));
+    }
+
+    #[gpui::test]
+    async fn test_clicking_the_preview_button_opens_the_page_in_solo(cx: &mut TestAppContext) {
+        let test = dev_server_test(cx, true).await;
+        let app = cx.clone();
+        let cx = &mut VisualTestContext::from_window(test.window.into(), cx);
+        write(&test.terminal, SHELL_PROMPT, cx);
+        let port = port_of(&test.listener);
+        print_address(&test.terminal, &format!("http://localhost:{port}/my-app/"), cx);
+        let button = preview_button(cx).expect("the button is drawn");
+        cx.simulate_click(button.center(), gpui::Modifiers::none());
+        cx.run_until_parked();
+
+        let opened = test.opened.borrow();
+        assert_eq!(opened.len(), 1);
+        assert_eq!(opened[0].url, format!("http://localhost:{port}/my-app/"));
+        assert_eq!(opened[0].in_solo, Some(true));
+        assert!(opened[0].reuse_origin);
+        assert!(!opened[0].in_background);
+        // Not through the system's browser.
+        assert_eq!(app.opened_url(), None);
+    }
+
+    /// The arrow beside the button is there only when the terminal has more
+    /// than one server.
+    #[gpui::test]
+    async fn test_preview_menu_arrow_needs_several_servers(cx: &mut TestAppContext) {
+        let test = dev_server_test(cx, true).await;
+        let cx = &mut VisualTestContext::from_window(test.window.into(), cx);
+        write(&test.terminal, SHELL_PROMPT, cx);
+        let second = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        print_address(&test.terminal, &format!("http://localhost:{}/", port_of(&test.listener)), cx);
+        assert!(cx.debug_bounds("dev-server-preview-more").is_none());
+        print_address(&test.terminal, &format!("http://localhost:{}/", port_of(&second)), cx);
+        assert!(preview_button(cx).is_some());
+        assert!(cx.debug_bounds("dev-server-preview-more").is_some());
+    }
+
+    /// The address is printed, but nothing listens on the port.
+    #[gpui::test]
+    async fn test_preview_button_needs_a_listening_port(cx: &mut TestAppContext) {
+        let test = dev_server_test(cx, true).await;
+        let cx = &mut VisualTestContext::from_window(test.window.into(), cx);
+        write(&test.terminal, SHELL_PROMPT, cx);
+        // Nothing listens on the TCP port multiplexer.
+        print_address(&test.terminal, "http://localhost:1/", cx);
+        assert!(preview_button(cx).is_none());
+    }
+
+    #[gpui::test]
+    async fn test_preview_setting_off_shows_nothing(cx: &mut TestAppContext) {
+        let test = dev_server_test(cx, true).await;
+        let cx = &mut VisualTestContext::from_window(test.window.into(), cx);
+        write(&test.terminal, SHELL_PROMPT, cx);
+        set_dev_server_preview(settings::BrowserDevServerPreview::Off, cx);
+        print_address(&test.terminal, &format!("http://localhost:{}/", port_of(&test.listener)), cx);
+        assert!(preview_button(cx).is_none());
+        assert!(test.opened.borrow().is_empty());
+    }
+
+    /// With "open automatically" the page opens in Solo, without moving
+    /// focus, once for the server of a terminal whatever restarts it.
+    #[gpui::test]
+    async fn test_preview_setting_auto_open_opens_the_page_once(cx: &mut TestAppContext) {
+        let test = dev_server_test(cx, true).await;
+        let app = cx.clone();
+        let cx = &mut VisualTestContext::from_window(test.window.into(), cx);
+        write(&test.terminal, SHELL_PROMPT, cx);
+        set_dev_server_preview(settings::BrowserDevServerPreview::AutoOpen, cx);
+        let port = port_of(&test.listener);
+        let address = format!("http://localhost:{port}/");
+        print_address(&test.terminal, &address, cx);
+        {
+            let opened = test.opened.borrow();
+            assert_eq!(opened.len(), 1);
+            assert_eq!(opened[0].url, address);
+            assert_eq!(opened[0].in_solo, Some(true));
+            assert!(opened[0].in_background);
+        }
+        assert_eq!(app.opened_url(), None);
+        // Opened: no button needed.
+        assert!(preview_button(cx).is_none());
+
+        // The server stops and starts again on the same port, printing the
+        // address again.
+        drop(test.listener);
+        wait_for_ports(cx);
+        let mut restarted = None;
+        for _ in 0..20 {
+            match std::net::TcpListener::bind(("127.0.0.1", port)) {
+                Ok(listener) => {
+                    restarted = Some(listener);
+                    break;
+                }
+                Err(_) => std::thread::sleep(Duration::from_millis(100)),
+            }
+        }
+        let _restarted = restarted.expect("the port is free again");
+        print_address(&test.terminal, &address, cx);
+        assert_eq!(test.opened.borrow().len(), 1);
+    }
+
+    /// Where the page can't be opened (the focus isn't in the terminal's
+    /// workspace), the button stays.
+    #[gpui::test]
+    async fn test_auto_open_falls_back_to_the_button_without_focus(cx: &mut TestAppContext) {
+        let test = dev_server_test(cx, false).await;
+        let cx = &mut VisualTestContext::from_window(test.window.into(), cx);
+        write(&test.terminal, SHELL_PROMPT, cx);
+        // The terminal's workspace isn't the one the user works in.
+        test.view
+            .update(cx, |view, _| view.workspace = gpui::WeakEntity::new_invalid());
+        set_dev_server_preview(settings::BrowserDevServerPreview::AutoOpen, cx);
+        print_address(&test.terminal, &format!("http://localhost:{}/", port_of(&test.listener)), cx);
+        assert!(test.opened.borrow().is_empty());
+        assert!(preview_button(cx).is_some());
     }
 }

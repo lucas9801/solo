@@ -88,7 +88,7 @@ agent 写的计划和设计文档在预览里打开，选中文字写批注，�
 
 ### 内置浏览器
 
-本机地址（localhost 等）的链接在 Solo 里打开，开发时不用切窗口。在网页上点选元素、写批注，一次发给 agent，带上选择器、HTML、样式和截图。打开设置后，Solo 终端里启动的 agent 还能在这个浏览器里打开网页、点击、填表、截图，你看着它操作。[详细 →](docs/site/zh/features/browser.md)
+本机地址（localhost 等）的链接在 Solo 里打开，开发时不用切窗口；终端里起了开发服务器，目录旁边会出现“预览”按钮。在网页上点选元素、写批注，一次发给 agent，带上选择器、HTML、样式和截图。打开设置后，Solo 终端里启动的 agent 还能在这个浏览器里打开网页、点击、填表、截图，你看着它操作。[详细 →](docs/site/zh/features/browser.md)
 
 ![内置浏览器：左边 OpenCode 在改待办页，右边 Solo 的浏览器打开本地服务器上的这个页面，工具栏上有地址栏、视口和"选取"](docs/media/zh/browser.png)
 

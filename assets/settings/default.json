@@ -127,6 +127,10 @@
     // terminals). Any program on this computer that finds the port controls the whole browser,
     // signed-in pages included. Takes effect after a restart.
     "allow_agent_control": false,
+    // What to do when a development server starts in a terminal (it printed a
+    // local address and a program in the terminal listens on it):
+    // "button" (show a preview button), "auto_open" or "off".
+    "dev_server_preview": "button",
   },
   // Image viewer settings
   "image_viewer": {

@@ -9522,7 +9522,7 @@ fn without_threads_sidebar(
 
 /// SOLO: Solo's built-in browser.
 fn browser_page() -> SettingsPage {
-    fn browser_section() -> [SettingsPageItem; 7] {
+    fn browser_section() -> [SettingsPageItem; 8] {
         [
             SettingsPageItem::SectionHeader("Browser"),
             SettingsPageItem::SettingItem(SettingItem {
@@ -9628,6 +9628,32 @@ fn browser_page() -> SettingsPage {
                 on_click: Arc::new(|_, _, cx| {
                     cx.dispatch_action(&solo_actions::browser::ClearBrowsingHistory);
                 }),
+                files: USER,
+            }),
+            SettingsPageItem::SettingItem(SettingItem {
+                title: "When a Dev Server Starts",
+                description: "A program in a terminal prints a local address and listens on it, such as npm run dev.",
+                field: Box::new(SettingField {
+                    organization_override: None,
+                    json_path: Some("browser.dev_server_preview"),
+                    pick: |settings_content| {
+                        settings_content
+                            .browser
+                            .as_ref()?
+                            .dev_server_preview
+                            .as_ref()
+                    },
+                    write: |settings_content, value, _| {
+                        settings_content
+                            .browser
+                            .get_or_insert_default()
+                            .dev_server_preview = value;
+                    },
+                }),
+                metadata: Some(Box::new(SettingsFieldMetadata {
+                    should_do_titlecase: Some(false),
+                    ..Default::default()
+                })),
                 files: USER,
             }),
         ]

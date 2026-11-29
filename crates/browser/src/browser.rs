@@ -161,6 +161,7 @@ pub fn open_url(
                 workspace,
                 weak,
                 action.url.clone(),
+                action.reuse_origin,
                 !action.in_background,
                 window,
                 cx,
@@ -207,13 +208,15 @@ fn show_page(
     workspace: &mut Workspace,
     weak: WeakEntity<Workspace>,
     url: String,
+    reuse_origin: bool,
     focus: bool,
     window: &mut Window,
     cx: &mut Context<Workspace>,
 ) {
-    let existing = workspace
-        .items_of_type::<BrowserView>(cx)
-        .find(|view| address::same_page(view.read(cx).url(), &url));
+    let existing = workspace.items_of_type::<BrowserView>(cx).find(|view| {
+        let open = view.read(cx).url();
+        address::same_page(open, &url) || (reuse_origin && address::same_origin(open, &url))
+    });
     if let Some(existing) = existing {
         workspace.activate_item(&existing, true, focus, window, cx);
         return;
@@ -541,5 +544,57 @@ mod tests {
         ));
         assert!(!remote_port_notice_needed("file:///C:/a.html", true, false));
         assert!(!remote_port_notice_needed("not a url", true, false));
+    }
+
+    /// A dev server's preview goes back to the tab of its origin, also after
+    /// the page moved on, but a plain link only to the very same page.
+    #[gpui::test]
+    async fn test_preview_switches_to_the_tab_of_the_same_origin(cx: &mut TestAppContext) {
+        init_test(cx);
+        let fs = fs::FakeFs::new(cx.executor());
+        let project = Project::test(fs, [], cx).await;
+        let (multi_workspace, cx) = cx.add_window_view(|window, cx| {
+            workspace::MultiWorkspace::test_new(project.clone(), window, cx)
+        });
+        let workspace = multi_workspace.read_with(cx, |multi, _| multi.workspace().clone());
+        let open = |url: &str, reuse_origin: bool, cx: &mut VisualTestContext| {
+            let action = OpenUrl {
+                url: url.to_string(),
+                in_solo: Some(true),
+                reuse_origin,
+                ..Default::default()
+            };
+            workspace.update_in(cx, |workspace, window, cx| {
+                open_url(workspace, &action, window, cx)
+            });
+            cx.run_until_parked();
+        };
+        let tabs = |cx: &mut VisualTestContext| {
+            workspace.update(cx, |workspace, cx| {
+                workspace.items_of_type::<BrowserView>(cx).count()
+            })
+        };
+
+        open("http://localhost:5173/base/", true, cx);
+        assert_eq!(tabs(cx), 1);
+        let view = workspace.update(cx, |workspace, cx| {
+            workspace.items_of_type::<BrowserView>(cx).next().unwrap()
+        });
+        view.update_in(cx, |view, window, cx| {
+            view.navigate("http://localhost:5173/base/dashboard".to_string(), window, cx)
+        });
+        cx.run_until_parked();
+
+        // The page moved on; the preview still finds the tab.
+        open("http://127.0.0.1:5173/base/", true, cx);
+        assert_eq!(tabs(cx), 1);
+        // A link to another path of it opens its own tab.
+        open("http://localhost:5173/other", false, cx);
+        assert_eq!(tabs(cx), 2);
+        // Another scheme or port is another server.
+        open("https://localhost:5173/base/", true, cx);
+        assert_eq!(tabs(cx), 3);
+        open("http://localhost:5174/", true, cx);
+        assert_eq!(tabs(cx), 4);
     }
 }

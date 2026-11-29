@@ -650,6 +650,7 @@ fn init_renderers(cx: &mut App) {
         .add_basic_renderer::<settings::ImageFileSizeUnit>(render_dropdown)
         .add_basic_renderer::<settings::BrowserOpenLinks>(render_dropdown)
         .add_basic_renderer::<settings::BrowserAgentExternalSites>(render_dropdown)
+        .add_basic_renderer::<settings::BrowserDevServerPreview>(render_dropdown)
         .add_basic_renderer::<settings::StatusStyle>(render_dropdown)
         .add_basic_renderer::<settings::GitPanelClickBehavior>(render_dropdown)
         .add_basic_renderer::<settings::GitPanelSortBy>(render_dropdown)
