@@ -528,6 +528,7 @@ mod view {
             let resolution = resolve_path_like_target(
                 &workspace,
                 &target,
+                self.session_files(target.working_directory.as_deref(), cx),
                 LinkPurpose::Click,
                 cx,
                 #[cfg(test)]
@@ -1256,6 +1257,7 @@ mod view_tests {
             working_directory: Some(path!("/Engine").into()),
             context_paths: Vec::new(),
             position_files: Vec::new(),
+            position_symbol: None,
         }
     }
 

@@ -1,9 +1,10 @@
 use super::{HoverTarget, HoveredWord, TerminalView};
+use crate::session_files::MAX_EXISTING_FILES;
 use anyhow::Result;
 use editor::items::open_resolved_target;
 use gpui::{App, AppContext as _, AsyncApp, Context, Entity, Task, TaskExt, WeakEntity, Window};
 use project::Project;
-use std::{path::PathBuf, time::Duration};
+use std::{io::BufRead as _, path::PathBuf, time::Duration};
 use terminal::PathLikeTarget;
 #[cfg(not(test))]
 use workspace::path_link::resolve_link_near;
@@ -18,11 +19,12 @@ pub(super) fn hover_path_like_target(
     workspace: &WeakEntity<Workspace>,
     hovered_word: HoveredWord,
     path_like_target: &PathLikeTarget,
+    session_files: Vec<PathBuf>,
     cx: &mut Context<TerminalView>,
 ) -> Task<()> {
     #[cfg(not(test))]
     {
-        possible_hover_target(workspace, hovered_word, path_like_target, cx)
+        possible_hover_target(workspace, hovered_word, path_like_target, session_files, cx)
     }
     #[cfg(test)]
     {
@@ -30,6 +32,7 @@ pub(super) fn hover_path_like_target(
             workspace,
             hovered_word,
             path_like_target,
+            session_files,
             cx,
             BackgroundPathChecks::LocalFileSystem,
         )
@@ -40,6 +43,7 @@ fn possible_hover_target(
     workspace: &WeakEntity<Workspace>,
     hovered_word: HoveredWord,
     path_like_target: &PathLikeTarget,
+    session_files: Vec<PathBuf>,
     cx: &mut Context<TerminalView>,
     #[cfg(test)] background_path_checks: BackgroundPathChecks,
 ) -> Task<()> {
@@ -56,6 +60,7 @@ fn possible_hover_target(
     let resolution_task = resolve_path_like_target(
         workspace,
         path_like_target,
+        session_files,
         purpose,
         cx,
         #[cfg(test)]
@@ -165,10 +170,11 @@ fn possibly_open_target(
     let path_like_target = path_like_target.clone();
     cx.spawn_in(window, async move |terminal_view, cx| {
         let resolution = terminal_view
-            .update(cx, |_, cx| {
+            .update(cx, |terminal_view, cx| {
                 resolve_path_like_target(
                     &workspace,
                     &path_like_target,
+                    terminal_view.session_files(path_like_target.working_directory.as_deref(), cx),
                     LinkPurpose::Click,
                     cx,
                     #[cfg(test)]
@@ -219,38 +225,51 @@ pub(crate) enum PathLinkResolution {
 /// position (`:3788`) put in the file named nearest before it is tried in
 /// the other files named before it too, nearest first, and goes to the first
 /// that exists and has that line; when none does, to the nearest that exists.
-/// Several files of the link's name are ranked, the line it names counting
-/// too; when none is found here, the other project tabs are searched.
+/// When a name stands before the position (`destroy_child (:207)`), a file
+/// also has to have the name within a few lines of that one; the files the
+/// agent in the terminal touched (`session_files`, latest first) are tried
+/// after those named before it. Several files of the link's name are ranked,
+/// the line it names counting too, and the one the agent touched first; when
+/// none is found here, the other project tabs are searched.
 pub(crate) fn resolve_path_like_target(
     workspace: &WeakEntity<Workspace>,
     path_like_target: &PathLikeTarget,
+    session_files: Vec<PathBuf>,
     purpose: LinkPurpose,
     cx: &mut App,
     #[cfg(test)] background_path_checks: BackgroundPathChecks,
 ) -> Task<Option<PathLinkResolution>> {
-    let resolve = |maybe_path: &str, cx: &App| {
-        #[cfg(not(test))]
-        {
-            resolve_link_near(
-                workspace,
-                PathMatching::Heuristic,
-                maybe_path,
-                path_like_target.working_directory.as_deref(),
-                &path_like_target.context_paths,
-                cx,
-            )
-        }
-        #[cfg(test)]
-        {
-            resolve_link_with_fs_checks(
-                workspace,
-                PathMatching::Heuristic,
-                maybe_path,
-                path_like_target.working_directory.as_deref(),
-                &path_like_target.context_paths,
-                cx,
-                background_path_checks,
-            )
+    let resolve = {
+        let workspace = workspace.clone();
+        let working_directory = path_like_target.working_directory.clone();
+        let context_paths = path_like_target.context_paths.clone();
+        let session_files = session_files.clone();
+        move |maybe_path: &str, cx: &App| {
+            #[cfg(not(test))]
+            {
+                resolve_link_near(
+                    &workspace,
+                    PathMatching::Heuristic,
+                    maybe_path,
+                    working_directory.as_deref(),
+                    &context_paths,
+                    &session_files,
+                    cx,
+                )
+            }
+            #[cfg(test)]
+            {
+                resolve_link_with_fs_checks(
+                    &workspace,
+                    PathMatching::Heuristic,
+                    maybe_path,
+                    working_directory.as_deref(),
+                    &context_paths,
+                    &session_files,
+                    cx,
+                    background_path_checks,
+                )
+            }
         }
     };
     let Some(project) = workspace
@@ -270,23 +289,36 @@ pub(crate) fn resolve_path_like_target(
         )
         .collect::<Vec<_>>();
     let has_position_files = !path_like_target.position_files.is_empty();
+    let symbol = path_like_target.position_symbol.clone();
+    let position = position_of(path_like_target);
     let workspace = workspace.clone();
     let maybe_path = path_like_target.maybe_path.clone();
     cx.spawn(async move |cx| {
         let candidates = futures::future::join_all(candidates).await;
-        let link = if has_position_files {
-            let mut with_row = None;
-            for candidate in candidates.iter().flatten() {
-                if has_row(&candidate.target, &project, cx).await {
-                    with_row = Some(candidate.clone());
-                    break;
-                }
+        // What reading the candidates for the name found of the lines, so
+        // the fallback doesn't read them again.
+        let mut known_rows = Vec::new();
+        let with_symbol = match symbol {
+            Some(symbol) => {
+                link_with_symbol(
+                    &candidates,
+                    &symbol,
+                    position,
+                    &session_files,
+                    &resolve,
+                    &project,
+                    &mut known_rows,
+                    cx,
+                )
+                .await
             }
-            // None has the line: the nearest that exists, rather than no
-            // link when the nearest isn't a file at all (`classes.getptr`).
-            with_row.or_else(|| candidates.into_iter().flatten().next())
-        } else {
-            candidates.into_iter().flatten().next()
+            None => None,
+        };
+        let link = match with_symbol {
+            Some(link) => Some(link),
+            None => {
+                nearest_with_row(candidates, has_position_files, &known_rows, &project, cx).await
+            }
         };
         match link {
             Some(link) if link.candidates.len() > 1 => Some(PathLinkResolution::Here(
@@ -304,6 +336,130 @@ pub(crate) fn resolve_path_like_target(
             }
         }
     })
+}
+
+/// SOLO: the first of the candidates that has the line, else the nearest that
+/// exists, rather than no link when the nearest isn't a file at all
+/// (`classes.getptr`). Without files named before the position, the line isn't
+/// looked for.
+async fn nearest_with_row(
+    candidates: Vec<Option<ResolvedLink>>,
+    has_position_files: bool,
+    known_rows: &[Option<bool>],
+    project: &Entity<Project>,
+    cx: &mut AsyncApp,
+) -> Option<ResolvedLink> {
+    if has_position_files {
+        for (index, candidate) in candidates.iter().flatten().enumerate() {
+            let has = match known_rows.get(index).copied().flatten() {
+                Some(has) => has,
+                None => has_row(&candidate.target, project, cx).await,
+            };
+            if has {
+                return Some(candidate.clone());
+            }
+        }
+    }
+    candidates.into_iter().flatten().next()
+}
+
+/// SOLO: the line and column a link names.
+fn position_of(path_like_target: &PathLikeTarget) -> (Option<u32>, Option<u32>) {
+    let text = &path_like_target.maybe_path;
+    let position = if text.starts_with(':') {
+        util::paths::PathWithPosition::parse_str(&format!("_{text}"))
+    } else {
+        util::paths::PathWithPosition::parse_str(text)
+    };
+    (position.row, position.column)
+}
+
+/// SOLO: the first file, among the candidates and then the files the agent
+/// touched, that exists, has the line and has `symbol` within a few lines of
+/// it.
+async fn link_with_symbol(
+    candidates: &[Option<ResolvedLink>],
+    symbol: &str,
+    (row, column): (Option<u32>, Option<u32>),
+    session_files: &[PathBuf],
+    resolve: &impl Fn(&str, &App) -> Task<Option<ResolvedLink>>,
+    project: &Entity<Project>,
+    known_rows: &mut Vec<Option<bool>>,
+    cx: &mut AsyncApp,
+) -> Option<ResolvedLink> {
+    let row = row?;
+    let mut tried: Vec<PathBuf> = Vec::new();
+    for candidate in candidates.iter().flatten() {
+        tried.push(candidate.target.path().path.clone());
+        let check = check_lines(&candidate.target, project, Some(symbol), cx).await;
+        known_rows.push(Some(check.has_row));
+        if check.has_row && check.near_symbol {
+            return Some(candidate.clone());
+        }
+    }
+    if session_files.is_empty() {
+        return None;
+    }
+    for file in existing_files(session_files, project, cx).await {
+        if tried
+            .iter()
+            .any(|tried| workspace::path_link::same_file_path(tried, &file))
+        {
+            continue;
+        }
+        let mut text = format!("{}:{row}", file.display());
+        if let Some(column) = column {
+            text.push_str(&format!(":{column}"));
+        }
+        let Some(link) = cx.update(|cx| resolve(&text, cx)).await else {
+            continue;
+        };
+        let check = check_lines(&link.target, project, Some(symbol), cx).await;
+        if check.has_row && check.near_symbol {
+            return Some(link);
+        }
+    }
+    None
+}
+
+/// SOLO: the first [`MAX_EXISTING_FILES`] of `files` that are files, found
+/// in the background.
+async fn existing_files(
+    files: &[PathBuf],
+    project: &Entity<Project>,
+    cx: &mut AsyncApp,
+) -> Vec<PathBuf> {
+    let Some(fs) = project.read_with(cx, |project, _| {
+        project.is_local().then(|| project.fs().clone())
+    }) else {
+        return Vec::new();
+    };
+    let files = files.to_vec();
+    cx.background_spawn(async move {
+        let mut existing = Vec::new();
+        for file in files {
+            if existing.len() == MAX_EXISTING_FILES {
+                break;
+            }
+            if terminal::path_is_on_network(&file.to_string_lossy()) {
+                continue;
+            }
+            // Only regular files: a pipe or a device (`/dev/zero`, which has
+            // no length) would block reading it, and an empty file has no
+            // name in it.
+            if fs
+                .metadata(&file)
+                .await
+                .ok()
+                .flatten()
+                .is_some_and(|metadata| !metadata.is_dir && !metadata.is_fifo && metadata.len > 0)
+            {
+                existing.push(file);
+            }
+        }
+        existing
+    })
+    .await
 }
 
 /// SOLO: ranks several files of a link's name again, now knowing whether
@@ -337,44 +493,170 @@ async fn rank_by_rows(
 /// buffer when it's open, else read from disk up to that line, in the
 /// background. A remote file, or one that can't be read, is taken to have it.
 async fn has_row(target: &OpenTarget, project: &Entity<Project>, cx: &mut AsyncApp) -> bool {
+    check_lines(target, project, None, cx).await.has_row
+}
+
+/// SOLO: what is known of the line a link names in the file it opens.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+struct LineCheck {
+    /// The file has the line.
+    has_row: bool,
+    /// The name asked for is within [`SYMBOL_LINES`] lines of it. Not known
+    /// (`false`) for a file that can't be read.
+    near_symbol: bool,
+}
+
+/// SOLO: how many lines above and below the line a link names the name
+/// before it is looked for in.
+const SYMBOL_LINES: u32 = 3;
+/// SOLO: a file with a longer line, or more bytes before the lines looked
+/// at, isn't read (minified code, a binary file, a device).
+const MAX_LINE_BYTES: u64 = 64 * 1024;
+const MAX_SCAN_BYTES: usize = 8 * 1024 * 1024;
+
+/// SOLO: the [`LineCheck`] of the file `target` is, from its buffer when
+/// it's open, else read from disk in the background. With a name, the file is
+/// read only up to [`SYMBOL_LINES`] lines past the line the link names, once
+/// for both the line and the name.
+async fn check_lines(
+    target: &OpenTarget,
+    project: &Entity<Project>,
+    symbol: Option<&str>,
+    cx: &mut AsyncApp,
+) -> LineCheck {
     if !target.is_file() {
-        return false;
+        return LineCheck::default();
     }
-    let Some(row) = target.path().row.filter(|row| *row > 1) else {
-        return true;
+    let unknown = LineCheck {
+        has_row: true,
+        near_symbol: false,
     };
+    let Some(row) = target.path().row else {
+        return unknown;
+    };
+    if symbol.is_none() && row <= 1 {
+        return unknown;
+    }
+    let row = row.max(1);
     let path = target.path().path.clone();
-    let (open_buffer_lines, fs) = project.read_with(cx, |project, cx| {
-        let open_buffer_lines = project
+    let word = symbol.map(symbol_word).map(str::to_string);
+    let window_word = word.clone();
+    let (open_buffer, fs) = project.read_with(cx, |project, cx| {
+        let open_buffer = project
             .find_project_path(&path, cx)
             .and_then(|project_path| project.get_open_buffer(&project_path, cx))
             .map(|buffer| {
-                let max_point = buffer.read(cx).max_point();
+                let snapshot = buffer.read(cx).snapshot();
+                let max_point = snapshot.max_point();
                 // A trailing newline doesn't start another line.
-                if max_point.column == 0 && max_point.row > 0 {
+                let lines = if max_point.column == 0 && max_point.row > 0 {
                     max_point.row
                 } else {
                     max_point.row + 1
+                };
+                let near_symbol = window_word.is_some_and(|word| {
+                    let first = row.saturating_sub(SYMBOL_LINES + 1);
+                    let last = (row + SYMBOL_LINES - 1).min(max_point.row);
+                    first <= last
+                        && contains_word(
+                            &snapshot
+                                .text_for_range(
+                                    language::Point::new(first, 0)
+                                        ..language::Point::new(last, snapshot.line_len(last)),
+                                )
+                                .collect::<String>(),
+                            &word,
+                        )
+                });
+                LineCheck {
+                    has_row: lines >= row,
+                    near_symbol,
                 }
             });
         (
-            open_buffer_lines,
+            open_buffer,
             project.is_local().then(|| project.fs().clone()),
         )
     });
-    if let Some(lines) = open_buffer_lines {
-        return lines >= row;
+    if let Some(check) = open_buffer {
+        return check;
     }
     let Some(fs) = fs else {
-        return true;
+        return unknown;
     };
     cx.background_spawn(async move {
-        match fs.open_sync(&path).await {
-            Ok(file) => has_line(file, row).unwrap_or(true),
-            Err(_) => true,
+        let Ok(file) = fs.open_sync(&path).await else {
+            return unknown;
+        };
+        match word {
+            Some(word) => {
+                scan_lines(std::io::BufReader::new(file), row, &word).unwrap_or(unknown)
+            }
+            None => LineCheck {
+                has_row: has_line(file, row).unwrap_or(true),
+                near_symbol: false,
+            },
         }
     })
     .await
+}
+
+/// SOLO: the last part of a name (`bar` of `Foo::bar`), which is what a
+/// line shows of a method defined outside its class.
+fn symbol_word(symbol: &str) -> &str {
+    symbol.rsplit("::").next().unwrap_or(symbol)
+}
+
+/// SOLO: whether `text` has `word` as a whole word (not as part of a longer
+/// name).
+fn contains_word(text: &str, word: &str) -> bool {
+    if word.is_empty() {
+        return false;
+    }
+    let is_name_char = |c: char| c.is_alphanumeric() || c == '_';
+    text.match_indices(word).any(|(start, _)| {
+        let before = text[..start].chars().next_back();
+        let after = text[start + word.len()..].chars().next();
+        !before.is_some_and(is_name_char) && !after.is_some_and(is_name_char)
+    })
+}
+
+/// SOLO: reads lines of `file` up to [`SYMBOL_LINES`] past `row` (1-based),
+/// and tells whether it has line `row` and `word` within [`SYMBOL_LINES`] of
+/// it.
+fn scan_lines(
+    mut file: impl std::io::BufRead,
+    row: u32,
+    word: &str,
+) -> std::io::Result<LineCheck> {
+    let first = row.saturating_sub(SYMBOL_LINES).max(1);
+    let last = row + SYMBOL_LINES;
+    let mut line = Vec::new();
+    let mut lines = 0;
+    let mut total = 0;
+    let mut near_symbol = false;
+    while lines < last {
+        line.clear();
+        let read = std::io::Read::take(&mut file, MAX_LINE_BYTES + 1).read_until(b'\n', &mut line)?;
+        if read == 0 {
+            break;
+        }
+        total += read;
+        if (!line.ends_with(b"\n") && read as u64 > MAX_LINE_BYTES) || total > MAX_SCAN_BYTES {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::InvalidData,
+                "not text to look through",
+            ));
+        }
+        lines += 1;
+        if !near_symbol && lines >= first {
+            near_symbol = contains_word(&String::from_utf8_lossy(&line), word);
+        }
+    }
+    Ok(LineCheck {
+        has_row: lines >= row,
+        near_symbol,
+    })
 }
 
 /// SOLO: whether `file` has a line `row` (1-based), reading only as far as it.
@@ -419,6 +701,23 @@ mod tests {
         app_cx: &mut TestAppContext,
         trees: impl IntoIterator<Item = (&str, serde_json::Value)>,
         worktree_roots: impl IntoIterator<Item = &str>,
+    ) -> impl AsyncFnMut(
+        HoveredWord,
+        PathLikeTarget,
+        BackgroundPathChecks,
+    ) -> (Option<HoverTarget>, Option<OpenTarget>) {
+        init_test_with_session(app_cx, trees, worktree_roots, None).await
+    }
+
+    /// `init_test` with an agent in the terminal: its session is the
+    /// transcript `session` lists (one JSON value a line, as Claude Code
+    /// writes them), bound the way a hook's report binds it, and it works in
+    /// `working_directory`.
+    async fn init_test_with_session(
+        app_cx: &mut TestAppContext,
+        trees: impl IntoIterator<Item = (&str, serde_json::Value)>,
+        worktree_roots: impl IntoIterator<Item = &str>,
+        session: Option<(&str, Vec<serde_json::Value>)>,
     ) -> impl AsyncFnMut(
         HoveredWord,
         PathLikeTarget,
@@ -471,17 +770,56 @@ mod tests {
             )
         });
 
+        let session_directory = session.map(|(working_directory, transcript)| {
+            let directory = tempfile::tempdir().expect("a temporary folder");
+            let path = directory.path().join("session.jsonl");
+            let text = transcript
+                .iter()
+                .map(|line| format!("{line}
+"))
+                .collect::<String>();
+            std::fs::write(&path, text).expect("a transcript");
+            terminal_view.update_in(cx, |view, window, cx| {
+                view.set_agent_session(
+                    agent_sessions::SessionLocation {
+                        agent: agent_sessions::AgentKind::ClaudeCode,
+                        session_id: "session".to_string(),
+                        path,
+                        modified: None,
+                        matched_by: agent_sessions::MatchedBy::Reported,
+                    },
+                    cx,
+                );
+                view.agent_hook(
+                    terminal::shell_integration::AgentHook {
+                        kind: terminal::shell_integration::AgentHookKind::PromptSubmitted,
+                        sent_at_ms: Some(1),
+                        session_id: None,
+                        raw_session_id: None,
+                        agent: Some("claude".to_string()),
+                        working_directory: Some(PathBuf::from(working_directory)),
+                    },
+                    window,
+                    cx,
+                );
+            });
+            directory
+        });
+        cx.run_until_parked();
+
         async move |hovered_word: HoveredWord,
                     path_like_target: PathLikeTarget,
                     background_path_checks: BackgroundPathChecks|
                     -> (Option<HoverTarget>, Option<OpenTarget>) {
+            let _keep_the_transcript = &session_directory;
             let workspace_a = workspace.clone();
             terminal_view
-                .update(cx, |_, cx| {
+                .update(cx, |terminal_view, cx| {
                     possible_hover_target(
                         &workspace_a.downgrade(),
                         hovered_word,
                         &path_like_target,
+                        terminal_view.session_files(path_like_target.working_directory.as_deref(), cx),
                         cx,
                         background_path_checks,
                     )
@@ -534,6 +872,7 @@ mod tests {
                 working_directory,
                 context_paths: Vec::new(),
                 position_files: Vec::new(),
+                position_symbol: None,
             },
             background_path_checks,
         )
@@ -1301,6 +1640,7 @@ mod tests {
                     working_directory: Some(PathBuf::from(path!("/godot"))),
                     context_paths,
                     position_files: Vec::new(),
+                    position_symbol: None,
                 },
                 BackgroundPathChecks::LocalFileSystem,
             )
@@ -1405,6 +1745,7 @@ mod tests {
                         working_directory: Some(PathBuf::from(path!("/godot"))),
                         context_paths: Vec::new(),
                         position_files: position_files.iter().map(|s| s.to_string()).collect(),
+                        position_symbol: None,
                     },
                     background_path_checks,
                 )
@@ -1461,6 +1802,7 @@ mod tests {
                     working_directory: Some(PathBuf::from(working_directory)),
                     context_paths: Vec::new(),
                     position_files: Vec::new(),
+                    position_symbol: None,
                 },
                 BackgroundPathChecks::LocalFileSystem,
             )
@@ -1550,6 +1892,7 @@ mod tests {
             resolve_path_like_target(
                 workspace,
                 target,
+                Vec::new(),
                 purpose,
                 cx,
                 BackgroundPathChecks::LocalFileSystem,
@@ -1564,6 +1907,7 @@ mod tests {
             working_directory: Some(PathBuf::from(working_directory)),
             context_paths: Vec::new(),
             position_files: Vec::new(),
+            position_symbol: None,
         }
     }
 
@@ -2050,6 +2394,7 @@ mod tests {
                 working_directory: Some(PathBuf::from(path!("/godot"))),
                 context_paths: Vec::new(),
                 position_files: position_files.iter().map(|s| s.to_string()).collect(),
+                position_symbol: None,
             };
             let runs = 20;
             let start = std::time::Instant::now();
@@ -2058,6 +2403,7 @@ mod tests {
                     resolve_path_like_target(
                         &workspace,
                         &target,
+                        Vec::new(),
                         LinkPurpose::Click,
                         cx,
                         BackgroundPathChecks::LocalFileSystem,
@@ -2067,5 +2413,446 @@ mod tests {
             }
             eprintln!("{label}: {:?} per resolution", start.elapsed() / runs);
         }
+    }
+
+    // SOLO: the same with a name before the position and the 20 files the
+    // agent touched, each of 5000 lines, none of them with the name: every
+    // one is read up to the line. Run with `--ignored --nocapture`.
+    #[gpui::test]
+    #[ignore]
+    async fn bench_named_position_resolution(cx: &mut TestAppContext) {
+        let fs = cx.update(AppState::test).fs.as_fake().clone();
+        cx.update(|cx| {
+            theme_settings::init(theme::LoadThemes::JustBase, cx);
+            editor::init(cx);
+        });
+        let mut tree = serde_json::Map::new();
+        for dir in 0..200 {
+            let files = (0..100)
+                .map(|file| (format!("file_{file}.cpp"), json!("")))
+                .collect::<serde_json::Map<_, _>>();
+            tree.insert(format!("dir_{dir}"), serde_json::Value::Object(files));
+        }
+        let touched = (0..20)
+            .map(|file| (format!("touched_{file}.cpp"), json!(lines(5000))))
+            .collect::<serde_json::Map<_, _>>();
+        tree.insert("touched".to_string(), serde_json::Value::Object(touched));
+        tree.insert(
+            "core".to_string(),
+            json!({ "object": { "class_db.cpp": lines(5000) } }),
+        );
+        fs.insert_tree(path!("/godot"), serde_json::Value::Object(tree))
+            .await;
+        let project = Project::test(fs, [Path::new(path!("/godot"))], cx).await;
+        let (multi_workspace, cx) =
+            cx.add_window_view(|window, cx| MultiWorkspace::test_new(project.clone(), window, cx));
+        let workspace = multi_workspace.read_with(cx, |mw, _| mw.workspace().downgrade());
+        cx.run_until_parked();
+
+        let session_files = (0..20)
+            .map(|file| PathBuf::from(format!("{}/touched/touched_{file}.cpp", path!("/godot"))))
+            .collect::<Vec<_>>();
+        let cases = [
+            ("a name, no session files", Some("destroy_child"), Vec::new()),
+            (
+                "a name, 20 session files",
+                Some("destroy_child"),
+                session_files.clone(),
+            ),
+            ("no name, 20 session files", None, session_files),
+        ];
+        for (label, symbol, session_files) in cases {
+            let target = PathLikeTarget {
+                maybe_path: "class_db.cpp:2500".to_string(),
+                working_directory: Some(PathBuf::from(path!("/godot"))),
+                context_paths: Vec::new(),
+                position_files: Vec::new(),
+                position_symbol: symbol.map(str::to_string),
+            };
+            let runs = 20;
+            let start = std::time::Instant::now();
+            for _ in 0..runs {
+                cx.update(|_, cx| {
+                    resolve_path_like_target(
+                        &workspace,
+                        &target,
+                        session_files.clone(),
+                        LinkPurpose::Click,
+                        cx,
+                        BackgroundPathChecks::LocalFileSystem,
+                    )
+                })
+                .await;
+            }
+            eprintln!("{label}: {:?} per resolution", start.elapsed() / runs);
+        }
+    }
+
+    /// `total` lines of filler with the lines `at` (1-based) replaced.
+    fn file_with(total: usize, at: &[(usize, &str)]) -> String {
+        let mut text = (1..=total)
+            .map(|row| {
+                at.iter()
+                    .find(|(at_row, _)| *at_row == row)
+                    .map_or("x", |(_, text)| *text)
+            })
+            .collect::<Vec<_>>()
+            .join("\n");
+        text.push('\n');
+        text
+    }
+
+    /// A line of a Claude Code transcript: the agent called a tool.
+    fn tool_use(id: &str, name: &str, input: serde_json::Value) -> serde_json::Value {
+        json!({
+            "parentUuid": null,
+            "isSidechain": false,
+            "type": "assistant",
+            "message": {
+                "model": "claude-sonnet-5-5",
+                "id": format!("message_{id}"),
+                "type": "message",
+                "role": "assistant",
+                "content": [{ "type": "tool_use", "id": id, "name": name, "input": input }],
+                "stop_reason": "tool_use",
+                "usage": { "input_tokens": 1, "output_tokens": 1 },
+            },
+            "uuid": format!("uuid_{id}"),
+            "timestamp": "2026-11-01T13:44:37.472Z",
+        })
+    }
+
+    fn named_position(maybe_path: &str, symbol: Option<&str>) -> PathLikeTarget {
+        PathLikeTarget {
+            maybe_path: maybe_path.to_string(),
+            working_directory: Some(PathBuf::from(path!("/work"))),
+            context_paths: Vec::new(),
+            position_files: Vec::new(),
+            position_symbol: symbol.map(str::to_string),
+        }
+    }
+
+    /// What hovering and clicking `target` give: the tooltip, and the file
+    /// and line opened.
+    async fn link_of(
+        cx: &mut TestAppContext,
+        trees: Vec<(&str, serde_json::Value)>,
+        session: Option<Vec<serde_json::Value>>,
+        target: PathLikeTarget,
+    ) -> (Option<String>, Option<(PathBuf, Option<u32>)>) {
+        let mut test_path_like = init_test_with_session(
+            cx,
+            trees,
+            vec![path!("/work")],
+            session.map(|session| (path!("/work"), session)),
+        )
+        .await;
+        let (hover_target, open_target) = test_path_like(
+            HoveredWord {
+                word: target.maybe_path.clone(),
+                word_match: Range::new(Point::new(0, 0), Point::new(0, 0)),
+                id: 0,
+            },
+            target,
+            BackgroundPathChecks::LocalFileSystem,
+        )
+        .await;
+        (
+            hover_target.map(|hover| hover.tooltip),
+            open_target.map(|target| (target.path().path.clone(), target.path().row)),
+        )
+    }
+
+    fn two_files(name_at: &[(usize, &str)]) -> Vec<(&'static str, serde_json::Value)> {
+        vec![(
+            path!("/work"),
+            json!({
+                "a.cpp": file_with(300, &[]),
+                "b.cpp": file_with(300, name_at),
+            }),
+        )]
+    }
+
+    const DESTROY: &str = "void destroy_child() {";
+
+    // SOLO: "destroy_child (:207)" after a.cpp, which has no such function at
+    // line 207: the b.cpp the agent edited has it there.
+    #[gpui::test]
+    async fn test_named_position_goes_to_the_file_the_agent_edited(cx: &mut TestAppContext) {
+        let session = vec![tool_use(
+            "t1",
+            "Edit",
+            json!({ "file_path": path!("/work/b.cpp"), "old_string": "x", "new_string": "y" }),
+        )];
+        let (tooltip, opened) = link_of(
+            cx,
+            two_files(&[(207, DESTROY)]),
+            Some(session),
+            named_position("a.cpp:207", Some("destroy_child")),
+        )
+        .await;
+        assert_eq!(
+            opened,
+            Some((PathBuf::from(path!("/work/b.cpp")), Some(207)))
+        );
+        assert_eq!(tooltip, Some(format!("{}:207", path!("/work/b.cpp"))));
+    }
+
+    // SOLO: a file only a command read counts too, one given relative to
+    // the folder the agent works in.
+    #[gpui::test]
+    async fn test_named_position_goes_to_the_file_a_command_read(cx: &mut TestAppContext) {
+        let session = vec![tool_use(
+            "t1",
+            "Bash",
+            json!({ "command": "cat -n b.cpp", "description": "Look at it" }),
+        )];
+        let (_, opened) = link_of(
+            cx,
+            two_files(&[(207, DESTROY)]),
+            Some(session),
+            named_position("a.cpp:207", Some("destroy_child")),
+        )
+        .await;
+        assert_eq!(
+            opened,
+            Some((PathBuf::from(path!("/work/b.cpp")), Some(207)))
+        );
+    }
+
+    // SOLO: without a session, or with a position that has no name, the
+    // file named before it, as always; a file of the session that's gone
+    // is skipped.
+    #[gpui::test]
+    async fn test_position_without_a_session_or_a_name(cx: &mut TestAppContext) {
+        let a = Some((PathBuf::from(path!("/work/a.cpp")), Some(207)));
+        let edit_b = || {
+            vec![tool_use(
+                "t1",
+                "Edit",
+                json!({ "file_path": path!("/work/b.cpp"), "old_string": "x", "new_string": "y" }),
+            )]
+        };
+        let (_, opened) = link_of(
+            cx,
+            two_files(&[(207, DESTROY)]),
+            None,
+            named_position("a.cpp:207", Some("destroy_child")),
+        )
+        .await;
+        assert_eq!(opened, a, "no session");
+        let (_, opened) = link_of(
+            cx,
+            two_files(&[(207, DESTROY)]),
+            Some(edit_b()),
+            named_position("a.cpp:207", None),
+        )
+        .await;
+        assert_eq!(opened, a, "no name: the session's files don't take part");
+        let (_, opened) = link_of(
+            cx,
+            vec![(path!("/work"), json!({ "a.cpp": file_with(300, &[]) }))],
+            Some(edit_b()),
+            named_position("a.cpp:207", Some("destroy_child")),
+        )
+        .await;
+        assert_eq!(opened, a, "the session's file is gone");
+        let (_, opened) = link_of(
+            cx,
+            two_files(&[(100, DESTROY)]),
+            Some(edit_b()),
+            named_position("a.cpp:207", Some("destroy_child")),
+        )
+        .await;
+        assert_eq!(opened, a, "the name is far from the line");
+    }
+
+    // SOLO: the name has to be within three lines of the one named.
+    #[gpui::test]
+    async fn test_name_within_three_lines(cx: &mut TestAppContext) {
+        let edit_b = || {
+            vec![tool_use(
+                "t1",
+                "Write",
+                json!({ "file_path": path!("/work/b.cpp"), "content": "x" }),
+            )]
+        };
+        for (name_row, symbol, in_b) in [
+            (204, "destroy_child", true),
+            (205, "destroy_child", true),
+            (207, "Child::destroy_child", true),
+            (210, "destroy_child", true),
+            (203, "destroy_child", false),
+            (211, "destroy_child", false),
+            (190, "destroy_child", false),
+            // Not as a part of a longer name.
+            (207, "destroy", false),
+        ] {
+            let (_, opened) = link_of(
+                cx,
+                two_files(&[(name_row, DESTROY)]),
+                Some(edit_b()),
+                named_position("a.cpp:207", Some(symbol)),
+            )
+            .await;
+            let expected = if in_b { "b.cpp" } else { "a.cpp" };
+            assert_eq!(
+                opened,
+                Some((
+                    PathBuf::from(format!("{}/{expected}", path!("/work"))),
+                    Some(207)
+                )),
+                "{symbol} at line {name_row}"
+            );
+        }
+    }
+
+    // SOLO: of two `mod.rs`, the one the agent changed.
+    #[gpui::test]
+    async fn test_same_name_files_the_agent_touched_come_first(cx: &mut TestAppContext) {
+        let trees = || {
+            vec![(
+                path!("/work"),
+                json!({
+                    "first": { "mod.rs": file_with(100, &[]) },
+                    "second": { "mod.rs": file_with(100, &[]) },
+                }),
+            )]
+        };
+        let edit = |file: &str| {
+            tool_use(
+                "t1",
+                "Edit",
+                json!({ "file_path": file, "old_string": "x", "new_string": "y" }),
+            )
+        };
+        let first = path!("/work/first/mod.rs");
+        let second = path!("/work/second/mod.rs");
+        let (tooltip, opened) = link_of(
+            cx,
+            trees(),
+            Some(vec![edit(second)]),
+            named_position("mod.rs:30", None),
+        )
+        .await;
+        assert_eq!(opened, Some((PathBuf::from(second), Some(30))));
+        assert_eq!(tooltip, Some(format!("{second}:30")), "not a guess");
+        // None touched: as before, a guess.
+        let (tooltip, opened) = link_of(cx, trees(), None, named_position("mod.rs:30", None)).await;
+        assert_eq!(opened, Some((PathBuf::from(first), Some(30))));
+        assert_eq!(
+            tooltip,
+            Some(format!("{first}:30 (1 of 2 files with this name)"))
+        );
+        // Both touched: nothing to go by.
+        let (_, opened) = link_of(
+            cx,
+            trees(),
+            Some(vec![edit(second), edit(first)]),
+            named_position("mod.rs:30", None),
+        )
+        .await;
+        assert_eq!(opened, Some((PathBuf::from(first), Some(30))));
+    }
+
+    #[test]
+    fn test_contains_word() {
+        assert!(contains_word("void destroy_child() {", "destroy_child"));
+        assert!(contains_word("destroy_child", "destroy_child"));
+        assert!(contains_word("a.destroy_child(b)", "destroy_child"));
+        assert!(!contains_word("destroy_children()", "destroy_child"));
+        assert!(!contains_word("do_destroy_child()", "destroy_child"));
+        assert!(!contains_word("", "destroy_child"));
+        assert_eq!(symbol_word("Foo::Bar::baz"), "baz");
+        assert_eq!(symbol_word("baz"), "baz");
+    }
+
+    #[test]
+    fn test_scan_lines() {
+        let scan = |text: &str, row| scan_lines(text.as_bytes(), row, "target").unwrap();
+        let text = "a\nb\nc\nd\ntarget\nf\ng\nh\ni\n";
+        // Line 5 is three lines from 2 and 8, not from 1 or 9.
+        assert!(scan(text, 2).near_symbol);
+        assert!(scan(text, 8).near_symbol);
+        assert!(!scan(text, 1).near_symbol);
+        assert!(!scan(text, 9).near_symbol);
+        assert_eq!(
+            scan("a\nb\ntarget", 3),
+            LineCheck {
+                has_row: true,
+                near_symbol: true
+            }
+        );
+        assert!(!scan("a\nb\n", 3).has_row);
+        assert!(scan(text, 9).has_row);
+        assert!(!scan(text, 10).has_row);
+    }
+
+    // SOLO: a file the agent touched that doesn't have the line isn't the
+    // one meant: the other `mod.rs` that has it is.
+    #[gpui::test]
+    async fn test_touched_file_too_short_is_not_preferred(cx: &mut TestAppContext) {
+        let trees = vec![(
+            path!("/work"),
+            json!({
+                "first": { "mod.rs": file_with(100, &[]) },
+                "second": { "mod.rs": file_with(20, &[]) },
+            }),
+        )];
+        let second = path!("/work/second/mod.rs");
+        let session = vec![tool_use(
+            "t1",
+            "Edit",
+            json!({ "file_path": second, "old_string": "x", "new_string": "y" }),
+        )];
+        let (_, opened) = link_of(
+            cx,
+            trees,
+            Some(session),
+            named_position("mod.rs:30", None),
+        )
+        .await;
+        assert_eq!(
+            opened,
+            Some((PathBuf::from(path!("/work/first/mod.rs")), Some(30)))
+        );
+    }
+
+    // SOLO: "destroy_child (:207)" with no file named before it goes to
+    // the file of the session that has the name there.
+    #[gpui::test]
+    async fn test_named_position_without_any_file_before_it(cx: &mut TestAppContext) {
+        let session = vec![tool_use(
+            "t1",
+            "Read",
+            json!({ "file_path": path!("/work/b.cpp") }),
+        )];
+        let (tooltip, opened) = link_of(
+            cx,
+            two_files(&[(207, DESTROY)]),
+            Some(session),
+            named_position(":207", Some("destroy_child")),
+        )
+        .await;
+        assert_eq!(
+            opened,
+            Some((PathBuf::from(path!("/work/b.cpp")), Some(207)))
+        );
+        assert_eq!(tooltip, Some(format!("{}:207", path!("/work/b.cpp"))));
+    }
+
+    // SOLO: what isn't text to look through (a file of one endless line, a
+    // device) is given up on, not read to its end.
+    #[test]
+    fn test_scan_lines_gives_up_on_endless_lines() {
+        use std::io::Read as _;
+        let endless = std::io::repeat(b'x').take(100 * 1024 * 1024);
+        assert!(scan_lines(std::io::BufReader::new(endless), 207, "name").is_err());
+        let many_short_lines = std::io::repeat(b'\n').take(100 * 1024 * 1024);
+        assert!(
+            scan_lines(std::io::BufReader::new(many_short_lines), 100_000_000, "name").is_err()
+        );
+        let fine = "x\n".repeat(300);
+        assert!(scan_lines(fine.as_bytes(), 207, "name").is_ok());
     }
 }

@@ -28,6 +28,7 @@ mod persistence;
 mod run_workflow;
 mod running_program;
 mod session_contents;
+mod session_files;
 #[cfg(test)]
 mod smoke_tests;
 mod split_workspace_modal;
@@ -1814,10 +1815,12 @@ fn subscribe_for_terminal_events(
                                     return;
                                 }
                                 terminal_view.hover = None;
+                                let session_files = terminal_view.session_files(path_like_target.working_directory.as_deref(), cx);
                                 terminal_view.hover_tooltip_update = hover_path_like_target(
                                     &workspace,
                                     hovered_word.clone(),
                                     path_like_target,
+                                    session_files,
                                     cx,
                                 );
                                 cx.notify();

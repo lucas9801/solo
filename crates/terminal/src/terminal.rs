@@ -743,6 +743,10 @@ pub struct PathLikeTarget {
     /// nearest before it, that position in the other files named before it,
     /// nearest first, to try when that file doesn't have the line.
     pub position_files: Vec<String>,
+    /// SOLO: for a bare position, the code-like name written right before it
+    /// (`destroy_child` of "destroy_child (:207)"): the file it's in has the
+    /// name near that line.
+    pub position_symbol: Option<String>,
 }
 
 /// SOLO: the schemes of links handed to the system (the browser, the mail
@@ -760,6 +764,7 @@ pub(crate) fn navigation_target(
     working_directory: Option<PathBuf>,
     context_paths: Vec<String>,
     position_files: Vec<String>,
+    position_symbol: Option<String>,
 ) -> Option<MaybeNavigationTarget> {
     let path = if is_url {
         let scheme = maybe_url_or_path
@@ -802,6 +807,7 @@ pub(crate) fn navigation_target(
         working_directory,
         context_paths,
         position_files,
+        position_symbol,
     }))
 }
 
@@ -848,7 +854,7 @@ fn safe_mailto(url: &str) -> String {
 /// `\\?\` and `\\.\` everything but a drive (`\\?\UNC\...`,
 /// `\\?\GLOBALROOT\...`, `\\.\pipe\...`, which can hang when looked at).
 /// Such a path isn't touched to find out what it is.
-fn path_is_on_network(path: &str) -> bool {
+pub fn path_is_on_network(path: &str) -> bool {
     let path = path.replace('/', "\\");
     let Some(rest) = path.strip_prefix("\\\\") else {
         return false;
@@ -865,7 +871,7 @@ fn path_is_on_network(path: &str) -> bool {
 /// SOLO: whether a program's link (OSC 8) to `uri` is followed when
 /// clicked, so it's drawn as a link.
 pub fn hyperlink_is_followed(uri: &str) -> bool {
-    navigation_target(uri, true, None, Vec::new(), Vec::new()).is_some()
+    navigation_target(uri, true, None, Vec::new(), Vec::new(), None).is_some()
 }
 
 /// A string inside terminal, potentially useful as a URI that can be opened.
@@ -2791,6 +2797,7 @@ impl Terminal {
             range,
             context_paths,
             position_files,
+            position_symbol,
         } = hyperlink;
         let prev_hovered_word = self.last_content.last_hovered_word.take();
         let match_line = range.start().line;
@@ -2804,6 +2811,7 @@ impl Terminal {
             working_directory,
             context_paths,
             position_files,
+            position_symbol,
         ) else {
             if prev_hovered_word.is_some() {
                 cx.emit(Event::NewNavigationTarget(None));
@@ -8013,7 +8021,7 @@ mod link_target_tests {
     use super::*;
 
     fn target(text: &str, is_url: bool) -> Option<MaybeNavigationTarget> {
-        navigation_target(text, is_url, None, Vec::new(), Vec::new())
+        navigation_target(text, is_url, None, Vec::new(), Vec::new(), None)
     }
 
     /// `C:/x` as a `file:` URL's path becomes on this system.
@@ -8032,6 +8040,7 @@ mod link_target_tests {
             working_directory: None,
             context_paths: Vec::new(),
             position_files: Vec::new(),
+            position_symbol: None,
         }))
     }
 
@@ -8088,6 +8097,7 @@ mod link_target_tests {
                 r"\\server\share\a.cpp:123".to_string(),
                 "src/b.cpp:123".to_string(),
             ],
+            None,
         );
         let Some(MaybeNavigationTarget::PathLike(found)) = found else {
             panic!("a path");

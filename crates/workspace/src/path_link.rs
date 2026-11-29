@@ -90,6 +90,9 @@ pub struct CandidateRank {
     pub shared_with_working_directory: usize,
     /// It's in a folder of someone else's code (`ThirdParty`, `vendor`, ...).
     pub third_party: bool,
+    /// The agent in the terminal read or changed this file in its session,
+    /// and no other file of the name (SOLO).
+    pub session_touched: bool,
     /// Whether the file has the line the link names: `None` until checked
     /// (it's read from disk, so only the first few candidates are).
     pub has_row: Option<bool>,
@@ -98,11 +101,13 @@ pub struct CandidateRank {
 }
 
 impl CandidateRank {
-    /// What decides the order, greatest first: in the terminal's folder,
+    /// What decides the order, greatest first: the one file of the name the
+    /// agent touched, in the terminal's folder,
     /// near the paths around the link, near the terminal's folder, not
     /// someone else's code, has the line, short.
-    pub fn sort_key(&self) -> (bool, usize, usize, bool, bool, std::cmp::Reverse<usize>) {
+    pub fn sort_key(&self) -> (bool, bool, usize, usize, bool, bool, std::cmp::Reverse<usize>) {
         (
+            self.touched_with_the_line(),
             self.under_working_directory,
             self.context_score,
             self.shared_with_working_directory,
@@ -115,12 +120,19 @@ impl CandidateRank {
     /// The part of [`Self::sort_key`] that tells where the agent is and
     /// what it wrote about: a candidate better here than the next one is
     /// the one meant. The rest only breaks ties, so a tie here is a guess.
-    fn decisive_key(&self) -> (bool, usize, usize) {
+    fn decisive_key(&self) -> (bool, bool, usize, usize) {
         (
+            self.touched_with_the_line(),
             self.under_working_directory,
             self.context_score,
             self.shared_with_working_directory,
         )
+    }
+
+    /// The agent touched it, and it has the line the link names (as far as
+    /// that's known): a file it touched that's too short isn't the one meant.
+    fn touched_with_the_line(&self) -> bool {
+        self.session_touched && self.has_row != Some(false)
     }
 }
 
@@ -271,7 +283,8 @@ pub fn resolve_open_target(
     cwd: Option<&Path>,
     cx: &App,
 ) -> Task<Option<OpenTarget>> {
-    let resolved = resolve_open_target_internal(workspace, matching, maybe_path, cwd, &[], cx, None);
+    let resolved =
+        resolve_open_target_internal(workspace, matching, maybe_path, cwd, &[], &[], cx, None);
     cx.background_spawn(async move { Some(resolved.await?.target) })
 }
 
@@ -280,12 +293,15 @@ pub fn resolve_open_target(
 /// with, they're ranked (see [`CandidateRank`]), so the one nearest to
 /// those paths comes first (`register_types.cpp` next to
 /// `dynamic_bone_collider_3d.h` is `modules/dynamicbone/register_types.cpp`).
+/// Of several files of the name, the one of `session_files` (the files the
+/// agent in the terminal touched) comes first, when it's the only one.
 pub fn resolve_link_near(
     workspace: &WeakEntity<Workspace>,
     matching: PathMatching,
     maybe_path: &str,
     cwd: Option<&Path>,
     context_paths: &[String],
+    session_files: &[PathBuf],
     cx: &App,
 ) -> Task<Option<ResolvedLink>> {
     resolve_open_target_internal(
@@ -294,6 +310,7 @@ pub fn resolve_link_near(
         maybe_path,
         cwd,
         context_paths,
+        session_files,
         cx,
         None,
     )
@@ -306,6 +323,7 @@ pub fn resolve_link_with_fs_checks(
     maybe_path: &str,
     cwd: Option<&Path>,
     context_paths: &[String],
+    session_files: &[PathBuf],
     cx: &App,
     background_path_checks: BackgroundPathChecks,
 ) -> Task<Option<ResolvedLink>> {
@@ -315,6 +333,7 @@ pub fn resolve_link_with_fs_checks(
         maybe_path,
         cwd,
         context_paths,
+        session_files,
         cx,
         Some(background_path_checks),
     )
@@ -326,6 +345,7 @@ fn resolve_open_target_internal(
     maybe_path: &str,
     cwd: Option<&Path>,
     context_paths: &[String],
+    session_files: &[PathBuf],
     cx: &App,
     background_path_checks: Option<BackgroundPathChecks>,
 ) -> Task<Option<ResolvedLink>> {
@@ -334,6 +354,7 @@ fn resolve_open_target_internal(
     };
 
     let context_paths = context_paths.to_vec();
+    let session_files = session_files.to_vec();
     let mut potential_paths = Vec::new();
     let original_path = PathWithPosition::from_path(PathBuf::from(maybe_path));
     let path_with_position = PathWithPosition::parse_str(maybe_path);
@@ -621,6 +642,7 @@ fn resolve_open_target_internal(
             cx,
             worktree_paths_to_check,
             context_paths,
+            session_files,
             working_directory,
         )
         .await;
@@ -776,6 +798,7 @@ async fn scan_worktrees(
     cx: &mut gpui::AsyncApp,
     worktree_paths_to_check: Vec<(Entity<Worktree>, Vec<PathWithPosition>)>,
     context_paths: Vec<String>,
+    session_files: Vec<PathBuf>,
     working_directory: Option<PathBuf>,
 ) -> Option<ResolvedLink> {
     {
@@ -833,12 +856,18 @@ async fn scan_worktrees(
                             })
                     {
                         total += 1;
-                        // Past the cap, files in the terminal's folder are
-                        // still collected: they rank first.
+                        // Past the cap, files in the terminal's folder and
+                        // the ones the agent touched are still collected:
+                        // they rank first.
                         let in_working_directory = working_directory
                             .as_ref()
                             .is_some_and(|cwd| entry.path.starts_with(cwd));
+                        let touched = !session_files.is_empty() && {
+                            let path = snapshot.absolutize(&entry.path);
+                            session_files.iter().any(|file| same_file_path(file, &path))
+                        };
                         if candidates.len() < MAX_SCAN_CANDIDATES
+                            || touched
                             || (in_working_directory
                                 && candidates.len() < MAX_SCAN_CANDIDATES_IN_WORKING_DIRECTORY)
                         {
@@ -872,6 +901,7 @@ async fn scan_worktrees(
                             .as_ref()
                             .map_or(0, |cwd| shared_folders(&entry.path, cwd)),
                         third_party: is_third_party(&entry.path),
+                        session_touched: false,
                         has_row: None,
                         components: entry.path.components().count(),
                     };
@@ -890,9 +920,33 @@ async fn scan_worktrees(
                     });
                 }
             }
+            // Of several files of the name, the agent touched one: that's
+            // the one it means. Two touched say nothing.
+            let mut touched = found.iter_mut().filter(|candidate| {
+                session_files
+                    .iter()
+                    .any(|file| same_file_path(file, &candidate.target.path().path))
+            });
+            if let (Some(only), None) = (touched.next(), touched.next()) {
+                only.rank.session_touched = true;
+            }
             ResolvedLink::from_candidates(found).map(|link| link.with_total(total))
         })
         .await
+    }
+}
+
+/// SOLO: whether two paths are the same file as far as their text tells
+/// (Windows ignores case and the kind of slash).
+pub fn same_file_path(a: &Path, b: &Path) -> bool {
+    if a == b {
+        return true;
+    }
+    if cfg!(windows) {
+        let normalize = |path: &Path| path.to_string_lossy().replace('/', "\\").to_lowercase();
+        normalize(a) == normalize(b)
+    } else {
+        false
     }
 }
 

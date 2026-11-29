@@ -54,6 +54,10 @@ pub(crate) struct HyperlinkMatch {
     /// files named before it, nearest first; `text` is it in the nearest
     /// (see [`path_with_context`]).
     pub(crate) position_files: Vec<String>,
+    /// SOLO: for a bare position, the code-like name written right before
+    /// it (`destroy_child` of "destroy_child (:207)"), which tells which of
+    /// the files it may be in has it (see [`symbol_before`]).
+    pub(crate) position_symbol: Option<String>,
 }
 
 impl From<(String, bool, Match)> for HyperlinkMatch {
@@ -64,6 +68,7 @@ impl From<(String, bool, Match)> for HyperlinkMatch {
             range: Range::from_alacritty(range),
             context_paths: Vec::new(),
             position_files: Vec::new(),
+            position_symbol: None,
         }
     }
 }
@@ -193,14 +198,18 @@ pub(crate) fn find_link_at<T: EventListener>(
     };
 
     found_word.map(|(text, is_url, word_match)| {
-        let (text, context_paths, position_files) = if is_url {
-            (text, Vec::new(), Vec::new())
+        let context = if is_url {
+            PathContext {
+                text,
+                ..PathContext::default()
+            }
         } else {
             path_with_context(term, text, &word_match)
         };
-        let mut hyperlink = normalize_found_word((text, is_url, word_match), path_style);
-        hyperlink.context_paths = context_paths;
-        hyperlink.position_files = position_files;
+        let mut hyperlink = normalize_found_word((context.text, is_url, word_match), path_style);
+        hyperlink.context_paths = context.context_paths;
+        hyperlink.position_files = context.position_files;
+        hyperlink.position_symbol = context.position_symbol;
         hyperlink
     })
 }
@@ -290,15 +299,13 @@ const MAX_CONTEXT_PATHS: usize = 20;
 /// becomes `DnActionSignalImp.cpp:403`. The files named further up come
 /// along as the position in each of them, nearest first, for when the
 /// nearest doesn't exist or is too short to have that line.
-fn path_with_context<T>(
-    term: &Term<T>,
-    text: String,
-    word_match: &Match,
-) -> (String, Vec<String>, Vec<String>) {
+fn path_with_context<T>(term: &Term<T>, text: String, word_match: &Match) -> PathContext {
     let start = *word_match.start();
     let mut position_files = Vec::new();
+    let mut position_symbol = None;
     let text = match bare_position(&text) {
         Some(position) => {
+            position_symbol = symbol_before(&row_text(term, start.line, Some(start.column)));
             let mut previous_files = previous_files(term, start)
                 .into_iter()
                 .map(|file| format!("{file}{position}"));
@@ -327,7 +334,84 @@ fn path_with_context<T>(
     }
     let excess = context_paths.len().saturating_sub(MAX_CONTEXT_PATHS);
     context_paths.drain(..excess);
-    (text, context_paths, position_files)
+    PathContext {
+        text,
+        context_paths,
+        position_files,
+        position_symbol,
+    }
+}
+
+/// SOLO: what [`path_with_context`] found around a path link.
+#[derive(Default)]
+struct PathContext {
+    text: String,
+    context_paths: Vec<String>,
+    position_files: Vec<String>,
+    position_symbol: Option<String>,
+}
+
+/// SOLO: the code-like name written right before a bare position, as
+/// `destroy_child` of "destroy_child (:207)", "destroy_child(index)`（`:207`"
+/// or "`Foo::bar()` (:88)". Between the name and the position there may only
+/// be spaces, brackets (half or full width) and backticks; a name may have a
+/// `Class::` prefix and a "(parameters)" part. It has to look like code (an
+/// underscore, `::`, brackets, `getCount`'s mixed case, or backticks around
+/// it): an ordinary word (`see`, `in`) is no name. What `prefix` is, is the
+/// text of the row before the position.
+fn symbol_before(prefix: &str) -> Option<String> {
+    let before_position = prefix.trim_end_matches([' ', '\t', '(', '（', '`']);
+    let (before_parameters, has_parameters) = match before_position
+        .strip_suffix([')', '）'])
+    {
+        Some(inside) => (parameters_start(inside)?, true),
+        None => (before_position, false),
+    };
+    let is_name_char = |c: char| c.is_ascii_alphanumeric() || c == '_';
+    let mut start = before_parameters.len();
+    loop {
+        let name = &before_parameters[..start];
+        let segment = name.len() - name.trim_end_matches(is_name_char).len();
+        if segment == 0 {
+            break;
+        }
+        start -= segment;
+        match before_parameters[..start].strip_suffix("::") {
+            Some(_) => start -= 2,
+            None => break,
+        }
+    }
+    let name = &before_parameters[start..];
+    if !name.chars().any(|c| c.is_ascii_alphabetic()) || name.starts_with("::") {
+        return None;
+    }
+    let in_backticks = before_parameters[..start].ends_with('`');
+    let mixed_case = name
+        .chars()
+        .zip(name.chars().skip(1))
+        .any(|(a, b)| a.is_ascii_lowercase() && b.is_ascii_uppercase());
+    let code_like =
+        in_backticks || has_parameters || mixed_case || name.contains('_') || name.contains("::");
+    code_like.then(|| name.to_string())
+}
+
+/// SOLO: the text before the "(" that opens the parameters `inside` ends,
+/// when a name stands right before it.
+fn parameters_start(inside: &str) -> Option<&str> {
+    let mut depth = 1usize;
+    for (index, c) in inside.char_indices().rev() {
+        match c {
+            ')' | '）' => depth += 1,
+            '(' | '（' => {
+                depth -= 1;
+                if depth == 0 {
+                    return Some(&inside[..index]);
+                }
+            }
+            _ => {}
+        }
+    }
+    None
 }
 
 /// SOLO: the different files named before `start`, nearest first: on its row
@@ -441,6 +525,7 @@ fn normalize_hyperlink_match(
                         range,
                         context_paths: Vec::new(),
                         position_files: Vec::new(),
+                        position_symbol: None,
                     };
                 } else if let Some(path) = try_osc8_url_to_path(url)
                     && path_style.is_posix()
@@ -451,6 +536,7 @@ fn normalize_hyperlink_match(
                         range,
                         context_paths: Vec::new(),
                         position_files: Vec::new(),
+                        position_symbol: None,
                     };
                 }
             }
@@ -464,6 +550,7 @@ fn normalize_hyperlink_match(
                 range,
                 context_paths: Vec::new(),
                 position_files: Vec::new(),
+                position_symbol: None,
             }
         } else {
             HyperlinkMatch {
@@ -472,6 +559,7 @@ fn normalize_hyperlink_match(
                 range,
                 context_paths: Vec::new(),
                 position_files: Vec::new(),
+                position_symbol: None,
             }
         }
     } else {
@@ -481,6 +569,7 @@ fn normalize_hyperlink_match(
             range,
             context_paths: Vec::new(),
             position_files: Vec::new(),
+            position_symbol: None,
         }
     }
 }
@@ -1404,6 +1493,66 @@ mod tests {
         let found = probe.link_at(row as i32, column, false);
         assert_eq!(found.map(|found| found.text), Some("src/main.rs:12".to_string()));
         assert!(started.elapsed() < Duration::from_secs(1));
+    }
+
+    #[test]
+    fn test_name_before_a_bare_position() -> anyhow::Result<()> {
+        // SOLO: "destroy_child (:207)" names the function the position is in,
+        // which tells which of the files named before it has it there.
+        let mut searches = searches_without_time_limit()?;
+        // The name found for the position right after `before`, which ends
+        // just before its colon (wide characters take two cells).
+        let mut symbol = |line: &str, before: &str| {
+            let mut term = Term::new(
+                Config::default(),
+                &TermSize::new(100, 3),
+                VoidListener,
+            );
+            for c in line.chars() {
+                term.input(c);
+            }
+            let column: usize = before
+                .chars()
+                .map(|c| if c.is_ascii() { 1 } else { 2 })
+                .sum();
+            let point = AlacPoint::new(Line(0), Column(column + 1));
+            let found = find_from_grid_point(&term, point, &mut searches, PathStyle::local())
+                .expect("a link");
+            (found.text, found.position_symbol)
+        };
+
+        for (line, before, expected) in [
+            ("destroy_child (:207) here", "destroy_child (", Some("destroy_child")),
+            ("a.cpp 里没有，destroy_child (:207) 在另一个文件", "a.cpp 里没有，destroy_child (", Some("destroy_child")),
+            ("destroy_child(index)`（`:207`）", "destroy_child(index)`（`", Some("destroy_child")),
+            ("`Foo::bar()` (:88)", "`Foo::bar()` (", Some("Foo::bar")),
+            ("loadAll（:12", "loadAll（", Some("loadAll")),
+            ("see Foo::bar (:9)", "see Foo::bar (", Some("Foo::bar")),
+            ("get_count(:3)", "get_count(", Some("get_count")),
+            ("getCount (:3)", "getCount (", Some("getCount")),
+            ("`load` (:3)", "`load` (", Some("load")),
+            ("函数destroy_child (:207)", "函数destroy_child (", Some("destroy_child")),
+            // Ordinary words are no names.
+            ("see (:207)", "see (", None),
+            ("in (:207)", "in (", None),
+            ("See (:207)", "See (", None),
+            ("the load (:207)", "the load (", None),
+            ("(details) (:207)", "(details) (", None),
+            // Nothing but spaces, brackets and backticks may be in between.
+            ("destroy_child, (:207)", "destroy_child, (", None),
+            ("destroy_child、:207", "destroy_child、", None),
+            ("destroy_child: (:207)", "destroy_child: (", None),
+            ("rows 3 (:207)", "rows 3 (", None),
+            ("(:207)", "(", None),
+        ] {
+            let (_, found) = symbol(line, before);
+            assert_eq!(found, expected.map(str::to_string), "{line}");
+        }
+
+        // The G69 shape: no name before the second position.
+        let (_, found) = symbol("src/class.h:180、:476", "src/class.h:180、");
+        assert_eq!(found, None);
+        Ok(())
     }
 
     #[test]
