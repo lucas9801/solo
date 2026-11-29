@@ -22,7 +22,7 @@
 - **Pending changes:** keep or reject hunks, roll back by turn, diagnostics per turn.
 - **Worktree tasks** for agents, a **built-in browser**, and a **Chinese interface**.
 - **No account** and no telemetry.
-- **Memory** is close: Solo's main process takes 113-122 MB and Zed's 124-133 MB with an empty window, and Solo adds about 78 MB per window for its terminal ([performance](../../../performance.md)).
+- **Memory** is close: Solo's main process takes 113-122 MB and Zed's 124-133 MB with an empty window or a project open, and Solo adds about 78 MB per window for its terminal ([performance](../../../performance.md)).
 
 ## Which to pick
 

@@ -10,14 +10,13 @@
 
 - **作为产品打磨过的终端。** 命令块；有内置 agent，也能带上你自己的命令行 agent（Claude Code、Codex、Gemini CLI 等）。
 - **SSH。** SSH 里的命令块通过一个 SSH 包装器工作（它增强 bash 和 zsh 会话）。
-- **也是开源的。** 客户端是 AGPL v3（UI 框架是 MIT）。
 
 ## Solo 不一样的地方
 
-- **完整的代码编辑器。** 按 Warp 的文档，它的编辑器有语言服务的语言是 Rust、Go、Python、TypeScript/JavaScript 和 C/C++。Solo 的是 Zed 的：任何语言的语言服务器、跳转、引用、调试器。
+- **完整的代码编辑器。** 按 Warp 的文档，它的编辑器有语言服务的语言是 Rust、Go、Python、TypeScript/JavaScript 和 C/C++。Solo 的是 Zed 的：多数语言都有语言服务器，其余可通过扩展添加，还有跳转、引用、调试器。
 - **待审改动。** Solo 记录 agent 的每一轮：逐块保留或拒绝、回滚、诊断增量。
 - **中文界面。** 按 Warp 排错页的说法，它的界面只有英文。
-- **许可：** Solo 是 GPL-3.0。
+- **许可：** 两边都开源：Solo 是 GPL-3.0，Warp 客户端是 AGPL v3（UI 框架是 MIT）。
 
 ## 怎么选
 

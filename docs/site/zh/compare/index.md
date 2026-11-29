@@ -12,22 +12,23 @@
 - **T3 Code**：管 agent 的控制台，桌面、网页、手机都有，每个线程一个 worktree，能审 diff；README 没提代码编辑器。
 - **Paseo**：后台守护进程加多端（桌面、手机、网页、命令行），一个人维护，很开放（CLI、SDK、MCP、插件）。
 - **Lody**：面向团队，几个人共享工作区，需要登录。
-- **Herdr**：终端复用器，一个 Rust 程序，轻、快，没有编辑器。
+- **Herdr**：终端复用器，一个 Rust 程序，轻、快，没有编辑器；另有桌面和手机 App。
 - **Solo**：一个完整的代码编辑器（Zed）加以终端为中心的布局和内置浏览器，重点放在**读懂和审阅** agent 的改动。
 
 ## 对照表
 
 | | Solo | Orca | T3 Code | Paseo | Lody | Herdr |
 | --- | --- | --- | --- | --- | --- | --- |
-| 形态 | 编辑器 + 终端 | 桌面 ADE | agent 控制台：桌面、网页、手机、命令行 | 守护进程 + 桌面、手机、网页、CLI | 团队共享工作区 | 终端复用器 |
+| 形态 | 编辑器 + 终端 | 桌面 ADE | agent 控制台：桌面、网页、手机、命令行 | 守护进程 + 桌面、手机、网页、CLI | 团队共享工作区 | 终端复用器，另有桌面和手机 App |
+| 技术 | Rust（Zed） | Electron | Electron + Expo | Electron + Expo | Electron | Rust |
 | 许可 | GPL-3.0 | MIT | MIT | Apache-2.0 | Apache-2.0 | Apache-2.0 |
 | 代码编辑器 | 完整的 Zed：语言服务器、跳转、引用、调试器、多窗口 | Monaco，语言服务器支持不全 | README 没提 | 有 | 浏览文件，编辑用外部编辑器 | 无 |
 | agent 在哪跑 | 你自己的终端和命令行工具 | 终端，或聊天界面 | 你自己的 agent 订阅；任何 ACP agent | 守护进程；Claude 走 Agent SDK | ACP | 终端 |
-| 审阅改动 | 待审改动：逐块保留或拒绝、回滚、诊断增量、文档批注 | 行批注、PR | 审 diff，一键提交、推送、开 PR | 改动视图 | diff 评论 | 第三方插件 |
+| 审阅改动 | 待审改动：逐块保留或拒绝、回滚、诊断增量、文档批注；agent 看板跟进任务的 PR（检查失败、新评论），能把反馈发给 agent | 行批注、PR | 审 diff，一键提交、推送、开 PR | 改动视图 | diff 评论 | 第三方插件 |
 | 远程机器 | 开发中（暂时关闭） | SSH、远程 Orca Server | 局域网、Tailscale、T3 Connect | 直连 TCP、Tailscale、其他 VPN | 命令行可跑在远程服务器上 | 保存的 SSH 机器放进同一个窗口 |
-| 手机 | 开发中 | 有 | 有 | 完整 App | 有 | 文档里没有 |
+| 手机 | 开发中 | 有 | 有 | 完整 App | 有 | 有，经 SSH 直连你的机器 |
 | 内嵌浏览器 | 有：点选页面元素写批注发给 agent；可让 Claude Code 和 Codex 操作（默认关） | 有，可以点选页面元素 | 没提 | 有 | 可以标注元素 | 无 |
-| 平台 | **只有 Windows**：GitHub 安装程序（未签名）或 Microsoft Store（商店签名） | macOS、Windows、Linux，Windows 版经 SignPath 签名 | macOS、Windows、Linux；winget、scoop | 多平台 | macOS、Windows、Linux | 多平台，Windows 版为测试版 |
+| 平台 | **只有 Windows**：GitHub 安装程序（未签名）或 Microsoft Store（商店签名） | macOS、Windows、Linux，Windows 版经 SignPath 签名 | macOS、Windows、Linux；winget、scoop | 多平台 | macOS、Windows、Linux | macOS、Windows、Linux（终端程序和桌面 App） |
 | 账号 | 不需要 | 不需要 | 不需要 | 不需要 | 需要登录 | 不需要 |
 
 ## 什么时候选 Solo
@@ -39,7 +40,7 @@
 
 ## 什么时候选别的
 
-- 要在手机上随时盯着、回复 agent：Orca、T3 Code、Paseo、Lody 都有手机端。
+- 要在手机上随时盯着、回复 agent：Orca、T3 Code、Paseo、Lody、Herdr 都有手机端。
 - 要连远程机器：Orca、Paseo、Herdr、T3 Code 都可以；Solo 的远程开发暂时关闭。
 - 几个人一起用同一个工作区：Lody。
 - 只要一个轻快的终端复用器，不需要编辑器：Herdr。

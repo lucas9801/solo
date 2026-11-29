@@ -10,7 +10,7 @@
 
 - **哪个屏幕都有。** macOS、Windows、Linux 桌面版，iOS 和 Android 应用，网页版，还有 `t3` 命令。可以经局域网、Tailscale 或 T3 Connect 远程访问。Solo 只有 Windows 版，手机端还在开发中。
 - **接的 agent 更多。** Claude Code、Codex、Cursor、OpenCode 等，以及任何 ACP agent；可以在同一线程里换模型，让一个 agent 把任务交给另一个。
-- **离 PR 更近。** 每个线程一个 git worktree，能审 diff，一键提交、推送、开 PR。近期的版本还接了 Linear 账号，agent 可以在里面建 issue。
+- **离 PR 更近。** 每个线程一个 git worktree，能审 diff，一键提交、推送、开 PR。近期的版本还接了 Linear 账号，agent 可以在里面建 issue。Solo 也有 worktree 任务，agent 看板会跟进每个任务的 PR（检查失败、新评论、可以合并），能把反馈发给 agent，但开 PR 是单独的一步。
 - **装起来方便。** `winget install T3Tools.T3Code` 或 `scoop install extras/t3code`；MIT 许可。还能用 MCP 接外部 agent。
 
 ## Solo 不一样的地方
@@ -19,7 +19,7 @@
 - **待审改动。** Solo 记录 agent 的每一轮：改动在你认可之前一直是待审的，可以逐块保留或拒绝、回滚到某一轮之前，看这一轮新增了几个错误。
 - **agent 跑在你自己的终端里**，用你自己的命令行工具；每个 agent 的状态显示在标签上。
 - **内置浏览器**，可以点选页面元素写批注发给 agent。
-- **中文界面**，不需要账号。
+- **不需要账号。**
 
 ## 怎么选
 

@@ -2,9 +2,9 @@
 
 [← 比较总览](index.md)
 
-[Herdr](https://github.com/herdrdev/herdr) 是一个为 agent 设计的终端复用器：一个 Rust 写的程序，在终端里分屏管理多个 agent。
+[Herdr](https://github.com/herdrdev/herdr) 是一个为 agent 设计的终端复用器：一个 Rust 写的程序，在终端里分屏管理多个 agent。另有 Herdr app：桌面版（macOS、Windows、Linux）和手机版（iPhone、iPad、Android），经 SSH 直接连到你的机器。
 
-> 核对于 2026-11-23，来自 Herdr 的 [README](https://github.com/herdrdev/herdr)、[文档](https://herdr.dev/docs)（v0.9.5）和[发布页](https://github.com/herdrdev/herdr/releases)，以 Herdr 官方为准。
+> 核对于 2026-11-29，来自 Herdr 的 [README](https://github.com/herdrdev/herdr)、[官网](https://herdr.dev/)、[安装文档](https://herdr.dev/tui/docs/install/)和[发布页](https://github.com/herdrdev/herdr/releases)，以 Herdr 官方为准。
 
 **Solo 用了 Herdr 的成果：** Solo 判断二十多种 agent 状态的屏幕规则，就来自 Herdr（Apache-2.0 许可），保留了原来的版权和许可声明。感谢 Herdr 的维护者。
 
@@ -13,7 +13,7 @@
 - **轻和快。** 一个程序，在任何终端里都能用；本机和保存的 SSH 机器能放在同一个窗口里。
 - **连后台服务重启都能扛过去：** 重启后恢复布局、继续会话。Solo 也能让 agent 熬过退出和更新，但如果某个终端的后台进程自己出了问题，那个会话就结束了（Solo 会提示继续上次的会话）。
 - **对外接口**：CLI 和 socket API、本地可执行插件，还有 agent 主动上报状态的协议。
-- **多平台。** 支持 Windows（装了 PowerShell 7 时窗格默认用它），文档里仍标为测试版。
+- **多平台，还有手机端。** 终端程序支持 Windows（安装文档说已正式可用）以及 macOS、Linux；Herdr app 另有 macOS、Windows、Linux 桌面版，和 iPhone、iPad、Android 手机版，经 SSH 直接连到你的机器（也可以走 Tailscale）。Solo 只有 Windows 版，手机端还在开发中。
 
 ## Solo 不一样的地方
 

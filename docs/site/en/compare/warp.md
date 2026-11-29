@@ -10,14 +10,13 @@
 
 - **A terminal made as a product.** Blocks, and a built-in agent as well as support for bringing your own CLI agent (Claude Code, Codex, Gemini CLI and others).
 - **SSH.** Blocks over SSH work through an SSH wrapper (it enhances bash and zsh sessions).
-- **Open source too.** The client is AGPL v3 (its UI framework is MIT).
 
 ## Where Solo differs
 
-- **A full code editor.** According to Warp's docs its editor has language server support for Rust, Go, Python, TypeScript/JavaScript and C/C++. Solo's is Zed's: language servers for any language, go to definition, references, a debugger.
+- **A full code editor.** According to Warp's docs its editor has language server support for Rust, Go, Python, TypeScript/JavaScript and C/C++. Solo's is Zed's: language servers for most languages, with more added through extensions, go to definition, references, a debugger.
 - **Pending changes.** Solo records each turn of an agent: keep or reject hunks, roll back, diagnostics per turn.
 - **A Chinese interface.** Warp's interface is English only, per its troubleshooting page.
-- **License:** Solo is GPL-3.0.
+- **License:** both are open source: Solo is GPL-3.0, Warp's client AGPL v3 (its UI framework MIT).
 
 ## Which to pick
 
