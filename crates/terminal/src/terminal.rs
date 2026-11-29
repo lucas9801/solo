@@ -854,7 +854,7 @@ fn safe_mailto(url: &str) -> String {
 /// `\\?\` and `\\.\` everything but a drive (`\\?\UNC\...`,
 /// `\\?\GLOBALROOT\...`, `\\.\pipe\...`, which can hang when looked at).
 /// Such a path isn't touched to find out what it is.
-fn path_is_on_network(path: &str) -> bool {
+pub fn path_is_on_network(path: &str) -> bool {
     let path = path.replace('/', "\\");
     let Some(rest) = path.strip_prefix("\\\\") else {
         return false;

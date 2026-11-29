@@ -76,6 +76,9 @@ pub(crate) struct AgentSessionBinding {
     last_attempt: Option<Instant>,
     finding: bool,
     _subscription: Option<Subscription>,
+    /// SOLO: the files the session touched, for the links hovered or
+    /// clicked, until the session records another tool call.
+    pub(crate) touched_files: std::cell::RefCell<Option<crate::session_files::TouchedFilesCache>>,
 }
 
 /// The agent a terminal runs or last ran, and what's known to find its session.

@@ -107,7 +107,7 @@ impl CandidateRank {
     /// someone else's code, has the line, short.
     pub fn sort_key(&self) -> (bool, bool, usize, usize, bool, bool, std::cmp::Reverse<usize>) {
         (
-            self.session_touched,
+            self.touched_with_the_line(),
             self.under_working_directory,
             self.context_score,
             self.shared_with_working_directory,
@@ -122,11 +122,17 @@ impl CandidateRank {
     /// the one meant. The rest only breaks ties, so a tie here is a guess.
     fn decisive_key(&self) -> (bool, bool, usize, usize) {
         (
-            self.session_touched,
+            self.touched_with_the_line(),
             self.under_working_directory,
             self.context_score,
             self.shared_with_working_directory,
         )
+    }
+
+    /// The agent touched it, and it has the line the link names (as far as
+    /// that's known): a file it touched that's too short isn't the one meant.
+    fn touched_with_the_line(&self) -> bool {
+        self.session_touched && self.has_row != Some(false)
     }
 }
 

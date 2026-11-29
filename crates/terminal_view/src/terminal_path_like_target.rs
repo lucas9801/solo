@@ -4,7 +4,7 @@ use anyhow::Result;
 use editor::items::open_resolved_target;
 use gpui::{App, AppContext as _, AsyncApp, Context, Entity, Task, TaskExt, WeakEntity, Window};
 use project::Project;
-use std::{path::PathBuf, time::Duration};
+use std::{io::BufRead as _, path::PathBuf, time::Duration};
 use terminal::PathLikeTarget;
 #[cfg(not(test))]
 use workspace::path_link::resolve_link_near;
@@ -295,6 +295,9 @@ pub(crate) fn resolve_path_like_target(
     let maybe_path = path_like_target.maybe_path.clone();
     cx.spawn(async move |cx| {
         let candidates = futures::future::join_all(candidates).await;
+        // What reading the candidates for the name found of the lines, so
+        // the fallback doesn't read them again.
+        let mut known_rows = Vec::new();
         let with_symbol = match symbol {
             Some(symbol) => {
                 link_with_symbol(
@@ -304,6 +307,7 @@ pub(crate) fn resolve_path_like_target(
                     &session_files,
                     &resolve,
                     &project,
+                    &mut known_rows,
                     cx,
                 )
                 .await
@@ -312,7 +316,9 @@ pub(crate) fn resolve_path_like_target(
         };
         let link = match with_symbol {
             Some(link) => Some(link),
-            None => nearest_with_row(candidates, has_position_files, &project, cx).await,
+            None => {
+                nearest_with_row(candidates, has_position_files, &known_rows, &project, cx).await
+            }
         };
         match link {
             Some(link) if link.candidates.len() > 1 => Some(PathLinkResolution::Here(
@@ -339,12 +345,17 @@ pub(crate) fn resolve_path_like_target(
 async fn nearest_with_row(
     candidates: Vec<Option<ResolvedLink>>,
     has_position_files: bool,
+    known_rows: &[Option<bool>],
     project: &Entity<Project>,
     cx: &mut AsyncApp,
 ) -> Option<ResolvedLink> {
     if has_position_files {
-        for candidate in candidates.iter().flatten() {
-            if has_row(&candidate.target, project, cx).await {
+        for (index, candidate) in candidates.iter().flatten().enumerate() {
+            let has = match known_rows.get(index).copied().flatten() {
+                Some(has) => has,
+                None => has_row(&candidate.target, project, cx).await,
+            };
+            if has {
                 return Some(candidate.clone());
             }
         }
@@ -373,6 +384,7 @@ async fn link_with_symbol(
     session_files: &[PathBuf],
     resolve: &impl Fn(&str, &App) -> Task<Option<ResolvedLink>>,
     project: &Entity<Project>,
+    known_rows: &mut Vec<Option<bool>>,
     cx: &mut AsyncApp,
 ) -> Option<ResolvedLink> {
     let row = row?;
@@ -380,6 +392,7 @@ async fn link_with_symbol(
     for candidate in candidates.iter().flatten() {
         tried.push(candidate.target.path().path.clone());
         let check = check_lines(&candidate.target, project, Some(symbol), cx).await;
+        known_rows.push(Some(check.has_row));
         if check.has_row && check.near_symbol {
             return Some(candidate.clone());
         }
@@ -428,12 +441,18 @@ async fn existing_files(
             if existing.len() == MAX_EXISTING_FILES {
                 break;
             }
+            if terminal::path_is_on_network(&file.to_string_lossy()) {
+                continue;
+            }
+            // Only regular files: a pipe or a device (`/dev/zero`, which has
+            // no length) would block reading it, and an empty file has no
+            // name in it.
             if fs
                 .metadata(&file)
                 .await
                 .ok()
                 .flatten()
-                .is_some_and(|metadata| !metadata.is_dir)
+                .is_some_and(|metadata| !metadata.is_dir && !metadata.is_fifo && metadata.len > 0)
             {
                 existing.push(file);
             }
@@ -490,6 +509,10 @@ struct LineCheck {
 /// SOLO: how many lines above and below the line a link names the name
 /// before it is looked for in.
 const SYMBOL_LINES: u32 = 3;
+/// SOLO: a file with a longer line, or more bytes before the lines looked
+/// at, isn't read (minified code, a binary file, a device).
+const MAX_LINE_BYTES: u64 = 64 * 1024;
+const MAX_SCAN_BYTES: usize = 8 * 1024 * 1024;
 
 /// SOLO: the [`LineCheck`] of the file `target` is, from its buffer when
 /// it's open, else read from disk in the background. With a name, the file is
@@ -610,11 +633,20 @@ fn scan_lines(
     let last = row + SYMBOL_LINES;
     let mut line = Vec::new();
     let mut lines = 0;
+    let mut total = 0;
     let mut near_symbol = false;
     while lines < last {
         line.clear();
-        if file.read_until(b'\n', &mut line)? == 0 {
+        let read = std::io::Read::take(&mut file, MAX_LINE_BYTES + 1).read_until(b'\n', &mut line)?;
+        if read == 0 {
             break;
+        }
+        total += read;
+        if (!line.ends_with(b"\n") && read as u64 > MAX_LINE_BYTES) || total > MAX_SCAN_BYTES {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::InvalidData,
+                "not text to look through",
+            ));
         }
         lines += 1;
         if !near_symbol && lines >= first {
@@ -2754,5 +2786,73 @@ mod tests {
         assert!(!scan("a\nb\n", 3).has_row);
         assert!(scan(text, 9).has_row);
         assert!(!scan(text, 10).has_row);
+    }
+
+    // SOLO: a file the agent touched that doesn't have the line isn't the
+    // one meant: the other `mod.rs` that has it is.
+    #[gpui::test]
+    async fn test_touched_file_too_short_is_not_preferred(cx: &mut TestAppContext) {
+        let trees = vec![(
+            path!("/work"),
+            json!({
+                "first": { "mod.rs": file_with(100, &[]) },
+                "second": { "mod.rs": file_with(20, &[]) },
+            }),
+        )];
+        let second = path!("/work/second/mod.rs");
+        let session = vec![tool_use(
+            "t1",
+            "Edit",
+            json!({ "file_path": second, "old_string": "x", "new_string": "y" }),
+        )];
+        let (_, opened) = link_of(
+            cx,
+            trees,
+            Some(session),
+            named_position("mod.rs:30", None),
+        )
+        .await;
+        assert_eq!(
+            opened,
+            Some((PathBuf::from(path!("/work/first/mod.rs")), Some(30)))
+        );
+    }
+
+    // SOLO: "destroy_child (:207)" with no file named before it goes to
+    // the file of the session that has the name there.
+    #[gpui::test]
+    async fn test_named_position_without_any_file_before_it(cx: &mut TestAppContext) {
+        let session = vec![tool_use(
+            "t1",
+            "Read",
+            json!({ "file_path": path!("/work/b.cpp") }),
+        )];
+        let (tooltip, opened) = link_of(
+            cx,
+            two_files(&[(207, DESTROY)]),
+            Some(session),
+            named_position(":207", Some("destroy_child")),
+        )
+        .await;
+        assert_eq!(
+            opened,
+            Some((PathBuf::from(path!("/work/b.cpp")), Some(207)))
+        );
+        assert_eq!(tooltip, Some(format!("{}:207", path!("/work/b.cpp"))));
+    }
+
+    // SOLO: what isn't text to look through (a file of one endless line, a
+    // device) is given up on, not read to its end.
+    #[test]
+    fn test_scan_lines_gives_up_on_endless_lines() {
+        use std::io::Read as _;
+        let endless = std::io::repeat(b'x').take(100 * 1024 * 1024);
+        assert!(scan_lines(std::io::BufReader::new(endless), 207, "name").is_err());
+        let many_short_lines = std::io::repeat(b'\n').take(100 * 1024 * 1024);
+        assert!(
+            scan_lines(std::io::BufReader::new(many_short_lines), 100_000_000, "name").is_err()
+        );
+        let fine = "x\n".repeat(300);
+        assert!(scan_lines(fine.as_bytes(), 207, "name").is_ok());
     }
 }

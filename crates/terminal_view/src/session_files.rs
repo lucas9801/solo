@@ -7,6 +7,7 @@
 
 use agent_sessions::{SessionState, ToolKind};
 use gpui::App;
+use util::paths::normalize_lexically;
 use workspace::path_link::same_file_path;
 use std::path::{Path, PathBuf};
 
@@ -41,11 +42,29 @@ impl TerminalView {
             return Vec::new();
         }
         let agent_directory = self.agent_working_directory(cx);
-        touched_files(
-            session.read(cx).state(),
-            agent_directory.as_deref().or(working_directory),
-        )
+        let directory = agent_directory.as_deref().or(working_directory);
+        let state = session.read(cx).state();
+        // Hovering asks on every mouse move over a link: the calls are read
+        // again only when the session recorded more, or the folder changed.
+        let key = (session.entity_id(), state.tool_calls.len(), directory.map(Path::to_path_buf));
+        let mut cache = self.agent_session.touched_files.borrow_mut();
+        if let Some(cached) = cache.as_ref().filter(|cached| cached.key == key) {
+            return cached.files.clone();
+        }
+        let files = touched_files(state, directory);
+        *cache = Some(TouchedFilesCache {
+            key,
+            files: files.clone(),
+        });
+        files
     }
+}
+
+/// The files of the last [`TerminalView::session_files`], and what they were
+/// taken from.
+pub(crate) struct TouchedFilesCache {
+    key: (gpui::EntityId, usize, Option<PathBuf>),
+    files: Vec<PathBuf>,
 }
 
 /// The files the session's tool calls read or changed, latest first, without
@@ -57,6 +76,11 @@ pub(crate) fn touched_files(
 ) -> Vec<PathBuf> {
     let mut files: Vec<PathBuf> = Vec::new();
     let add = |files: &mut Vec<PathBuf>, path: PathBuf| {
+        // A path on the network, or a device, isn't touched to find out what
+        // it is: looking can hang.
+        if terminal::path_is_on_network(&path.to_string_lossy()) {
+            return;
+        }
         if !files.iter().any(|file| same_file_path(file, &path)) {
             files.push(path);
         }
@@ -94,11 +118,12 @@ pub(crate) fn touched_files(
 }
 
 fn absolute(path: &Path, working_directory: Option<&Path>) -> Option<PathBuf> {
-    if path.is_absolute() {
-        Some(path.to_path_buf())
+    let path = if path.is_absolute() {
+        path.to_path_buf()
     } else {
-        Some(working_directory?.join(path))
-    }
+        working_directory?.join(path)
+    };
+    normalize_lexically(&path).ok()
 }
 
 #[derive(Debug, PartialEq)]
@@ -282,17 +307,17 @@ fn read_in_segment(words: &[String], directory: &mut Option<PathBuf>, files: &mu
     let rest = &arguments[1..];
     if matches!(
         program.as_str(),
-        "cd" | "chdir" | "pushd" | "set-location" | "sl" | "push-location"
+        "cd" | "chdir" | "pushd" | "popd" | "set-location" | "sl" | "push-location"
+            | "pop-location"
     ) {
         let target = rest.iter().find(|word| {
             let word = word.to_ascii_lowercase();
-            !matches!(word.as_str(), "/d" | "-path" | "-literalpath" | "-")
+            !matches!(word.as_str(), "/d" | "-path" | "-literalpath")
         });
-        if let Some(target) = target
-            && let Some(next) = resolve(target, directory.as_deref())
-        {
-            *directory = Some(next);
-        }
+        // A folder that can't be told (`~`, `$VAR`, `cd -`, a bare `cd`,
+        // `popd`) leaves no directory to take a relative path from: it isn't
+        // guessed.
+        *directory = target.and_then(|target| resolve(target, directory.as_deref()));
         return;
     }
     let Some(reader) = reader(&program) else {
@@ -358,11 +383,12 @@ fn resolve(word: &str, directory: Option<&Path>) -> Option<PathBuf> {
         return None;
     }
     let path = git_bash_drive(word).unwrap_or_else(|| PathBuf::from(word));
-    if path.is_absolute() || (cfg!(windows) && path.has_root()) {
-        Some(path)
+    let path = if path.is_absolute() || (cfg!(windows) && path.has_root()) {
+        path
     } else {
-        Some(directory?.join(path))
-    }
+        directory?.join(path)
+    };
+    normalize_lexically(&path).ok()
 }
 
 /// `/d/solo/a.rs` of Git Bash as `D:\solo\a.rs`, on Windows.
@@ -476,5 +502,93 @@ mod tests {
             touched_files(&state, None),
             [absolute("b.cpp"), absolute("a.cpp")]
         );
+    }
+
+    // A folder `cd` goes to that can't be told leaves no directory to take a
+    // relative path from: the file isn't guessed.
+    #[test]
+    fn test_cd_that_cant_be_followed_drops_relative_files() {
+        for command in [
+            "cd ~ && cat b.cpp",
+            "cd $PROJECT && cat b.cpp",
+            "cd - && cat b.cpp",
+            "cd && cat b.cpp",
+            "pushd sub; popd; cat b.cpp",
+            "Set-Location $env:USERPROFILE; Get-Content b.cpp",
+        ] {
+            assert!(read(command).is_empty(), "{command}");
+        }
+        // An absolute file is still known.
+        let absolute = base().join("b.cpp");
+        let files = files_read_by(
+            &format!("cd ~ && cat {}", absolute.display()),
+            Some(&base()),
+        );
+        assert_eq!(files, [absolute]);
+    }
+
+    // `..` and `.` are taken out, so the path is the one a worktree has.
+    #[test]
+    fn test_paths_are_normalized() {
+        assert_eq!(read("cd sub && cat ../b.cpp"), ["b.cpp"]);
+        assert_eq!(read("cd .. && cat b.cpp").len(), 1);
+        assert_eq!(
+            files_read_by("cd .. && cat b.cpp", Some(&base().join("sub"))),
+            [base().join("b.cpp")]
+        );
+        assert_eq!(read("cat ./a/../b.cpp"), ["b.cpp"]);
+        let state = state_with(vec![tool_call(
+            ToolKind::Read,
+            Some(base().join("sub").join("..").join("b.cpp")),
+            None,
+        )]);
+        assert_eq!(touched_files(&state, None), [base().join("b.cpp")]);
+    }
+
+    // A path on the network or a device isn't kept: looking at it can hang.
+    #[test]
+    fn test_network_paths_are_dropped() {
+        let state = state_with(
+            [
+                r"\\server\share\a.cpp",
+                "//server/share/b.cpp",
+                r"\\.\pipe\c",
+                r"\\?\UNC\server\share\d.cpp",
+            ]
+            .map(|path| tool_call(ToolKind::Edit, Some(PathBuf::from(path)), None))
+            .into(),
+        );
+        assert!(touched_files(&state, None).is_empty());
+        let state = state_with(vec![tool_call(
+            ToolKind::Execute,
+            None,
+            Some(r"cat \\server\share\a.cpp".to_string()),
+        )]);
+        assert!(touched_files(&state, Some(&base())).is_empty());
+    }
+
+    fn tool_call(
+        kind: agent_sessions::ToolKind,
+        file: Option<PathBuf>,
+        command: Option<String>,
+    ) -> agent_sessions::ToolCall {
+        agent_sessions::ToolCall {
+            id: "id".to_string(),
+            name: "x".to_string(),
+            kind,
+            file_path: file,
+            command,
+            description: None,
+            input: serde_json::Value::Null,
+            timestamp: None,
+            sidechain: false,
+            outcome: None,
+        }
+    }
+
+    fn state_with(calls: Vec<agent_sessions::ToolCall>) -> agent_sessions::SessionState {
+        let mut state = agent_sessions::SessionState::new(agent_sessions::AgentKind::ClaudeCode);
+        state.tool_calls = calls;
+        state
     }
 }
