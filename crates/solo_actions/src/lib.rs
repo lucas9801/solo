@@ -1146,5 +1146,10 @@ pub mod browser {
         /// link menu.
         #[serde(default)]
         pub in_solo: Option<bool>,
+        /// Switches to the tab of the same scheme, host and port, whatever
+        /// page it has moved to since (a development server's preview),
+        /// rather than only to a tab with this very address.
+        #[serde(default)]
+        pub reuse_origin: bool,
     }
 }

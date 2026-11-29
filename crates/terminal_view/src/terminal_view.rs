@@ -17,6 +17,7 @@ mod follow_working_directory;
 pub mod input;
 #[cfg(test)]
 mod link_corpus_tests;
+mod dev_server_preview;
 mod link_menu;
 #[cfg(windows)]
 mod lone_hosts;
@@ -1853,6 +1854,9 @@ fn subscribe_for_terminal_events(
                 }
                 Event::AgentResponse(response) => {
                     terminal_view.agent_response_reported(response, cx)
+                }
+                Event::DevServerStarted(server) => {
+                    terminal_view.dev_server_started(server.clone(), window, cx)
                 }
                 Event::Open(maybe_navigation_target) => match maybe_navigation_target {
                     MaybeNavigationTarget::Url(url) => {

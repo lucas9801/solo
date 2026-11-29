@@ -35,7 +35,7 @@ Solo 是一个给 AI agent 用的编辑器，基于 [Zed](https://github.com/zed
 - **发现和安装 agent：** + 菜单和空的终端栏列出你装了的 agent（Claude Code、Codex、Gemini CLI、Copilot CLI、OpenCode、Qwen Code 等）；**安装 agent…** 列出没装的，把安装命令填进新终端，由你按 Enter 运行。
 - **agent 看板：** 左侧栏列出所有 agent 和任务，等你回复的排在最前面；任务的 PR 会显示检查和新评论，有事要处理时通知你。
 - **agent 任务：** 一个任务一个 git worktree 和分支，互不干扰；做完合并、开 PR 或丢弃。工作区里有几个仓库时，一个任务可以同时横跨它们。[详细 →](features/parallel.md)
-- **内置浏览器：** 本机网页在终端旁边的标签页里打开；在页面上点选元素写批注，一次发给 agent，带上选择器、HTML 和截图。打开设置后，agent 也能在里面打开网页、点击、截图，你看着它操作。[详细 →](features/browser.md)
+- **内置浏览器：** 本机网页在终端旁边的标签页里打开，开发服务器起来后有“预览”按钮；在页面上点选元素写批注，一次发给 agent，带上选择器、HTML 和截图。打开设置后，agent 也能在里面打开网页、点击、截图，你看着它操作。[详细 →](features/browser.md)
 - **agent 也能指挥 Solo：** 终端里的 agent 可以用 `solo-cli agent` 查看、等待、给别的 agent 发消息，或者新开一个任务。
 
 ## 终端本身也好用

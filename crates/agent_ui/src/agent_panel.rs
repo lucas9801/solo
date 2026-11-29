@@ -2248,7 +2248,8 @@ impl AgentPanel {
                 | TerminalEvent::Notification { .. }
                 | TerminalEvent::AgentHook(_)
                 | TerminalEvent::AgentEditedFile(_)
-                | TerminalEvent::AgentResponse(_) => {}
+                | TerminalEvent::AgentResponse(_)
+                | TerminalEvent::DevServerStarted(_) => {}
             },
         );
 

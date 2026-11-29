@@ -195,9 +195,52 @@ pub fn same_page(a: &str, b: &str) -> bool {
     key(a) == key(b)
 }
 
+/// Whether two URLs have the same scheme, host and port, whatever their
+/// paths. `localhost`, `127.0.0.1` and `[::1]` are one host.
+pub fn same_origin(a: &str, b: &str) -> bool {
+    fn key(url: &str) -> Option<(String, String, u16)> {
+        let parsed = Url::parse(url).ok()?;
+        let host = match parsed.host()? {
+            Host::Domain(domain) => {
+                let domain = domain.trim_end_matches('.').to_ascii_lowercase();
+                if domain == "localhost" {
+                    "loopback".to_string()
+                } else {
+                    domain
+                }
+            }
+            Host::Ipv4(address) if address.is_loopback() => "loopback".to_string(),
+            Host::Ipv6(address) if address.is_loopback() => "loopback".to_string(),
+            Host::Ipv4(address) => address.to_string(),
+            Host::Ipv6(address) => address.to_string(),
+        };
+        Some((
+            parsed.scheme().to_string(),
+            host,
+            parsed.port_or_known_default()?,
+        ))
+    }
+    match (key(a), key(b)) {
+        (Some(a), Some(b)) => a == b,
+        _ => false,
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn same_origin_ignores_path_and_loopback_spelling() {
+        assert!(same_origin("http://localhost:5173/", "http://localhost:5173/app/x?y#z"));
+        assert!(same_origin("http://localhost:5173/", "http://127.0.0.1:5173/base/"));
+        assert!(same_origin("http://[::1]:5173/", "http://localhost:5173"));
+        assert!(!same_origin("http://localhost:5173/", "https://localhost:5173/"));
+        assert!(!same_origin("http://localhost:5173/", "http://localhost:5174/"));
+        assert!(!same_origin("http://localhost:5173/", "http://example.com:5173/"));
+        assert!(!same_origin("about:blank", "about:blank"));
+        assert!(same_origin("http://localhost/", "http://localhost:80/"));
+    }
 
     #[test]
     fn port_and_host_become_local_urls() {

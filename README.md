@@ -84,7 +84,7 @@ Each task gets its own git worktree and branch, so agents don't get in each othe
 
 ### Built-in browser
 
-Links to local addresses (localhost and the like) open in Solo, so you don't switch windows while developing. Pick elements on a page, comment on them, and send the comments to an agent at once, with their selectors, HTML, styles and screenshots. With a setting on, agents started in Solo's terminals can also open pages, click, fill in forms and take screenshots in this browser while you watch. [More →](docs/site/en/features/browser.md)
+Links to local addresses (localhost and the like) open in Solo, so you don't switch windows while developing, and a development server started in a terminal gets a Preview button next to the directory. Pick elements on a page, comment on them, and send the comments to an agent at once, with their selectors, HTML, styles and screenshots. With a setting on, agents started in Solo's terminals can also open pages, click, fill in forms and take screenshots in this browser while you watch. [More →](docs/site/en/features/browser.md)
 
 ![Built-in browser: OpenCode works on the todo page on the left, Solo's browser shows the page from the local server on the right, with the address bar, viewports and "Pick" in the toolbar](docs/media/en/browser.png)
 

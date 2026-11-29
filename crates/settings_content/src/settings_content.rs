@@ -1416,6 +1416,40 @@ pub struct BrowserSettingsContent {
     ///
     /// Default: false
     pub allow_agent_control: Option<bool>,
+    /// What to do when a development server starts in a terminal: a local
+    /// address it printed that a program under the terminal listens on.
+    ///
+    /// Default: "button"
+    pub dev_server_preview: Option<BrowserDevServerPreview>,
+}
+
+/// SOLO: what Solo does when a development server starts in a terminal.
+#[with_fallible_options]
+#[derive(
+    Clone,
+    Copy,
+    Debug,
+    Serialize,
+    Deserialize,
+    JsonSchema,
+    MergeFrom,
+    Default,
+    PartialEq,
+    strum::VariantArray,
+    strum::VariantNames,
+)]
+#[serde(rename_all = "snake_case")]
+pub enum BrowserDevServerPreview {
+    /// A preview button beside the terminal's directory.
+    #[default]
+    #[strum(serialize = "Show a preview button")]
+    Button,
+    /// Opens the address in Solo's browser.
+    #[strum(serialize = "Open it automatically")]
+    AutoOpen,
+    /// Does nothing.
+    #[strum(serialize = "Do nothing")]
+    Off,
 }
 
 #[with_fallible_options]
