@@ -1,0 +1,10 @@
+title: parser
+---
+› explain the parser
+
+• The lexer reads one token at a time and hands it to the parser, which builds
+  the tree from the left. When a token doesn't fit, the parser reports the
+
+› Implement {feature}
+
+  ? for shortcuts                                       94% context left

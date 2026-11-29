@@ -166,7 +166,10 @@ the directory, branch and command, the tokens and time of the turn and the
 session, and how fast the model answers: the time to the first token and the
 output speed of the latest request and their session averages. While Solo is
 in the background, you get a desktop notification when an agent needs your
-input. A notification when an agent stops after working for a while is off by
+input. When Codex fails a request (say, an exceeded quota) it doesn't report the
+end of the turn: if the screen shows its empty input box for 3 seconds, with no
+work or question on it, Solo counts the turn as ended, as if it had stopped. A
+notification when an agent stops after working for a while is off by
 default; turn it on in Settings > Terminal > Notifications
 (`agent_stopped_notifications`).
 
