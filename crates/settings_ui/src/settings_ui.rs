@@ -3524,16 +3524,13 @@ impl SettingsWindow {
             .child(Label::new("/").color(Color::Muted))
             .children(
                 itertools::intersperse(
-                    std::iter::once(self.current_page().title.into()).chain(
-                        self.sub_page_stack
+                    breadcrumb_titles(
+                        self.current_page().title,
+                        &self
+                            .sub_page_stack
                             .iter()
-                            .enumerate()
-                            .flat_map(|(index, page)| {
-                                (index == 0)
-                                    .then(|| page.section_header.clone())
-                                    .into_iter()
-                                    .chain(std::iter::once(page.link.title.clone()))
-                            }),
+                            .map(|page| (page.section_header.clone(), page.link.title.clone()))
+                            .collect::<Vec<_>>(),
                     ),
                     "/".into(),
                 )
@@ -5375,6 +5372,23 @@ fn stop_recording_voice_shortcut(cx: &mut App) {
     drop(state);
 }
 
+/// The names a sub-page's breadcrumb shows after the scope: the page, the
+/// section the first sub-page's link is in (unless it has the page's own name,
+/// as the Browser section of the Browser page), then each sub-page.
+fn breadcrumb_titles(
+    page_title: &str,
+    sub_pages: &[(SharedString, SharedString)],
+) -> Vec<SharedString> {
+    let mut titles = vec![SharedString::from(page_title.to_string())];
+    for (index, (section_header, title)) in sub_pages.iter().enumerate() {
+        if index == 0 && section_header.as_ref() != page_title {
+            titles.push(section_header.clone());
+        }
+        titles.push(title.clone());
+    }
+    titles
+}
+
 /// SOLO: the shortcut of voice input, as its button shows it.
 fn voice_shortcut_text(cx: &App) -> SharedString {
     if cx
@@ -5872,6 +5886,27 @@ pub mod test {
     use credentials_provider::test_support::FakeCredentialsProvider;
     use language_model::{ApiKeyState, EnvVar, LanguageModelProviderState, LanguageModelRegistry};
     use language_models::provider::open_ai_compatible::OpenAiCompatibleLanguageModelProvider;
+
+    // A section named like its page isn't named twice in the breadcrumb:
+    // "Browser / Always Allowed Websites", not "Browser / Browser / ...".
+    #[test]
+    fn test_breadcrumb_does_not_repeat_the_page_name() {
+        let pair = |section: &str, title: &str| (SharedString::from(section.to_string()), SharedString::from(title.to_string()));
+        let shown = |titles: Vec<SharedString>| titles.iter().map(|title| title.to_string()).collect::<Vec<_>>();
+        assert_eq!(
+            shown(breadcrumb_titles("Browser", &[pair("Browser", "Always Allowed Websites")])),
+            ["Browser", "Always Allowed Websites"]
+        );
+        // A section with its own name stays, and deeper pages follow.
+        assert_eq!(
+            shown(breadcrumb_titles(
+                "AI",
+                &[pair("Agent Servers", "MCP Servers"), pair("MCP Servers", "Add")]
+            )),
+            ["AI", "Agent Servers", "MCP Servers", "Add"]
+        );
+        assert_eq!(shown(breadcrumb_titles("Browser", &[])), ["Browser"]);
+    }
 
     // SOLO: recording a shortcut for voice input.
     #[test]
