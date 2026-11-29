@@ -534,7 +534,7 @@ impl Project {
                                         &mut env,
                                     );
                                 }
-                                // SOLO: Solo's browser, for agents, when allowed.
+                                // SOLO: SOLO_BROWSER_CDP, when the debugging port is open.
                                 terminal::shell_integration::integrate_browser(
                                     path_style.is_windows(),
                                     &mut env,

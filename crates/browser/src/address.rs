@@ -62,9 +62,18 @@ pub fn is_allowed_in_solo(url: &Url) -> bool {
 }
 
 /// localhost, 127.0.0.1 (all of 127/8), [::1], *.localhost, and local files.
+/// A file on another computer (`file://server/share/a.html`, `\\server\share`)
+/// is not local: opening it connects to that computer, sending it the
+/// person's Windows credentials.
 pub fn is_local(url: &Url) -> bool {
     if url.scheme() == "file" {
-        return true;
+        return match url.host() {
+            None => true,
+            Some(Host::Domain(domain)) => {
+                domain.is_empty() || domain.eq_ignore_ascii_case("localhost")
+            }
+            Some(_) => false,
+        };
     }
     match url.host() {
         Some(Host::Domain(domain)) => {
@@ -476,6 +485,10 @@ mod tests {
         assert!(local("http://[::1]:3000/"));
         assert!(local("http://app.localhost/"));
         assert!(local("file:///C:/site/index.html"));
+        assert!(local("file://localhost/C:/site/index.html"));
+        // Another computer's share: not this one.
+        assert!(!local("file://server/share/index.html"));
+        assert!(!local("file://192.168.1.9/share/index.html"));
         assert!(!local("http://localhost.example.com/"));
         assert!(!local("http://192.168.1.2/"));
         assert!(!local("https://example.com/"));

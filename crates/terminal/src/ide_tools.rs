@@ -2,7 +2,10 @@
 //! server (the `solo_ide_tools` crate) on the loopback interface that answers
 //! workspace symbol, definition, reference and diagnostics queries from the
 //! language servers Solo already runs, for the workspace the terminal belongs
-//! to. Turned off with the `terminal.ide_tools` setting.
+//! to, and lets them use Solo's browser (open pages, read, click, type,
+//! screenshots; see the `browser` crate). Turned off with the
+//! `terminal.ide_tools` setting; the browser tools also with
+//! `browser.agent_browser`.
 //!
 //! Each workspace has its own token, which only its terminals get (in
 //! `SOLO_IDE_TOKEN`), so an agent can only ask about its own workspace.
@@ -26,7 +29,7 @@ pub const TOKEN_ENV: &str = "SOLO_IDE_TOKEN";
 /// The environment variable with the server's URL.
 pub const URL_ENV: &str = "SOLO_IDE_MCP_URL";
 /// The environment variable with the `--mcp-config` file the `claude`
-/// wrapper passes. Solo's browser adds its server to the same file.
+/// wrapper passes.
 pub const CLAUDE_MCP_CONFIG_ENV: &str = "SOLO_CLAUDE_MCP_CONFIG";
 /// How long Codex waits for a tool: a language server that just started may
 /// take a while to answer.
@@ -37,6 +40,17 @@ const CODEX_TOOL_TIMEOUT_SECS: u32 = 120;
 pub struct Endpoint {
     pub url: String,
     pub token: String,
+}
+
+impl Endpoint {
+    /// The endpoint as `agent` (claude, codex) calls it: the browser's banner
+    /// and its question about a website name the agent.
+    pub fn for_agent(&self, agent: &str) -> Endpoint {
+        Endpoint {
+            url: format!("{}?agent={agent}", self.url),
+            token: self.token.clone(),
+        }
+    }
 }
 
 /// Gives the endpoint for a project (`project::Project`, which this crate
@@ -67,7 +81,7 @@ fn add_endpoint(endpoint: &Endpoint, env: &mut HashMap<String, String>) {
         let existing = env
             .get(CLAUDE_MCP_CONFIG_ENV)
             .and_then(|path| std::fs::read_to_string(path).ok());
-        match write_claude_mcp_config(endpoint, existing.as_deref()) {
+        match write_claude_mcp_config(&endpoint.for_agent("claude"), existing.as_deref()) {
             Ok(path) => {
                 env.insert(CLAUDE_MCP_CONFIG_ENV.to_string(), path);
             }
@@ -79,7 +93,7 @@ fn add_endpoint(endpoint: &Endpoint, env: &mut HashMap<String, String>) {
         args.push('\n');
     }
     args.push_str("-c\n");
-    args.push_str(&codex_override(&endpoint.url));
+    args.push_str(&codex_override(&endpoint.for_agent("codex").url));
 }
 
 /// SOLO: Adds the loopback addresses to a terminal's `NO_PROXY`, for agents
@@ -197,7 +211,7 @@ mod tests {
         let config: serde_json::Value = serde_json::from_str(&config).unwrap();
         let server = &config["mcpServers"][SERVER_NAME];
         assert_eq!(server["type"], "http");
-        assert_eq!(server["url"], "http://127.0.0.1:41234/mcp");
+        assert_eq!(server["url"], "http://127.0.0.1:41234/mcp?agent=claude");
         assert_eq!(server["headers"]["Authorization"], "Bearer abc123");
 
         let codex: Vec<&str> = env["SOLO_CODEX_ARGS"].split('\n').collect();
@@ -207,7 +221,7 @@ mod tests {
                 "-c",
                 "hooks=x",
                 "-c",
-                "mcp_servers.solo-ide={url='http://127.0.0.1:41234/mcp',bearer_token_env_var='SOLO_IDE_TOKEN',tool_timeout_sec=120}",
+                "mcp_servers.solo-ide={url='http://127.0.0.1:41234/mcp?agent=codex',bearer_token_env_var='SOLO_IDE_TOKEN',tool_timeout_sec=120}",
             ]
         );
         // The override is TOML Codex can read.
@@ -265,25 +279,25 @@ mod tests {
 
     #[test]
     fn keeps_the_servers_already_passed_to_claude() {
-        let existing = r#"{"mcpServers":{"solo-browser":{"type":"stdio","command":"npx"}}}"#;
+        let existing = r#"{"mcpServers":{"other-server":{"type":"stdio","command":"npx"}}}"#;
         let config = claude_mcp_config(&endpoint(), Some(existing));
-        assert_eq!(config["mcpServers"]["solo-browser"]["command"], "npx");
+        assert_eq!(config["mcpServers"]["other-server"]["command"], "npx");
         assert_eq!(config["mcpServers"][SERVER_NAME]["type"], "http");
 
         let config = claude_mcp_config(&endpoint(), Some("not json"));
         assert_eq!(config["mcpServers"].as_object().unwrap().len(), 1);
     }
 
-    /// After Solo's browser added its server (`integrate_browser`, which
-    /// runs first), both reach Claude Code in one file and Codex in two
-    /// overrides.
+    /// After another server was added to the file and to Codex's arguments
+    /// (as `integrate_browser` once did), both reach Claude Code in one file
+    /// and Codex in two overrides.
     #[test]
-    fn comes_with_the_browsers_server() {
+    fn comes_with_other_servers() {
         let dir = tempfile::tempdir().unwrap();
         let browser = dir.path().join("browser-mcp.json");
         std::fs::write(
             &browser,
-            r#"{"mcpServers":{"solo-browser":{"type":"stdio","command":"npx","args":["-y"]}}}"#,
+            r#"{"mcpServers":{"other-server":{"type":"stdio","command":"npx","args":["-y"]}}}"#,
         )
         .unwrap();
         let mut env = HashMap::default();
@@ -294,18 +308,18 @@ mod tests {
         );
         env.insert(
             "SOLO_CODEX_ARGS".to_string(),
-            "-c\nhooks=x\n-c\nmcp_servers.solo-browser={command='npx'}".to_string(),
+            "-c\nhooks=x\n-c\nmcp_servers.other-server={command='npx'}".to_string(),
         );
         add_endpoint(&endpoint(), &mut env);
 
         let config = std::fs::read_to_string(&env[CLAUDE_MCP_CONFIG_ENV]).unwrap();
         let config: serde_json::Value = serde_json::from_str(&config).unwrap();
         let servers = config["mcpServers"].as_object().unwrap();
-        assert_eq!(servers["solo-browser"]["command"], "npx");
+        assert_eq!(servers["other-server"]["command"], "npx");
         assert_eq!(servers[SERVER_NAME]["type"], "http");
         let codex: Vec<&str> = env["SOLO_CODEX_ARGS"].split('\n').collect();
         assert_eq!(codex.len(), 6);
-        assert!(codex[3].starts_with("mcp_servers.solo-browser="));
+        assert!(codex[3].starts_with("mcp_servers.other-server="));
         assert_eq!(codex[4], "-c");
         assert!(codex[5].starts_with("mcp_servers.solo-ide="));
     }
@@ -396,7 +410,7 @@ mod tests {
         );
         assert_eq!(
             args("codex"),
-            "-c mcp_servers.solo-ide={url='http://127.0.0.1:41234/mcp',bearer_token_env_var='SOLO_IDE_TOKEN',tool_timeout_sec=120} exec hi"
+            "-c mcp_servers.solo-ide={url='http://127.0.0.1:41234/mcp?agent=codex',bearer_token_env_var='SOLO_IDE_TOKEN',tool_timeout_sec=120} exec hi"
         );
     }
 

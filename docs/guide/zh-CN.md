@@ -175,12 +175,15 @@ PR 出现失败的检查、新的评论或者可以合并时，各发一次桌�
 
 **截图。** **截图** 有 **可见区域**、**整页**（最高 16000 像素）和 **框选区域**（在截下来的页面图片上拖出一块，不是在页面本身上拖）。比窗口高很多的页面按窗口宽度显示，用鼠标滚轮上下滚动。截完图片盖在页面上标注：方框、画笔、箭头、文字、撤销，下面一行写说明；**发给 agent** 把图片路径、页面地址、说明和页面报错粘贴到 agent 的输入里（不自动发送），**取消** 丢掉图片。图片存在 `%LOCALAPPDATA%\Solo\browser\shots`，保留一周。没有 agent 在运行时，文字复制到剪贴板。
 
-**让 agent 操作浏览器。** 打开 设置 › 浏览器 › **允许 agent 操作浏览器**（默认关闭，重启 Solo 后生效）后，Solo 浏览器会在 127.0.0.1 上开一个随机的调试端口，之后在 Solo 终端里新启动的 agent 可以在里面打开网页、读取、点击、填表、截图，你能看着它操作。**这包括你已登录的网页，而且本机任何找到这个端口的程序都能这样做**，所以只在需要时打开。
+**让 agent 操作浏览器。** Solo 终端里的 Claude Code 和 Codex 可以在 Solo 浏览器里打开网页、读取、点击、输入、等页面、截图，还能读控制台报错和网络请求。不用装任何东西（不需要 Node.js），也不开调试端口：这些工具由 Solo 自己执行，和 IDE 工具放在一起（和它们一样要 `terminal.ide_tools` 开着），agent 凭自己项目的随机令牌调用，所以只能操作自己项目的标签。设置 › 浏览器 › **agent 使用浏览器** 可以关掉（默认开）。
 
-- Claude Code 会多一个名叫 `solo-browser` 的 MCP 服务器（Playwright MCP，用 `npx` 运行，需要 Node.js）：`claude` 包装函数在 `--settings` 前加上 `--mcp-config`，叠加在你自己的 MCP 服务器上，不改动它们。和包装函数一样，需要 `"claude_code_hooks"` 开着。
-- Codex 通过每次会话的 `-c mcp_servers.solo-browser=...` 得到同一个服务器（需要 `"codex_hooks"`）。
-- 每个终端都有 `SOLO_BROWSER_CDP=http://127.0.0.1:<端口>`。其他 agent（Copilot CLI、OpenCode）可以在自己的 MCP 配置里加一个运行 `npx -y @playwright/mcp@0.0.85 --cdp-endpoint $SOLO_BROWSER_CDP` 的服务器。
-- 网页里打开的新窗口显示为编辑区里的标签页，不抢焦点。agent 自己新建的标签页（Playwright 的“新标签页”）会在 Solo 外面单独开一个窗口，所以让 agent 用已经打开的标签页。至少要开着一个浏览器标签页，agent 才能找到浏览器。
+- **哪些标签。** 只有 agent 自己开的标签和你共享的标签。它开的标签显示在编辑区里（不抢焦点），标签图标右下角有这个 agent 的小图标，并且用单独的浏览数据，看不到你登录过的网站。想让它在你已登录的网页上干活：打开标签的 `⋯` 菜单，选 **共享给 agent**；**停止共享给 agent** 收回。你其他的标签 agent 都看不到。
+- **操作时**，工具栏下面有一条横幅“claude 正在操作这个标签”，显示当前动作；点 **停止** 立刻收回：agent 之后的调用都会失败，错误说明里告诉它不要重试。
+- **本机以外的网站先问你。** localhost、127.0.0.1、[::1]、`*.localhost` 和本地 HTML 文件不用问；其他网站弹出一张卡片：**拒绝**、**允许一次**、**总是允许这个网站**。“总是允许”按项目记在 `browser.agent_allowed_sites` 里（设置 › 浏览器 › **总是允许的网站** 显示个数，可以全部删除；删单个网站请编辑 settings.json）。设置 › 浏览器 › **agent 打开外部网站** 也可以改成“都允许”。agent 正在操作的标签里，链接、重定向或脚本跳到这类网站时也会同样先问（回答之前这次加载被取消）；你自己在地址栏输入的网址不拦。
+- **工具：** `browser_open`、`browser_tabs`、`browser_read`（把页面读成文字，带 `[ref=e3]` 这样的引用）、`browser_click`、`browser_type`、`browser_press_key`、`browser_wait`（等文字出现或网络空闲）、`browser_screenshot`（PNG 存在 `%LOCALAPPDATA%\Solo\browser\agent-screenshots`，保留一周）、`browser_console`、`browser_network`、`browser_eval`、`browser_close`（只能关它自己开的标签）。每个都可以带 `tab` 指定标签。agent 在 MCP 工具列表里能看到每个工具和参数的说明。
+- **覆盖范围和限制。** Solo 只询问顶层页面的跳转：页面请求的图片、脚本等子资源、iframe 和 `browser_eval` 发出的请求都不会询问。agent 在共享标签里操作过之后，不是你自己发起的跳转（定时器、重定向、meta refresh）去别的网站时会先问你，直到你自己导航一次。共享的标签里，agent 带着你的登录状态执行 JS，看到的和你看到的一样，所以只共享你愿意给它看的页面。共享标签打开的新窗口不共享。agent 开的标签用同一个浏览数据（SoloAgent），所有项目共用，重启后保留；同一项目终端里的任何 agent 都能用另一个 agent 开的标签。别的电脑上的网站（`file://server/share/...`、`\server\share`）也算外部网站。
+- **不支持 MCP 的其他工具**可以用调试端口：设置 › 浏览器 › **开放调试端口**（默认关闭；原来叫“允许 agent 操作浏览器”，值仍是 `browser.allow_agent_control`；重启 Solo 后生效）。打开后每个终端都有 `SOLO_BROWSER_CDP=http://127.0.0.1:<端口>`。**本机任何找到这个端口的程序都能完全控制浏览器，包括你已登录的网页**，所以只在需要时打开。Claude Code 和 Codex 不再因为它得到 Playwright 服务器。
+- 网页里打开的新窗口显示为编辑区里的标签页，不抢焦点，和打开它的网页用同样的浏览数据。
 
 ### 更新重启、甚至崩溃，都不打断 agent
 每个终端的 shell 跑在一个小的后台进程 `solo-terminal-host.exe` 里。Solo 更新重启（“更新并重启”，或商店版的更新），甚至崩溃时，正在运行东西（agent，或者编译之类的命令）的终端会在那里继续跑；Solo 再打开那个工作区时会自动连回去，期间的输出也都在，agent 也照样认得出来（状态点、标签上的名字）。空闲的 shell 还是随 Solo 一起结束；关掉终端标签会结束里面运行的东西。

@@ -41,6 +41,11 @@ Console errors, uncaught exceptions (with file and line) and failed requests (st
 
 ## Letting agents use the browser
 
-With Settings > Browser > **Allow Agents to Control the Browser** on (off by default; takes effect after Solo restarts), Claude Code and Codex started afterwards in Solo's terminals get Playwright MCP (Node.js is needed) and can open pages, read them, click, fill in forms and take screenshots in this browser while you watch. Other agents can connect through the terminal's `SOLO_BROWSER_CDP`.
+Claude Code and Codex in Solo's terminals can open pages in this browser, read them, click, type, take screenshots and read the console and network, while you watch. Nothing to install (no Node.js) and no debugging port.
 
-This also lets agents use pages you are signed in to, and any program on this computer that finds the debugging port can do the same, so turn it on only while you need it. See the [user guide](../../../guide/en.md#the-browser) for details.
+- They work in tabs they open (in the editor area, with the agent's logo on the icon and browsing data of their own, so none of your logins) and in tabs you share: `⋯` menu > **Share with Agent**. Your other tabs are invisible to them.
+- A banner under the toolbar says what the agent is doing; **Stop** takes the tab back at once.
+- localhost and local files open without asking. Any other website asks first: **Deny**, **Allow Once** or **Always Allow This Site** (kept for the project).
+- Settings > Browser: **Agents Can Use the Browser** (on), **Websites Agents Open** (ask for each site), and **Open Debugging Port** (off) for other tools that don't speak MCP: any program on this computer that finds the port controls the whole browser, signed-in pages included, so turn it on only while you need it.
+
+See the [user guide](../../../guide/en.md#the-browser) for details.

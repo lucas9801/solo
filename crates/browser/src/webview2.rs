@@ -23,6 +23,8 @@ use std::{
 use anyhow::{Context as _, Result, anyhow};
 use futures::channel::mpsc::UnboundedSender;
 use gpui::Modifiers;
+
+use crate::host::{NavigationGuard, Profile};
 use webview2_com::{
     AcceleratorKeyPressedEventHandler, CallDevToolsProtocolMethodCompletedHandler,
     ClearBrowsingDataCompletedHandler, ContentLoadingEventHandler, CoreWebView2EnvironmentOptions,
@@ -83,16 +85,20 @@ pub enum HostEvent {
     /// A navigation finished loading the page. A failed one does not send this.
     NavigationSucceeded,
     /// The page is about to go to `url`: what was reported about the old
-    /// page is out of date.
+    /// page is out of date. Not sent for a load the navigation guard cancelled.
     Navigating(String),
     /// A new document started loading (the navigation was not cancelled).
     ContentLoading,
-    /// A DevTools Protocol event the tab subscribed to (see
-    /// [`crate::page_log::EVENTS`]), with its parameters as JSON.
-    Devtools {
-        method: String,
+    /// A DevTools Protocol event, with its parameters as JSON: the page-error
+    /// events every tab watches (see [`crate::page_log::EVENTS`]) and the ones
+    /// the owner subscribed to with [`WebViewHost::subscribe_devtools_events`].
+    /// Each event name is subscribed once, so an event comes once.
+    DevTools {
+        name: String,
         params: String,
     },
+    /// The navigation guard refused a page load (already cancelled).
+    NavigationBlocked(String),
 }
 
 /// A window the page asked for, held open until a new tab's web view takes
@@ -100,6 +106,8 @@ pub enum HostEvent {
 /// page as theirs). Dropping it unused cancels the window.
 pub struct NewWindowRequest {
     pub url: String,
+    /// WebView2 says the person opened it (a click), not a script.
+    pub user_initiated: bool,
     args: ICoreWebView2NewWindowRequestedEventArgs,
     deferral: Option<ICoreWebView2Deferral>,
 }
@@ -408,11 +416,16 @@ fn call_devtools_method(
 }
 
 /// Has the page report its console errors and failed requests as
-/// [`HostEvent::Devtools`]. Needs no debugging port: the events come through
-/// the web view itself.
-fn watch_page_issues(webview: &ICoreWebView2, events: &UnboundedSender<HostEvent>) -> Result<()> {
+/// [`HostEvent::DevTools`]. Needs no debugging port: the events come through
+/// the web view itself. `names` are the events of [`crate::page_log::EVENTS`]
+/// not subscribed yet (see `Inner::events_subscribed`).
+fn watch_page_issues(
+    webview: &ICoreWebView2,
+    events: &UnboundedSender<HostEvent>,
+    names: &[&str],
+) -> Result<()> {
     let mut token = 0i64;
-    for name in crate::page_log::EVENTS {
+    for name in names {
         let receiver = unsafe { webview.GetDevToolsProtocolEventReceiver(&HSTRING::from(*name))? };
         let tx = events.clone();
         let method = name.to_string();
@@ -422,8 +435,8 @@ fn watch_page_issues(webview: &ICoreWebView2, events: &UnboundedSender<HostEvent
                     if let Some(args) = args {
                         let mut params = PWSTR::null();
                         args.ParameterObjectAsJson(&mut params)?;
-                        tx.unbounded_send(HostEvent::Devtools {
-                            method: method.clone(),
+                        tx.unbounded_send(HostEvent::DevTools {
+                            name: method.clone(),
                             params: take_pwstr(params),
                         })
                         .ok();
@@ -467,22 +480,30 @@ struct Inner {
     pending_focus: bool,
     placement: Option<Placement>,
     closed: bool,
+    events_subscribed: HashSet<String>,
 }
 
 pub struct WebViewHost {
     parent: HWND,
     container: HWND,
     inner: Rc<RefCell<Inner>>,
+    events: UnboundedSender<HostEvent>,
 }
+
+/// The name of the WebView2 profile agents' tabs use: its cookies, cache and
+/// storage are apart from the ones of the person's own tabs.
+const AGENT_PROFILE: &str = "SoloAgent";
 
 impl WebViewHost {
     pub fn new(
         parent: HWND,
         config: &EnvironmentConfig,
+        profile: Profile,
         url: Option<String>,
         adopt: Option<NewWindowRequest>,
         events: UnboundedSender<HostEvent>,
         forwarded: Rc<RefCell<ForwardedKeys>>,
+        guard: Option<NavigationGuard>,
     ) -> Result<Self> {
         let container = unsafe {
             CreateWindowExW(
@@ -510,6 +531,7 @@ impl WebViewHost {
         }));
 
         let weak_inner = Rc::downgrade(&inner);
+        let host_events = events.clone();
         environment_or_wait(
             config,
             Box::new(move |environment| {
@@ -520,11 +542,13 @@ impl WebViewHost {
                     Ok(environment) => {
                         if let Err(error) = create_controller(
                             &environment,
+                            profile,
                             parent,
                             container,
                             inner,
                             events.clone(),
                             forwarded,
+                            guard,
                         ) {
                             events
                                 .unbounded_send(HostEvent::Failed(format!("{error:#}")))
@@ -542,6 +566,7 @@ impl WebViewHost {
             parent,
             container,
             inner,
+            events: host_events,
         })
     }
 
@@ -687,6 +712,57 @@ impl WebViewHost {
             return;
         };
         call_devtools_method(&webview, method, params_json, callback);
+    }
+
+    /// Reports the DevTools Protocol events `names` (like `Runtime.consoleAPICalled`)
+    /// as [`HostEvent::DevTools`]. The domains that send them still have to be
+    /// enabled with [`Self::call_devtools`]. Each name is subscribed once.
+    pub fn subscribe_devtools_events(&self, names: &[&str]) {
+        let Some(webview) = self.webview() else {
+            return;
+        };
+        for name in names {
+            if !self
+                .inner
+                .borrow_mut()
+                .events_subscribed
+                .insert((*name).to_string())
+            {
+                continue;
+            }
+            unsafe {
+                let receiver = match webview.GetDevToolsProtocolEventReceiver(&HSTRING::from(*name))
+                {
+                    Ok(receiver) => receiver,
+                    Err(error) => {
+                        log::warn!("WebView2 event receiver {name}: {error}");
+                        continue;
+                    }
+                };
+                let tx = self.events.clone();
+                let event_name = (*name).to_string();
+                let mut token = 0i64;
+                receiver
+                    .add_DevToolsProtocolEventReceived(
+                        &DevToolsProtocolEventReceivedEventHandler::create(Box::new(
+                            move |_, args| {
+                                if let Some(args) = args {
+                                    let mut params = PWSTR::null();
+                                    args.ParameterObjectAsJson(&mut params)?;
+                                    tx.unbounded_send(HostEvent::DevTools {
+                                        name: event_name.clone(),
+                                        params: take_pwstr(params),
+                                    })
+                                    .ok();
+                                }
+                                Ok(())
+                            },
+                        )),
+                        &mut token,
+                    )
+                    .log_failure("add_DevToolsProtocolEventReceived");
+            }
+        }
     }
 
     /// Runs a script in the page; the callback gets its result as JSON.
@@ -843,11 +919,13 @@ fn apply_placement(
 
 fn create_controller(
     environment: &ICoreWebView2Environment,
+    profile: Profile,
     parent: HWND,
     container: HWND,
     inner: Rc<RefCell<Inner>>,
     events: UnboundedSender<HostEvent>,
     forwarded: Rc<RefCell<ForwardedKeys>>,
+    guard: Option<NavigationGuard>,
 ) -> Result<()> {
     let weak_inner = Rc::downgrade(&inner);
     let handler = CreateCoreWebView2ControllerCompletedHandler::create(Box::new(
@@ -884,6 +962,7 @@ fn create_controller(
                 &inner,
                 events.clone(),
                 forwarded.clone(),
+                guard.clone(),
             ) {
                 events
                     .unbounded_send(HostEvent::Failed(format!("{error:#}")))
@@ -893,9 +972,24 @@ fn create_controller(
         },
     ));
     unsafe {
-        environment
-            .CreateCoreWebView2Controller(container, &handler)
-            .context("CreateCoreWebView2Controller")
+        match profile {
+            Profile::User => environment
+                .CreateCoreWebView2Controller(container, &handler)
+                .context("CreateCoreWebView2Controller"),
+            // Never falls back to the person's profile: a runtime too old
+            // for profiles can't show an agent's tab.
+            Profile::Agent => {
+                let environment = environment
+                    .cast::<ICoreWebView2Environment10>()
+                    .context("this WebView2 runtime is too old for the agents' browsing data")?;
+                let options = environment.CreateCoreWebView2ControllerOptions()?;
+                let name = HSTRING::from(AGENT_PROFILE);
+                options.SetProfileName(PCWSTR(name.as_ptr()))?;
+                environment
+                    .CreateCoreWebView2ControllerWithOptions(container, &options, &handler)
+                    .context("CreateCoreWebView2ControllerWithOptions")
+            }
+        }
     }
 }
 
@@ -906,6 +1000,7 @@ fn setup_controller(
     inner: &Rc<RefCell<Inner>>,
     events: UnboundedSender<HostEvent>,
     forwarded: Rc<RefCell<ForwardedKeys>>,
+    guard: Option<NavigationGuard>,
 ) -> Result<()> {
     unsafe {
         let webview = controller.CoreWebView2()?;
@@ -971,9 +1066,23 @@ fn setup_controller(
                     let mut uri = PWSTR::null();
                     match args.Uri(&mut uri) {
                         Ok(()) => {
-                            tx.unbounded_send(HostEvent::Navigating(take_pwstr(uri)))
-                                .ok();
+                            let uri = take_pwstr(uri);
+                            // The guard decides first, before anything hears
+                            // of the load: a cancelled one is not a new page.
+                            if let Some(guard) = &guard {
+                                let mut user = BOOL::default();
+                                args.IsUserInitiated(&mut user)?;
+                                if !guard(&uri, user.as_bool()) {
+                                    args.SetCancel(true)?;
+                                    tx.unbounded_send(HostEvent::NavigationBlocked(uri)).ok();
+                                    return Ok(());
+                                }
+                            }
+                            tx.unbounded_send(HostEvent::Navigating(uri)).ok();
                         }
+                        // With a guard, an address that can't be read is an
+                        // error, as before; without one it is only logged.
+                        Err(error) if guard.is_some() => return Err(error),
                         Err(error) => log::warn!("WebView2 navigation address: {error}"),
                     }
                 }
@@ -1058,11 +1167,14 @@ fn setup_controller(
                 if let Some(args) = args {
                     let mut uri = PWSTR::null();
                     args.Uri(&mut uri)?;
+                    let mut user = BOOL::default();
+                    args.IsUserInitiated(&mut user)?;
                     // The new tab's web view is created after this handler
                     // returns (creating it inside would deadlock).
                     let deferral = args.GetDeferral()?;
                     tx.unbounded_send(HostEvent::NewWindow(NewWindowRequest {
                         url: take_pwstr(uri),
+                        user_initiated: user.as_bool(),
                         args,
                         deferral: Some(deferral),
                     }))
@@ -1149,7 +1261,17 @@ fn setup_controller(
         if let Some(mut adopt) = adopt {
             adopt.complete(Some(&webview));
         }
-        if let Err(error) = watch_page_issues(&webview, &events) {
+        // Through the same set as `subscribe_devtools_events`, so an event
+        // agents also ask for is not reported twice.
+        let page_issue_events: Vec<&str> = {
+            let mut inner = inner.borrow_mut();
+            crate::page_log::EVENTS
+                .iter()
+                .copied()
+                .filter(|name| inner.events_subscribed.insert((*name).to_string()))
+                .collect()
+        };
+        if let Err(error) = watch_page_issues(&webview, &events, &page_issue_events) {
             log::warn!("watching the page for errors: {error:#}");
         }
         let placement = inner.borrow().placement.clone();

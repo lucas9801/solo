@@ -13,7 +13,7 @@ use crate::{
     SettingsPage, SettingsPageItem, SubPageLink, USER, active_language, all_language_names,
     record_voice_shortcut, voice_shortcut_text,
     pages::{
-        render_edit_prediction_setup_page, render_external_agents_page, render_llm_providers_page,
+        render_agent_websites_page, render_edit_prediction_setup_page, render_external_agents_page, render_llm_providers_page,
         render_mcp_servers_page, render_sandbox_settings_page, render_skills_setup_page,
         render_tool_permissions_setup_page,
     },
@@ -9522,7 +9522,7 @@ fn without_threads_sidebar(
 
 /// SOLO: Solo's built-in browser.
 fn browser_page() -> SettingsPage {
-    fn browser_section() -> [SettingsPageItem; 4] {
+    fn browser_section() -> [SettingsPageItem; 7] {
         [
             SettingsPageItem::SectionHeader("Browser"),
             SettingsPageItem::SettingItem(SettingItem {
@@ -9543,8 +9543,63 @@ fn browser_page() -> SettingsPage {
                 files: USER,
             }),
             SettingsPageItem::SettingItem(SettingItem {
-                title: "Allow Agents to Control the Browser",
-                description: "Agents started in Solo's terminal afterwards can open, read and click pages in Solo's browser, including signed-in pages. Needs Node.js. Takes effect after Solo restarts.",
+                title: "Agents Can Use the Browser",
+                description: "Claude Code and Codex in Solo's terminals can open pages in Solo's browser, read them, click, type and take screenshots, in tabs they open (with their own browsing data) and tabs you share with them. Needs no Node.js.",
+                field: Box::new(SettingField {
+                    organization_override: None,
+                    json_path: Some("browser.agent_browser"),
+                    pick: |settings_content| {
+                        settings_content.browser.as_ref()?.agent_browser.as_ref()
+                    },
+                    write: |settings_content, value, _| {
+                        settings_content.browser.get_or_insert_default().agent_browser = value;
+                    },
+                }),
+                metadata: None,
+                files: USER,
+            }),
+            SettingsPageItem::SettingItem(SettingItem {
+                title: "Websites Agents Open",
+                description: "Whether an agent asks before it opens a website outside this computer. localhost and local files never ask.",
+                field: Box::new(SettingField {
+                    organization_override: None,
+                    json_path: Some("browser.agent_external_sites"),
+                    pick: |settings_content| {
+                        settings_content
+                            .browser
+                            .as_ref()?
+                            .agent_external_sites
+                            .as_ref()
+                    },
+                    write: |settings_content, value, _| {
+                        settings_content
+                            .browser
+                            .get_or_insert_default()
+                            .agent_external_sites = value;
+                    },
+                }),
+                metadata: Some(Box::new(SettingsFieldMetadata {
+                    should_do_titlecase: Some(false),
+                    ..Default::default()
+                })),
+                files: USER,
+            }),
+            SettingsPageItem::SubPageLink(SubPageLink {
+                title: "Always Allowed Websites".into(),
+                r#type: Default::default(),
+                json_path: Some("browser.agent_allowed_sites"),
+                description: Some(
+                    "Websites agents may always open, kept for each project. Remove them one by one or all at once."
+                        .into(),
+                ),
+                search_aliases: &["agent", "allowed sites", "browser", "websites"],
+                in_json: true,
+                files: USER,
+                render: render_agent_websites_page,
+            }),
+            SettingsPageItem::SettingItem(SettingItem {
+                title: "Open Debugging Port",
+                description: "For tools that don't speak MCP: open a debugging port on 127.0.0.1 and give terminals SOLO_BROWSER_CDP. Any program on this computer that finds the port controls the whole browser, signed-in pages included. Takes effect after Solo restarts.",
                 field: Box::new(SettingField {
                     organization_override: None,
                     json_path: Some("browser.allow_agent_control"),

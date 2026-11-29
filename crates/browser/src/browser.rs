@@ -6,6 +6,7 @@
 //! which picks Solo's browser or the system browser per the "open links" setting.
 
 pub mod address;
+pub mod agent_browser;
 pub mod agent_control;
 mod annotate;
 mod browser_view;
@@ -29,6 +30,12 @@ pub use browser_view::{BrowserEvent, BrowserView, Viewport};
 #[derive(Clone, Debug, RegisterSetting)]
 pub struct BrowserSettings {
     pub open_links: OpenLinksIn,
+    /// Agents may use Solo's browser through Solo's IDE tools.
+    pub agent_browser: bool,
+    pub agent_external_sites: agent_browser::ExternalSites,
+    /// Websites agents may always open, by project folder.
+    pub agent_allowed_sites: std::collections::BTreeMap<String, Vec<String>>,
+    /// Open the browser's debugging port (for tools that don't speak MCP).
     pub allow_agent_control: bool,
 }
 
@@ -41,6 +48,12 @@ impl Settings for BrowserSettings {
                 settings::BrowserOpenLinks::AllInSolo => OpenLinksIn::AllInSolo,
                 settings::BrowserOpenLinks::AllInSystem => OpenLinksIn::AllInSystem,
             },
+            agent_browser: browser.agent_browser.unwrap_or(true),
+            agent_external_sites: match browser.agent_external_sites.unwrap_or_default() {
+                settings::BrowserAgentExternalSites::Ask => agent_browser::ExternalSites::Ask,
+                settings::BrowserAgentExternalSites::Allow => agent_browser::ExternalSites::Allow,
+            },
+            agent_allowed_sites: browser.agent_allowed_sites.unwrap_or_default(),
             allow_agent_control: browser.allow_agent_control.unwrap_or(false),
         }
     }
@@ -66,11 +79,16 @@ pub fn init(cx: &mut App) {
     .detach();
 }
 
-/// Deletes element screenshots (see "Pick") and page screenshots older than
-/// a week: they're only needed until the agent has looked at them.
+/// Deletes element screenshots (see "Pick"), page screenshots and agents'
+/// screenshots older than a week: they're only needed until the agent has
+/// looked at them.
 fn clean_up_old_images(cx: &mut App) {
     cx.background_spawn(async {
-        for directory in [browser_view::picks_dir(), screenshot::shots_dir()] {
+        for directory in [
+            browser_view::picks_dir(),
+            screenshot::shots_dir(),
+            agent_browser::screenshots_dir(),
+        ] {
             delete_older_than_a_week(&directory);
         }
     })
@@ -162,18 +180,23 @@ fn remote_port_notice_needed(url: &str, project_is_remote: bool, via_wsl: bool) 
             .is_some_and(|url| matches!(url.scheme(), "http" | "https") && address::is_local(&url))
 }
 
-/// Shows a window a page opened in a new tab of Solo's browser.
+/// Shows a window a page opened in a new tab of Solo's browser, with the
+/// opener's browsing data and the agents' access to the opener.
 pub(crate) fn open_new_window(
     workspace: &WeakEntity<Workspace>,
     request: host::NewWindowRequest,
     focus: bool,
+    profile: host::Profile,
+    access: agent_browser::Access,
     window: &mut Window,
     cx: &mut App,
 ) {
     let weak = workspace.clone();
     workspace
         .update(cx, |workspace, cx| {
-            let view = cx.new(|cx| BrowserView::for_new_window(request, weak, window, cx));
+            let view = cx.new(|cx| {
+                BrowserView::for_new_window(request, weak, profile, access, window, cx)
+            });
             workspace.add_item_to_active_pane(Box::new(view), None, focus, window, cx);
         })
         .ok();
