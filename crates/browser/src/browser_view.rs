@@ -8,10 +8,10 @@ use std::{
 use editor::{Editor, EditorEvent};
 use futures::{StreamExt as _, channel::mpsc};
 use gpui::{
-    Action as _, AnyElement, App, Bounds, ClipboardItem, Context, Element, ElementId, Entity,
-    EventEmitter, FocusHandle, Focusable, GlobalElementId, Hitbox, HitboxBehavior, HitboxId,
-    InspectorElementId, IntoElement, LayoutId, ParentElement, Pixels, Render, SharedString, Styled,
-    Subscription, Task, WeakEntity, Window, actions, div, prelude::*, px,
+    Action as _, AnyElement, App, Bounds, ClipboardItem, Context, DismissEvent, Element, ElementId,
+    Entity, EventEmitter, FocusHandle, Focusable, GlobalElementId, Hitbox, HitboxBehavior,
+    HitboxId, InspectorElementId, IntoElement, LayoutId, ParentElement, Pixels, Render,
+    SharedString, Styled, Subscription, Task, WeakEntity, Window, actions, div, prelude::*, px,
 };
 use project::Project;
 use ui::{
@@ -24,13 +24,16 @@ use workspace::{
     item::{Item, ItemEvent, SerializableItem, TabContentParams},
 };
 
-use solo_actions::agent_terminal::{PageComment, SendPageCommentsToAgent};
+use solo_actions::agent_terminal::{PageComment, SendPageCommentsToAgent, SendPageReportToAgent};
 
 use crate::{
     address::{display_address, normalize_address},
+    annotate::{ShotEditor, ShotEvent, ShotPicture},
     host::{EnvironmentConfig, ForwardedKeys, Host, HostEvent, NewWindowRequest},
+    page_log::{self, PageLog},
     persistence::BrowserDb,
     pick::{PickedElement, short_text, truncate_html, unique_selector},
+    screenshot::{self, CaptureMode},
 };
 
 actions!(
@@ -58,6 +61,12 @@ actions!(
         TogglePick,
         /// Sends the comments on the page's elements to the agent used last.
         SendCommentsToAgent,
+        /// Takes a screenshot of what the page shows now, to mark up.
+        CaptureVisible,
+        /// Takes a screenshot of the whole page, to mark up.
+        CaptureFullPage,
+        /// Takes a screenshot of an area of the page that you frame.
+        CaptureRegion,
     ]
 );
 
@@ -87,6 +96,14 @@ impl Viewport {
             Viewport::Phone => Some((390., 844.)),
         }
     }
+}
+
+/// A screenshot being marked up, shown over the page.
+struct ShotState {
+    /// The page it is of, when it was taken.
+    url: String,
+    editor: Entity<ShotEditor>,
+    _subscription: Subscription,
 }
 
 enum HostState {
@@ -122,6 +139,16 @@ pub struct BrowserView {
     picking: bool,
     comments: Vec<PageComment>,
     popup: Option<CommentPopup>,
+    /// The page's console errors and failed requests.
+    page_log: PageLog,
+    /// Whether the page's errors go along with comments and screenshots.
+    attach_errors: bool,
+    shot: Option<ShotState>,
+    /// A screenshot is being taken.
+    capturing: bool,
+    /// What `show_error` was asked to show, for tests to look at.
+    #[cfg(test)]
+    shown_errors: Vec<SharedString>,
     _subscriptions: Vec<Subscription>,
     _events_task: Option<Task<()>>,
 }
@@ -270,6 +297,12 @@ impl BrowserView {
             picking: false,
             comments: Vec::new(),
             popup: None,
+            page_log: PageLog::default(),
+            attach_errors: true,
+            shot: None,
+            capturing: false,
+            #[cfg(test)]
+            shown_errors: Vec::new(),
             _subscriptions: subscriptions,
             _events_task: events_task,
         }
@@ -385,6 +418,30 @@ impl BrowserView {
                 }
             }
             HostEvent::WebMessage(message) => self.handle_pick_message(&message, window, cx),
+            // The page's errors are the only thing these change, and the toolbar
+            // shows them: a page can report hundreds a second, so only a change
+            // to the list redraws.
+            HostEvent::Navigating(url) => {
+                self.page_log.navigation_started(&self.url, &url);
+                return;
+            }
+            HostEvent::ContentLoading => {
+                let before = self.page_log.len();
+                self.page_log.content_loading();
+                if self.page_log.len() != before {
+                    cx.notify();
+                }
+                return;
+            }
+            HostEvent::Devtools { method, params } => {
+                if self
+                    .page_log
+                    .apply_event(&method, &params, &page_log::time_label())
+                {
+                    cx.notify();
+                }
+                return;
+            }
         }
         cx.notify();
     }
@@ -607,6 +664,9 @@ impl BrowserView {
                     .on_action(cx.listener(Self::confirm_address))
                     .child(self.address_editor.clone()),
             )
+            .when(!self.page_log.is_empty(), |this| {
+                this.child(self.render_issues_button(cx))
+            })
             .child(
                 h_flex()
                     .gap_0p5()
@@ -652,6 +712,7 @@ impl BrowserView {
                         }),
                     ),
             )
+            .child(self.render_screenshot_button())
             .when(!self.comments.is_empty(), |this| {
                 this.child(
                     h_flex()
@@ -674,15 +735,7 @@ impl BrowserView {
                                 cx.listener(|this, _, window, cx| this.send(false, window, cx)),
                             ),
                         )
-                        .child(
-                            IconButton::new("browser-send-choose", IconName::ChevronDown)
-                                .icon_size(IconSize::Small)
-                                .style(ButtonStyle::Filled)
-                                .tooltip(Tooltip::text(tr("Choose an agent…", "选择 agent…")))
-                                .on_click(
-                                    cx.listener(|this, _, window, cx| this.send(true, window, cx)),
-                                ),
-                        ),
+                        .child(self.render_send_options(cx)),
                 )
             })
             .child({
@@ -715,6 +768,305 @@ impl BrowserView {
                         }))
                     })
             })
+    }
+
+    fn render_issues_button(&self, cx: &mut Context<Self>) -> impl IntoElement {
+        let view = cx.entity().downgrade();
+        let count = PopoverMenu::new("browser-issues")
+            .trigger_with_tooltip(
+                Button::new("browser-issues-button", self.page_log.len().to_string())
+                    .start_icon(
+                        Icon::new(IconName::XCircle)
+                            .size(IconSize::Small)
+                            .color(Color::Error),
+                    )
+                    .label_size(LabelSize::Small)
+                    .style(ButtonStyle::Tinted(ui::TintColor::Error)),
+                Tooltip::text(tr("Page errors", "页面报错")),
+            )
+            .anchor(gpui::Anchor::TopRight)
+            .menu(move |window, cx| {
+                let view = view.clone();
+                Some(cx.new(|cx| PageIssuesPopover::new(view, window, cx)))
+            });
+        div()
+            .debug_selector(|| "browser-issues-count".into())
+            .child(count)
+    }
+
+    fn render_screenshot_button(&self) -> impl IntoElement {
+        let focus_handle = self.focus_handle.clone();
+        PopoverMenu::new("browser-screenshot")
+            .trigger_with_tooltip(
+                Button::new("browser-screenshot-button", tr("Screenshot", "截图"))
+                    .start_icon(Icon::new(IconName::Image).size(IconSize::Small))
+                    .end_icon(
+                        Icon::new(IconName::ChevronDown)
+                            .size(IconSize::XSmall)
+                            .color(Color::Muted),
+                    )
+                    .label_size(LabelSize::Small)
+                    .style(ButtonStyle::Outlined)
+                    .disabled(self.capturing || self.shot.is_some()),
+                Tooltip::text(tr(
+                    "Screenshot the page, mark it up and send it to an agent",
+                    "截取页面，标注后发给 agent",
+                )),
+            )
+            .anchor(gpui::Anchor::TopRight)
+            .menu(move |window, cx| {
+                let focus_handle = focus_handle.clone();
+                Some(ContextMenu::build(window, cx, move |menu, _, _| {
+                    menu.context(focus_handle)
+                        .action(tr("Visible Area", "可见区域"), CaptureVisible.boxed_clone())
+                        .action(tr("Full Page", "整页"), CaptureFullPage.boxed_clone())
+                        .action(tr("Frame an Area", "框选区域"), CaptureRegion.boxed_clone())
+                }))
+            })
+    }
+
+    /// The menu behind the send button's arrow.
+    fn render_send_options(&self, cx: &mut Context<Self>) -> impl IntoElement {
+        let view = cx.entity().downgrade();
+        let attach_errors = self.attach_errors;
+        PopoverMenu::new("browser-send-options")
+            .trigger_with_tooltip(
+                IconButton::new("browser-send-choose", IconName::ChevronDown)
+                    .icon_size(IconSize::Small)
+                    .style(ButtonStyle::Filled),
+                Tooltip::text(tr("Send options", "发送选项")),
+            )
+            .anchor(gpui::Anchor::TopRight)
+            .menu(move |window, cx| {
+                let view = view.clone();
+                Some(ContextMenu::build(window, cx, move |menu, _, _| {
+                    let choose = view.clone();
+                    let toggle = view.clone();
+                    menu.entry(
+                        tr("Choose an agent…", "选择 agent…"),
+                        None,
+                        move |window, cx| {
+                            choose
+                                .update(cx, |this, cx| this.send(true, window, cx))
+                                .ok();
+                        },
+                    )
+                    .toggleable_entry(
+                        tr("Attach page errors to comments", "批注附上页面报错"),
+                        attach_errors,
+                        ui::IconPosition::Start,
+                        None,
+                        move |_, cx| {
+                            toggle
+                                .update(cx, |this, cx| {
+                                    this.attach_errors = !this.attach_errors;
+                                    cx.notify();
+                                })
+                                .ok();
+                        },
+                    )
+                }))
+            })
+    }
+
+    /// The page's errors to send along, unless the person turned that off.
+    fn issues_to_send(&self) -> Vec<solo_actions::agent_terminal::PageIssue> {
+        if self.attach_errors {
+            self.page_log.to_page_issues()
+        } else {
+            Vec::new()
+        }
+    }
+
+    /// Pastes the page's errors, alone, into an agent's prompt.
+    fn send_issues(&mut self, choose_terminal: bool, window: &mut Window, cx: &mut Context<Self>) {
+        let issues = self.page_log.to_page_issues();
+        if issues.is_empty() {
+            return;
+        }
+        window.dispatch_action(
+            Box::new(SendPageReportToAgent {
+                url: self.url.clone(),
+                screenshot: None,
+                note: String::new(),
+                issues,
+                choose_terminal,
+            }),
+            cx,
+        );
+    }
+
+    fn capture_visible(&mut self, _: &CaptureVisible, window: &mut Window, cx: &mut Context<Self>) {
+        self.start_capture(CaptureMode::Visible, false, window, cx);
+    }
+
+    fn capture_full_page(
+        &mut self,
+        _: &CaptureFullPage,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.start_capture(CaptureMode::FullPage, false, window, cx);
+    }
+
+    fn capture_region(&mut self, _: &CaptureRegion, window: &mut Window, cx: &mut Context<Self>) {
+        // The area is framed on a picture of what the page shows: the page
+        // itself is a separate window that Solo cannot draw on.
+        self.start_capture(CaptureMode::Visible, true, window, cx);
+    }
+
+    fn start_capture(
+        &mut self,
+        mode: CaptureMode,
+        framing: bool,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if self.capturing || self.shot.is_some() {
+            return;
+        }
+        let Some(host) = self
+            .host
+            .clone()
+            .filter(|_| matches!(self.state, HostState::Ready))
+        else {
+            self.show_error(
+                tr(
+                    "The page is not ready for a screenshot",
+                    "页面还没准备好，不能截图",
+                ),
+                cx,
+            );
+            return;
+        };
+        self.capturing = true;
+        cx.notify();
+        let url = self.url.clone();
+        let (sender, receiver) = futures::channel::oneshot::channel();
+        // Pick's outline and numbers are not part of the page.
+        set_pick_hidden(&host, true);
+        screenshot::capture(
+            host.clone(),
+            mode,
+            Box::new(move |result| {
+                sender.send(result).ok();
+            }),
+        );
+        cx.spawn_in(window, async move |this, cx| {
+            let timeout = cx.background_executor().timer(CAPTURE_TIMEOUT);
+            let reply = futures::future::select(receiver, timeout).await;
+            set_pick_hidden(&host, false);
+            let picture = match reply {
+                futures::future::Either::Left((Ok(Ok(json)), _)) => {
+                    cx.background_spawn(async move {
+                        ShotPicture::from_png(screenshot::decode_screenshot(&json)?)
+                    })
+                    .await
+                }
+                futures::future::Either::Left((Ok(Err(error)), _)) => Err(error),
+                futures::future::Either::Left((Err(_), _)) => {
+                    Err(anyhow::anyhow!("the page went away"))
+                }
+                futures::future::Either::Right(_) => {
+                    Err(anyhow::anyhow!("the page did not answer"))
+                }
+            };
+            this.update_in(cx, |this, window, cx| {
+                this.capturing = false;
+                match picture {
+                    Ok(picture) => this.open_shot(picture, url, framing, window, cx),
+                    Err(error) => {
+                        log::warn!("screenshot: {error:#}");
+                        this.show_error(
+                            format!(
+                                "{} {error:#}",
+                                tr("Could not take the screenshot:", "无法截图：")
+                            ),
+                            cx,
+                        );
+                    }
+                }
+                cx.notify();
+            })
+            .ok();
+        })
+        .detach();
+    }
+
+    fn open_shot(
+        &mut self,
+        picture: ShotPicture,
+        url: String,
+        framing: bool,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let editor = cx.new(|cx| ShotEditor::new(picture, framing, window, cx));
+        let subscription = cx.subscribe_in(&editor, window, Self::on_shot_event);
+        self.shot = Some(ShotState {
+            url,
+            editor,
+            _subscription: subscription,
+        });
+    }
+
+    fn on_shot_event(
+        &mut self,
+        _: &Entity<ShotEditor>,
+        event: &ShotEvent,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        match event {
+            ShotEvent::Cancel => self.close_shot(window, cx),
+            ShotEvent::Send {
+                path,
+                note,
+                choose_terminal,
+            } => {
+                // The errors always go with a screenshot: the switch in the
+                // send menu is for comments on picked elements.
+                let action = SendPageReportToAgent {
+                    url: self
+                        .shot
+                        .as_ref()
+                        .map_or_else(|| self.url.clone(), |shot| shot.url.clone()),
+                    screenshot: Some(path.clone()),
+                    note: note.clone(),
+                    issues: self.page_log.to_page_issues(),
+                    choose_terminal: *choose_terminal,
+                };
+                self.close_shot(window, cx);
+                window.dispatch_action(Box::new(action), cx);
+            }
+        }
+    }
+
+    fn close_shot(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if let Some(shot) = self.shot.take() {
+            shot.editor.read(cx).release(window);
+        }
+        window.focus(&self.focus_handle, cx);
+        cx.notify();
+    }
+
+    fn show_error(&mut self, message: impl Into<SharedString>, cx: &mut Context<Self>) {
+        struct ScreenshotErrorToast;
+        let message: SharedString = message.into();
+        #[cfg(test)]
+        self.shown_errors.push(message.clone());
+        self.workspace
+            .update(cx, |workspace, cx| {
+                workspace.show_toast(
+                    workspace::Toast::new(
+                        workspace::notifications::NotificationId::unique::<ScreenshotErrorToast>(),
+                        message.to_string(),
+                    )
+                    .autohide(),
+                    cx,
+                )
+            })
+            .ok();
     }
 
     fn toggle_pick(&mut self, _: &TogglePick, _: &mut Window, cx: &mut Context<Self>) {
@@ -925,6 +1277,7 @@ impl BrowserView {
                 url: self.url.clone(),
                 comments,
                 choose_terminal,
+                issues: self.issues_to_send(),
             }),
             cx,
         );
@@ -1085,8 +1438,19 @@ impl BrowserView {
 
 const PICK_SCRIPT: &str = include_str!("pick.js");
 
+/// How long a screenshot may take before Solo gives up on the page.
+const CAPTURE_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(30);
+
+/// Hides or shows what Pick put in the page.
+fn set_pick_hidden(host: &Host, hidden: bool) {
+    host.execute_script(
+        &format!("window.__soloPick && window.__soloPick.setHidden({hidden})"),
+        Box::new(|_| {}),
+    );
+}
+
 /// Element screenshots go to `<data dir>/browser/picks`; ones older than a
-/// week are deleted when Solo starts (see [`crate::clean_up_picks`]).
+/// week are deleted when Solo starts (see [`crate::clean_up_old_images`]).
 pub(crate) fn picks_dir() -> std::path::PathBuf {
     paths::data_dir().join("browser").join("picks")
 }
@@ -1097,6 +1461,181 @@ fn pick_screenshot_path() -> std::path::PathBuf {
         .map(|duration| duration.as_millis())
         .unwrap_or_default();
     picks_dir().join(format!("{stamp}.png"))
+}
+
+/// The list of a page's errors that the red count opens.
+struct PageIssuesPopover {
+    view: WeakEntity<BrowserView>,
+    focus_handle: FocusHandle,
+    /// Errors that arrive while the list is open show up in it.
+    _observe_view: Option<Subscription>,
+}
+
+impl PageIssuesPopover {
+    fn new(view: WeakEntity<BrowserView>, _: &mut Window, cx: &mut Context<Self>) -> Self {
+        let observe_view = view
+            .upgrade()
+            .map(|view| cx.observe(&view, |_, _, cx| cx.notify()));
+        Self {
+            view,
+            focus_handle: cx.focus_handle(),
+            _observe_view: observe_view,
+        }
+    }
+
+    fn clear(&mut self, cx: &mut Context<Self>) {
+        self.view
+            .update(cx, |view, cx| {
+                view.page_log.clear();
+                cx.notify();
+            })
+            .ok();
+        cx.emit(DismissEvent);
+    }
+
+    fn send(&mut self, choose_terminal: bool, window: &mut Window, cx: &mut Context<Self>) {
+        self.view
+            .update(cx, |view, cx| view.send_issues(choose_terminal, window, cx))
+            .ok();
+        cx.emit(DismissEvent);
+    }
+}
+
+impl EventEmitter<DismissEvent> for PageIssuesPopover {}
+
+impl Focusable for PageIssuesPopover {
+    fn focus_handle(&self, _: &App) -> FocusHandle {
+        self.focus_handle.clone()
+    }
+}
+
+impl Render for PageIssuesPopover {
+    fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        let colors = cx.theme().colors();
+        let rows: Vec<_> = self
+            .view
+            .upgrade()
+            .map(|view| view.read(cx).page_log.issues().cloned().collect::<Vec<_>>())
+            .unwrap_or_default();
+        v_flex()
+            .id("browser-issues-popover")
+            .track_focus(&self.focus_handle)
+            .key_context("BrowserIssues")
+            .on_action(cx.listener(|_, _: &menu::Cancel, _, cx| cx.emit(DismissEvent)))
+            .occlude()
+            .w(px(440.))
+            .py_1()
+            .rounded_md()
+            .border_1()
+            .border_color(colors.border)
+            .bg(colors.elevated_surface_background)
+            .shadow_lg()
+            .child(
+                div().px_3().pt_1().pb_1p5().child(
+                    Label::new(tr("Page errors", "页面报错"))
+                        .size(LabelSize::Small)
+                        .color(Color::Muted),
+                ),
+            )
+            .child(
+                v_flex()
+                    .id("browser-issues-list")
+                    .max_h(px(280.))
+                    .overflow_y_scroll()
+                    .children(rows.into_iter().enumerate().map(|(index, row)| {
+                        let (text, detail) = issue_texts(&row);
+                        h_flex()
+                            .id(("browser-issue", index))
+                            .px_3()
+                            .py_1p5()
+                            .gap_2()
+                            .items_start()
+                            .child(
+                                Icon::new(IconName::XCircle)
+                                    .size(IconSize::Small)
+                                    .color(Color::Error),
+                            )
+                            .child(
+                                v_flex()
+                                    .flex_1()
+                                    .min_w_0()
+                                    .child(Label::new(text).size(LabelSize::Small).buffer_font(cx))
+                                    .child(
+                                        Label::new(detail)
+                                            .size(LabelSize::XSmall)
+                                            .color(Color::Muted)
+                                            .buffer_font(cx),
+                                    ),
+                            )
+                    })),
+            )
+            .child(div().h(px(1.)).my_1().bg(colors.border_variant))
+            .child(
+                h_flex()
+                    .px_2p5()
+                    .pt_1()
+                    .pb_1p5()
+                    .gap_2()
+                    .justify_end()
+                    .child(
+                        Button::new("browser-issues-clear", tr("Clear", "清空"))
+                            .style(ButtonStyle::Outlined)
+                            .on_click(cx.listener(|this, _, _, cx| this.clear(cx))),
+                    )
+                    .child(
+                        h_flex()
+                            .child(
+                                Button::new(
+                                    "browser-issues-send",
+                                    tr("Send to Agent", "发给 agent"),
+                                )
+                                .style(ButtonStyle::Tinted(ui::TintColor::Accent))
+                                .on_click(
+                                    cx.listener(|this, _, window, cx| this.send(false, window, cx)),
+                                ),
+                            )
+                            .child(
+                                IconButton::new(
+                                    "browser-issues-send-choose",
+                                    IconName::ChevronDown,
+                                )
+                                .icon_size(IconSize::Small)
+                                .style(ButtonStyle::Tinted(ui::TintColor::Accent))
+                                .tooltip(Tooltip::text(tr("Choose an agent…", "选择 agent…")))
+                                .on_click(
+                                    cx.listener(|this, _, window, cx| this.send(true, window, cx)),
+                                ),
+                            ),
+                    ),
+            )
+    }
+}
+
+/// The two lines of a list entry: what happened, and where and when.
+fn issue_texts(logged: &page_log::LoggedIssue) -> (SharedString, SharedString) {
+    use solo_actions::agent_terminal::PageIssue;
+    match &logged.issue {
+        PageIssue::Console { message, location } => (
+            message.clone().into(),
+            match location {
+                Some(location) => format!("{location} · {}", logged.time),
+                None => logged.time.clone(),
+            }
+            .into(),
+        ),
+        PageIssue::Request {
+            method,
+            path,
+            status,
+        } => (
+            format!("{method} {path}  {status}").into(),
+            match logged.duration_ms {
+                Some(duration) => format!("{duration} ms · {}", logged.time),
+                None => logged.time.clone(),
+            }
+            .into(),
+        ),
+    }
 }
 
 /// The bottom-left corner of a `{x, y, width, height}` box from the page.
@@ -1220,9 +1759,29 @@ impl Render for BrowserView {
             .on_action(cx.listener(Self::copy_url))
             .on_action(cx.listener(Self::toggle_pick))
             .on_action(cx.listener(Self::send_comments))
+            .on_action(cx.listener(Self::capture_visible))
+            .on_action(cx.listener(Self::capture_full_page))
+            .on_action(cx.listener(Self::capture_region))
             .bg(cx.theme().colors().editor_background)
             .child(self.render_toolbar(cx))
-            .child(div().flex_1().min_h_0().child(content))
+            .child(
+                div()
+                    .relative()
+                    .flex_1()
+                    .min_h_0()
+                    .child(content)
+                    .when_some(self.shot.as_ref(), |this, shot| {
+                        // Over the page, which Solo cuts out of its window
+                        // wherever something is drawn on top of it.
+                        this.child(
+                            div()
+                                .absolute()
+                                .inset_0()
+                                .occlude()
+                                .child(shot.editor.clone()),
+                        )
+                    }),
+            )
             .when_some(self.render_popup(cx), |this, popup| this.child(popup))
     }
 }
@@ -1400,6 +1959,271 @@ fn restored_address(saved: Option<String>) -> Option<String> {
 
 #[cfg(test)]
 mod tests {
+    use super::*;
+    use gpui::TestAppContext;
+    use serde_json::json;
+    use settings::SettingsStore;
+    use solo_actions::agent_terminal::PageIssue;
+    use std::{cell::RefCell, rc::Rc};
+
+    fn init_test(cx: &mut TestAppContext) {
+        cx.update(|cx| {
+            let settings_store = SettingsStore::test(cx);
+            cx.set_global(settings_store);
+            cx.set_global(db::AppDatabase::test_new());
+            theme_settings::init(theme::LoadThemes::JustBase, cx);
+            editor::init(cx);
+        });
+    }
+
+    /// A tab with no page behind it (the test window has none to host), fed
+    /// the events a real page's web view reports.
+    fn tab(cx: &mut TestAppContext) -> (Entity<BrowserView>, &mut gpui::VisualTestContext) {
+        init_test(cx);
+        cx.add_window_view(|window, cx| {
+            BrowserView::new(None, WeakEntity::new_invalid(), window, cx)
+        })
+    }
+
+    fn event(view: &Entity<BrowserView>, cx: &mut gpui::VisualTestContext, event: HostEvent) {
+        view.update_in(cx, |view, window, cx| {
+            view.handle_host_event(event, window, cx)
+        });
+    }
+
+    fn report(
+        view: &Entity<BrowserView>,
+        cx: &mut gpui::VisualTestContext,
+        method: &str,
+        params: serde_json::Value,
+    ) {
+        event(
+            view,
+            cx,
+            HostEvent::Devtools {
+                method: method.into(),
+                params: params.to_string(),
+            },
+        );
+    }
+
+    fn type_error() -> serde_json::Value {
+        json!({"exceptionDetails": {
+            "text": "Uncaught", "lineNumber": 41, "url": "http://127.0.0.1:5173/src/App.tsx",
+            "exception": {"type": "object", "description":
+                "TypeError: Cannot read properties of undefined (reading 'map')\n    at App"},
+        }})
+    }
+
+    fn failed_request(view: &Entity<BrowserView>, cx: &mut gpui::VisualTestContext) {
+        let url = "http://127.0.0.1:5173/api/todos";
+        report(
+            view,
+            cx,
+            "Network.requestWillBeSent",
+            json!({"requestId": "1", "timestamp": 10.0, "request": {"method": "GET", "url": url}}),
+        );
+        report(
+            view,
+            cx,
+            "Network.responseReceived",
+            json!({"requestId": "1", "timestamp": 10.12, "response": {"status": 500, "url": url}}),
+        );
+    }
+
+    fn issue_count(view: &Entity<BrowserView>, cx: &mut gpui::VisualTestContext) -> usize {
+        view.read_with(cx, |view, _| view.page_log.len())
+    }
+
+    #[gpui::test]
+    async fn a_page_with_an_error_and_a_500_has_two_issues(cx: &mut TestAppContext) {
+        let (view, cx) = tab(cx);
+        assert_eq!(issue_count(&view, cx), 0);
+        report(&view, cx, "Runtime.exceptionThrown", type_error());
+        failed_request(&view, cx);
+        let issues = view.read_with(cx, |view, _| view.page_log.to_page_issues());
+        assert_eq!(
+            issues,
+            vec![
+                PageIssue::Console {
+                    message: "TypeError: Cannot read properties of undefined (reading 'map')"
+                        .into(),
+                    location: Some("src/App.tsx:42".into()),
+                },
+                PageIssue::Request {
+                    method: "GET".into(),
+                    path: "/api/todos".into(),
+                    status: "500".into(),
+                },
+            ]
+        );
+    }
+
+    #[gpui::test]
+    async fn going_to_another_page_clears_the_issues(cx: &mut TestAppContext) {
+        let (view, cx) = tab(cx);
+        event(
+            &view,
+            cx,
+            HostEvent::SourceChanged("http://127.0.0.1:5173/docs".into()),
+        );
+        report(&view, cx, "Runtime.exceptionThrown", type_error());
+        // Scrolling to a heading stays on the page.
+        event(
+            &view,
+            cx,
+            HostEvent::Navigating("http://127.0.0.1:5173/docs#install".into()),
+        );
+        event(&view, cx, HostEvent::ContentLoading);
+        assert_eq!(issue_count(&view, cx), 1);
+        // A page that is on its way is not here yet, and a navigation can be cancelled.
+        event(
+            &view,
+            cx,
+            HostEvent::Navigating("http://127.0.0.1:5173/other".into()),
+        );
+        assert_eq!(issue_count(&view, cx), 1);
+        event(&view, cx, HostEvent::ContentLoading);
+        assert_eq!(issue_count(&view, cx), 0);
+    }
+
+    #[gpui::test]
+    async fn reloading_the_same_address_clears_the_issues(cx: &mut TestAppContext) {
+        let (view, cx) = tab(cx);
+        let address = "http://127.0.0.1:5173/docs";
+        event(&view, cx, HostEvent::SourceChanged(address.into()));
+        report(&view, cx, "Runtime.exceptionThrown", type_error());
+        assert_eq!(issue_count(&view, cx), 1);
+        event(&view, cx, HostEvent::Navigating(address.into()));
+        event(&view, cx, HostEvent::ContentLoading);
+        assert_eq!(issue_count(&view, cx), 0);
+    }
+
+    #[gpui::test]
+    async fn the_page_keeps_only_the_last_fifty_issues(cx: &mut TestAppContext) {
+        let (view, cx) = tab(cx);
+        for index in 0..60 {
+            report(
+                &view,
+                cx,
+                "Runtime.consoleAPICalled",
+                json!({"type": "error", "args": [{"type": "string", "value": format!("e{index}")}]}),
+            );
+        }
+        let issues = view.read_with(cx, |view, _| view.page_log.to_page_issues());
+        assert_eq!(issues.len(), 50);
+        assert_eq!(
+            issues.first(),
+            Some(&PageIssue::Console {
+                message: "e10".into(),
+                location: None
+            })
+        );
+    }
+
+    #[allow(clippy::type_complexity)]
+    fn record_actions(
+        cx: &mut gpui::VisualTestContext,
+    ) -> (
+        Rc<RefCell<Vec<SendPageReportToAgent>>>,
+        Rc<RefCell<Vec<SendPageCommentsToAgent>>>,
+    ) {
+        let reports = Rc::new(RefCell::new(Vec::new()));
+        let comments = Rc::new(RefCell::new(Vec::new()));
+        cx.update(|_, cx| {
+            let sink = reports.clone();
+            cx.on_action(move |action: &SendPageReportToAgent, _| {
+                sink.borrow_mut().push(action.clone())
+            });
+            let sink = comments.clone();
+            cx.on_action(move |action: &SendPageCommentsToAgent, _| {
+                sink.borrow_mut().push(action.clone())
+            });
+        });
+        (reports, comments)
+    }
+
+    #[gpui::test]
+    async fn the_errors_are_sent_alone_and_with_comments(cx: &mut TestAppContext) {
+        let (view, cx) = tab(cx);
+        let (reports, comments) = record_actions(cx);
+        event(
+            &view,
+            cx,
+            HostEvent::SourceChanged("http://127.0.0.1:5173/".into()),
+        );
+        // Nothing to send: nothing goes.
+        view.update_in(cx, |view, window, cx| view.send_issues(false, window, cx));
+        cx.run_until_parked();
+        assert!(reports.borrow().is_empty());
+
+        report(&view, cx, "Runtime.exceptionThrown", type_error());
+        failed_request(&view, cx);
+        view.update_in(cx, |view, window, cx| view.send_issues(false, window, cx));
+        cx.run_until_parked();
+        {
+            let sent = reports.borrow();
+            assert_eq!(sent.len(), 1);
+            assert_eq!(sent[0].url, "http://127.0.0.1:5173/");
+            assert_eq!(sent[0].screenshot, None);
+            assert_eq!(sent[0].issues.len(), 2);
+        }
+
+        // Comments on picked elements bring the errors along, unless that is turned off.
+        let comment = PageComment {
+            selector: "button.add".into(),
+            comment: "contrast".into(),
+            ..Default::default()
+        };
+        view.update_in(cx, |view, window, cx| {
+            view.comments.push(comment.clone());
+            view.send(false, window, cx)
+        });
+        view.update_in(cx, |view, window, cx| {
+            view.attach_errors = false;
+            view.comments.push(comment.clone());
+            view.send(false, window, cx)
+        });
+        cx.run_until_parked();
+        let sent = comments.borrow();
+        assert_eq!(sent.len(), 2);
+        assert_eq!(sent[0].issues.len(), 2);
+        assert!(sent[1].issues.is_empty());
+    }
+
+    #[gpui::test]
+    async fn a_screenshot_of_a_page_that_is_not_ready_changes_nothing(cx: &mut TestAppContext) {
+        let (view, cx) = tab(cx);
+        view.update_in(cx, |view, window, cx| {
+            view.capture_full_page(&CaptureFullPage, window, cx)
+        });
+        cx.run_until_parked();
+        view.read_with(cx, |view, _| {
+            assert!(view.shot.is_none());
+            assert!(!view.capturing);
+            // The person is told, not left wondering.
+            assert_eq!(view.shown_errors.len(), 1);
+        });
+    }
+
+    #[gpui::test]
+    async fn the_toolbar_shows_the_count_only_when_there_are_issues(cx: &mut TestAppContext) {
+        let (view, cx) = tab(cx);
+        let drawn = |cx: &mut gpui::VisualTestContext| {
+            cx.update(|window, cx| window.draw(cx).clear(cx));
+            cx.debug_bounds("browser-issues-count").is_some()
+        };
+        assert!(!drawn(cx));
+        report(&view, cx, "Runtime.exceptionThrown", type_error());
+        failed_request(&view, cx);
+        assert!(drawn(cx));
+        view.update_in(cx, |view, _, cx| {
+            view.page_log.clear();
+            cx.notify();
+        });
+        assert!(!drawn(cx));
+    }
+
     use super::restored_address;
 
     #[test]

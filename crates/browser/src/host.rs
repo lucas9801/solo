@@ -29,6 +29,12 @@ mod stub {
         NewWindow(NewWindowRequest),
         GotFocus,
         WebMessage(String),
+        Navigating(String),
+        ContentLoading,
+        Devtools {
+            method: String,
+            params: String,
+        },
     }
 
     #[derive(Debug)]

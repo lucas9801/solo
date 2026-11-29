@@ -7,11 +7,14 @@
 
 pub mod address;
 pub mod agent_control;
+mod annotate;
 mod browser_view;
 mod host;
 mod keys;
+pub mod page_log;
 mod persistence;
 pub mod pick;
+pub mod screenshot;
 #[cfg(target_os = "windows")]
 mod webview2;
 
@@ -46,7 +49,7 @@ impl Settings for BrowserSettings {
 pub fn init(cx: &mut App) {
     workspace::register_serializable_item::<BrowserView>(cx);
     agent_control::init(cx);
-    clean_up_picks(cx);
+    clean_up_old_images(cx);
     cx.observe_new(|workspace: &mut Workspace, _, _| {
         workspace
             .register_action(|workspace, _: &OpenBrowser, window, cx| {
@@ -62,27 +65,33 @@ pub fn init(cx: &mut App) {
     .detach();
 }
 
-/// Deletes element screenshots (see "Pick") older than a week: they're only
-/// needed until the agent has looked at them.
-fn clean_up_picks(cx: &mut App) {
+/// Deletes element screenshots (see "Pick") and page screenshots older than
+/// a week: they're only needed until the agent has looked at them.
+fn clean_up_old_images(cx: &mut App) {
     cx.background_spawn(async {
-        let Ok(entries) = std::fs::read_dir(browser_view::picks_dir()) else {
-            return;
-        };
-        let week = std::time::Duration::from_secs(7 * 24 * 60 * 60);
-        for entry in entries.flatten() {
-            let old = entry
-                .metadata()
-                .and_then(|metadata| metadata.modified())
-                .ok()
-                .and_then(|modified| modified.elapsed().ok())
-                .is_some_and(|age| age > week);
-            if old {
-                std::fs::remove_file(entry.path()).ok();
-            }
+        for directory in [browser_view::picks_dir(), screenshot::shots_dir()] {
+            delete_older_than_a_week(&directory);
         }
     })
     .detach();
+}
+
+fn delete_older_than_a_week(directory: &std::path::Path) {
+    let Ok(entries) = std::fs::read_dir(directory) else {
+        return;
+    };
+    let week = std::time::Duration::from_secs(7 * 24 * 60 * 60);
+    for entry in entries.flatten() {
+        let old = entry
+            .metadata()
+            .and_then(|metadata| metadata.modified())
+            .ok()
+            .and_then(|modified| modified.elapsed().ok())
+            .is_some_and(|age| age > week);
+        if old {
+            std::fs::remove_file(entry.path()).ok();
+        }
+    }
 }
 
 /// Opens a link where the "open links" setting says.
@@ -319,7 +328,10 @@ mod tests {
                     })
                     .collect()
             });
-            assert_eq!(shown, ["新建文件", "新建网页", "打开文件", "搜索项目", "搜索符号"]);
+            assert_eq!(
+                shown,
+                ["新建文件", "新建网页", "打开文件", "搜索项目", "搜索符号"]
+            );
         }
     }
 
@@ -457,7 +469,8 @@ mod tests {
             None,
             gpui::Modifiers::default(),
         );
-        cx.executor().advance_clock(std::time::Duration::from_millis(600));
+        cx.executor()
+            .advance_clock(std::time::Duration::from_millis(600));
         cx.run_until_parked();
         let holes = cx.update(|window, _| {
             window

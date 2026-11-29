@@ -25,8 +25,9 @@ use futures::channel::mpsc::UnboundedSender;
 use gpui::Modifiers;
 use webview2_com::{
     AcceleratorKeyPressedEventHandler, CallDevToolsProtocolMethodCompletedHandler,
-    CoreWebView2EnvironmentOptions, CreateCoreWebView2ControllerCompletedHandler,
-    CreateCoreWebView2EnvironmentCompletedHandler, DocumentTitleChangedEventHandler,
+    ContentLoadingEventHandler, CoreWebView2EnvironmentOptions,
+    CreateCoreWebView2ControllerCompletedHandler, CreateCoreWebView2EnvironmentCompletedHandler,
+    DevToolsProtocolEventReceivedEventHandler, DocumentTitleChangedEventHandler,
     ExecuteScriptCompletedHandler, FocusChangedEventHandler, HistoryChangedEventHandler,
     Microsoft::Web::WebView2::Win32::*, NavigationCompletedEventHandler,
     NavigationStartingEventHandler, NewWindowRequestedEventHandler, SourceChangedEventHandler,
@@ -71,6 +72,17 @@ pub enum HostEvent {
     NewWindow(NewWindowRequest),
     GotFocus,
     WebMessage(String),
+    /// The page is about to go to `url`: what was reported about the old
+    /// page is out of date.
+    Navigating(String),
+    /// A new document started loading (the navigation was not cancelled).
+    ContentLoading,
+    /// A DevTools Protocol event the tab subscribed to (see
+    /// [`crate::page_log::EVENTS`]), with its parameters as JSON.
+    Devtools {
+        method: String,
+        params: String,
+    },
 }
 
 /// A window the page asked for, held open until a new tab's web view takes
@@ -363,6 +375,70 @@ unsafe extern "system" fn host_wnd_proc(
     unsafe { DefWindowProcW(hwnd, msg, wparam, lparam) }
 }
 
+fn call_devtools_method(
+    webview: &ICoreWebView2,
+    method: &str,
+    params_json: &str,
+    callback: Box<dyn FnOnce(Result<String>)>,
+) {
+    let handler =
+        CallDevToolsProtocolMethodCompletedHandler::create(Box::new(move |result, json| {
+            callback(result.map(|_| json).map_err(|error| anyhow!("{error}")));
+            Ok(())
+        }));
+    unsafe {
+        if let Err(error) = webview.CallDevToolsProtocolMethod(
+            &HSTRING::from(method),
+            &HSTRING::from(params_json),
+            &handler,
+        ) {
+            log::warn!("CallDevToolsProtocolMethod {method}: {error}");
+        }
+    }
+}
+
+/// Has the page report its console errors and failed requests as
+/// [`HostEvent::Devtools`]. Needs no debugging port: the events come through
+/// the web view itself.
+fn watch_page_issues(webview: &ICoreWebView2, events: &UnboundedSender<HostEvent>) -> Result<()> {
+    let mut token = 0i64;
+    for name in crate::page_log::EVENTS {
+        let receiver = unsafe { webview.GetDevToolsProtocolEventReceiver(&HSTRING::from(*name))? };
+        let tx = events.clone();
+        let method = name.to_string();
+        unsafe {
+            receiver.add_DevToolsProtocolEventReceived(
+                &DevToolsProtocolEventReceivedEventHandler::create(Box::new(move |_, args| {
+                    if let Some(args) = args {
+                        let mut params = PWSTR::null();
+                        args.ParameterObjectAsJson(&mut params)?;
+                        tx.unbounded_send(HostEvent::Devtools {
+                            method: method.clone(),
+                            params: take_pwstr(params),
+                        })
+                        .ok();
+                    }
+                    Ok(())
+                })),
+                &mut token,
+            )?;
+        }
+    }
+    for (domain, params) in crate::page_log::DOMAINS {
+        call_devtools_method(
+            webview,
+            &format!("{domain}.enable"),
+            params,
+            Box::new(move |result| {
+                if let Err(error) = result {
+                    log::warn!("enabling {domain} events: {error:#}");
+                }
+            }),
+        );
+    }
+    Ok(())
+}
+
 /// Where the web view goes, in physical pixels of the parent's client area.
 #[derive(Clone, Debug, PartialEq)]
 pub struct Placement {
@@ -560,20 +636,7 @@ impl WebViewHost {
             callback(Err(anyhow!("the page is not ready")));
             return;
         };
-        let handler =
-            CallDevToolsProtocolMethodCompletedHandler::create(Box::new(move |result, json| {
-                callback(result.map(|_| json).map_err(|error| anyhow!("{error}")));
-                Ok(())
-            }));
-        unsafe {
-            if let Err(error) = webview.CallDevToolsProtocolMethod(
-                &HSTRING::from(method),
-                &HSTRING::from(params_json),
-                &handler,
-            ) {
-                log::warn!("CallDevToolsProtocolMethod {method}: {error}");
-            }
-        }
+        call_devtools_method(&webview, method, params_json, callback);
     }
 
     /// Runs a script in the page; the callback gets its result as JSON.
@@ -853,8 +916,27 @@ fn setup_controller(
 
         let tx = events.clone();
         webview.add_NavigationStarting(
-            &NavigationStartingEventHandler::create(Box::new(move |_, _| {
+            &NavigationStartingEventHandler::create(Box::new(move |_, args| {
+                if let Some(args) = args {
+                    let mut uri = PWSTR::null();
+                    match args.Uri(&mut uri) {
+                        Ok(()) => {
+                            tx.unbounded_send(HostEvent::Navigating(take_pwstr(uri)))
+                                .ok();
+                        }
+                        Err(error) => log::warn!("WebView2 navigation address: {error}"),
+                    }
+                }
                 tx.unbounded_send(HostEvent::Loading(true)).ok();
+                Ok(())
+            })),
+            &mut token,
+        )?;
+
+        let tx = events.clone();
+        webview.add_ContentLoading(
+            &ContentLoadingEventHandler::create(Box::new(move |_, _| {
+                tx.unbounded_send(HostEvent::ContentLoading).ok();
                 Ok(())
             })),
             &mut token,
@@ -965,6 +1047,9 @@ fn setup_controller(
         };
         if let Some(mut adopt) = adopt {
             adopt.complete(Some(&webview));
+        }
+        if let Err(error) = watch_page_issues(&webview, &events) {
+            log::warn!("watching the page for errors: {error:#}");
         }
         let placement = inner.borrow().placement.clone();
         if placement.is_none() {

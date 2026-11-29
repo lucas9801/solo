@@ -135,7 +135,7 @@ nothing to clean up there.
 | --- | --- |
 | `%APPDATA%\Solo` | Settings: `settings.json`, `keymap.json`, `tasks.json`, `debug.json`, `AGENTS.md`, `workflows.json` (saved commands) |
 | `%LOCALAPPDATA%\Solo` | Data: `logs\`, `db\` (workspace and session state), `extensions\`, `languages\` (downloaded language servers), `node\`, `external_agents\`, `terminal_sessions\` (restored terminal contents, removed after 30 days), `agent_turns\` (agent turn snapshots), `terminal-host\` (the terminal host's copy), `hang_traces\` |
-| `%LOCALAPPDATA%\Solo\browser` | The built-in browser's cookies, site data and element screenshots (`picks\`, kept for a week) |
+| `%LOCALAPPDATA%\Solo\browser` | The built-in browser's cookies, site data, element screenshots (`picks\`) and page screenshots (`shots\`), both kept for a week |
 | `%LOCALAPPDATA%\Solo\solo-shell-integration` | Shell integration scripts and the files agents get for their status hooks (Claude Code's settings, Copilot's plugin, OpenCode's and Pi's plugins, ...). Solo Code keeps them in its package folder. Solo 2.5.2 and earlier used `%TEMP%\solo-shell-integration`; Solo still writes copies there while that folder exists, for terminals an older Solo started |
 | `%TEMP%\solo-update` | Update installers downloaded by Solo installed with the GitHub installer, and their logs |
 | `.solo\` in a project | Project settings, tasks and debug scenarios (Zed's `.zed\` is read too) |
@@ -424,7 +424,7 @@ without it, the tab says so and offers the download).
 - **Toolbar**: back, forward, reload (right-click: reload without the cache),
   the address (`5173` and `localhost:5173` both mean
   `http://localhost:5173/`; only http, https and local HTML and PDF files open), the
-  viewport (desktop, tablet 768 x 1024, phone 390 x 844), **Pick**, and the
+  viewport (desktop, tablet 768 x 1024, phone 390 x 844), **Pick**, **Screenshot**, and the
   `...` menu: developer tools (`f12`), find in page (`ctrl-f`), open in the
   system browser, copy address.
 - Links that open a new window open a new tab. Open tabs come back after a
@@ -446,6 +446,28 @@ few computed styles, and the path of a screenshot of the element, kept in
 `%LOCALAPPDATA%\Solo\browser\picks` for a week. With no agent running, the
 comments are copied to the clipboard. After a reload or a hot update the
 elements are found again by their selectors.
+
+**Page errors.** While a page is open, Solo collects what the page reports: console
+errors (including uncaught exceptions, with the file and line) and failed requests
+(status 4xx or 5xx, or a network error; method, path, status and time taken; a missing
+`/favicon.ico` is left out). It uses the browser's own events, not a debugging port. A
+red count next to the address bar shows how many there are (the last 50 of the page; going
+to another page empties the list). Click it for the list: **Clear** empties it, **Send to
+Agent** pastes it into the prompt of the agent used last (the arrow chooses another agent).
+Only the page itself is watched: errors inside a cross-site iframe are not collected. A
+message is cut to about 500 characters. When you send picked elements, the errors go
+along; the arrow next to **Send to Agent** has an **Attach page errors to comments**
+switch. A screenshot always takes them along.
+
+**Screenshots.** **Screenshot** offers **Visible Area**, **Full Page** (up to 16000 pixels
+tall) and **Frame an Area** (you drag over a picture of what the page shows, not over the
+page itself). A page much taller than the window is shown at the window's width, and you
+scroll it with the mouse wheel. The picture opens over the page
+for marking up: box, pen, arrow, text and undo, with a note line below; **Send to Agent**
+pastes the picture's path, the page's address, your note and the page's errors into the
+agent's prompt (without sending it), **Cancel** throws the picture away. Pictures are kept in
+`%LOCALAPPDATA%\Solo\browser\shots` for a week. With no agent running, the text is
+copied to the clipboard.
 
 **Letting agents use the browser.** With Settings > Browser > **Allow Agents
 to Control the Browser** on (off by default; takes effect after Solo

@@ -1086,6 +1086,36 @@ pub mod agent_terminal {
         pub url: String,
         pub comments: Vec<PageComment>,
         pub choose_terminal: bool,
+        /// The page's errors to send along, when the person left that on.
+        pub issues: Vec<PageIssue>,
+    }
+
+    /// Pastes a screenshot of a web page, a note and the page's errors into
+    /// the prompt of the agent used last, or of one to choose.
+    #[derive(PartialEq, Clone, Debug, Action)]
+    #[action(namespace = terminal, no_json, no_register)]
+    pub struct SendPageReportToAgent {
+        pub url: String,
+        pub screenshot: Option<std::path::PathBuf>,
+        pub note: String,
+        pub issues: Vec<PageIssue>,
+        pub choose_terminal: bool,
+    }
+
+    /// Something that went wrong in a page: a console error or a failed request.
+    #[derive(PartialEq, Clone, Debug)]
+    pub enum PageIssue {
+        Console {
+            message: String,
+            /// `path:line` of the script that reported it.
+            location: Option<String>,
+        },
+        Request {
+            method: String,
+            path: String,
+            /// The HTTP status, or why the request failed.
+            status: String,
+        },
     }
 
     #[derive(PartialEq, Clone, Debug, Default)]

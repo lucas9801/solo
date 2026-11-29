@@ -15,7 +15,7 @@ When you build a web page, you check the agent's work in a browser and come back
 
 ## The toolbar
 
-Back, forward, reload, the address (`5173` means `http://localhost:5173/`), desktop, tablet and phone viewports, **Pick**, and the `...` menu: developer tools (`f12`), find in page (`ctrl-f`), open in the system browser, copy address.
+Back, forward, reload, the address (`5173` means `http://localhost:5173/`), desktop, tablet and phone viewports, **Pick**, **Screenshot**, and the `...` menu: developer tools (`f12`), find in page (`ctrl-f`), open in the system browser, copy address.
 
 ## Comments on the page
 
@@ -24,6 +24,12 @@ Back, forward, reload, the address (`5173` means `http://localhost:5173/`), desk
 3. **Send to Agent · n** pastes all the comments into the prompt of the agent used last (without sending it); the arrow next to it lets you choose another agent.
 
 Each comment comes with the element's selector, text, HTML, a few computed styles and the path of a screenshot of the element, so the agent knows exactly which part you mean. After a reload or a hot update, Solo finds the elements again by their selectors.
+
+## Page errors and screenshots
+
+Console errors, uncaught exceptions (with file and line) and failed requests (status 4xx or 5xx, or a network error) are collected while the page is open, without a debugging port. A red count next to the address bar shows how many; click it for the list, then **Clear** or **Send to Agent**. Picked elements are sent with the errors too (the arrow next to **Send to Agent** has a switch for that).
+
+**Screenshot** takes the visible area, the whole page, or an area you frame by dragging. The picture opens over the page: draw boxes, pen strokes, arrows and text, undo, write a note, and **Send to Agent** pastes the picture's path, the page's address, your note and the errors into the agent's prompt (without sending it). Pictures are kept in `%LOCALAPPDATA%\Solo\browser\shots` for a week.
 
 ## Letting agents use the browser
 
