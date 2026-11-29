@@ -1,0 +1,14 @@
+<!doctype html>
+<html lang="en"><head><meta charset="utf-8"><title>Vue 3 (dev)</title>
+<style>body{font:15px sans-serif;margin:24px}ul{list-style:none;padding:0;width:420px}li{padding:10px;border-bottom:1px solid #ddd}</style>
+</head><body>
+<h2>Todo (Vue 3 (dev))</h2>
+<ul id="list"><li class="todo-item">Prepare the agenda</li><li class="todo-item">Buy milk</li><li class="todo-item">Fix the save button</li></ul>
+<script>
+// Stands in for what the framework's dev build leaves on each node. ?root=E:/project is the folder the files are in.
+const root = new URLSearchParams(location.search).get("root") || "";
+function TodoItem() {}
+for (const li of document.querySelectorAll("li")) {
+  li.__vueParentComponent = { type: { __file: root + "/src/components/TodoItem.vue", __name: "TodoItem" } };
+}
+</script></body></html>

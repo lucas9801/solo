@@ -25,6 +25,8 @@ Back, forward, reload, the address (`5173` means `http://localhost:5173/`), desk
 
 Each comment comes with the element's selector, text, HTML, a few computed styles and the path of a screenshot of the element, so the agent knows exactly which part you mean. After a reload or a hot update, Solo finds the elements again by their selectors.
 
+On a development page (Vite and the like) the comment box also shows the element's place in the source, such as `src/components/TodoItem.tsx:24 · TodoItem`; click it to open the file at that line. The agent gets the same line. This works with React, Vue (file only) and Svelte in development mode, and shows nothing on production builds.
+
 ## Letting agents use the browser
 
 With Settings > Browser > **Allow Agents to Control the Browser** on (off by default; takes effect after Solo restarts), Claude Code and Codex started afterwards in Solo's terminals get Playwright MCP (Node.js is needed) and can open pages, read them, click, fill in forms and take screenshots in this browser while you watch. Other agents can connect through the terminal's `SOLO_BROWSER_CDP`.

@@ -1,0 +1,21 @@
+<!doctype html>
+<html lang="en"><head><meta charset="utf-8"><title>React 19 (dev)</title>
+<style>body{font:15px sans-serif;margin:24px}ul{list-style:none;padding:0;width:420px}li{padding:10px;border-bottom:1px solid #ddd}</style>
+</head><body>
+<h2>Todo (React 19 (dev))</h2>
+<ul id="list"><li class="todo-item">Prepare the agenda</li><li class="todo-item">Buy milk</li><li class="todo-item">Fix the save button</li></ul>
+<script>
+// Stands in for what the framework's dev build leaves on each node. ?root=E:/project is the folder the files are in.
+const root = new URLSearchParams(location.search).get("root") || "";
+function TodoItem() {}
+for (const li of document.querySelectorAll("li")) {
+  li.__reactFiber$test = {
+    tag: 5,
+    _debugOwner: { tag: 0, type: TodoItem },
+    _debugStack: { stack: "Error: react-stack-top-frame
+    at exports.jsxDEV (" + location.origin + "/node_modules/.vite/deps/react_jsx-dev-runtime.js?v=1:250:50)
+    at TodoItem (" + location.origin + "/src/components/TodoItem.tsx?t=1:30:5)" },
+    return: null,
+  };
+}
+</script></body></html>

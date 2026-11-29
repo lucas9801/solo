@@ -2200,6 +2200,7 @@ dependencies = [
  "fs",
  "futures 0.3.34",
  "gpui",
+ "language",
  "log",
  "menu",
  "paths",

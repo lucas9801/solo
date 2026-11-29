@@ -20,17 +20,17 @@ use ui::{
 };
 use util::i18n::tr;
 use workspace::{
-    ItemId, Workspace, WorkspaceId,
+    ItemId, OpenOptions, OpenVisible, Workspace, WorkspaceId,
     item::{Item, ItemEvent, SerializableItem, TabContentParams},
 };
 
-use solo_actions::agent_terminal::{PageComment, SendPageCommentsToAgent};
+use solo_actions::agent_terminal::{PageComment, PageSource, SendPageCommentsToAgent};
 
 use crate::{
     address::{display_address, normalize_address},
     host::{EnvironmentConfig, ForwardedKeys, Host, HostEvent, NewWindowRequest},
     persistence::BrowserDb,
-    pick::{PickedElement, short_text, truncate_html, unique_selector},
+    pick::{PickedElement, resolve_source, short_text, truncate_html, unique_selector},
 };
 
 actions!(
@@ -745,7 +745,7 @@ impl BrowserView {
             return;
         };
         host.execute_script(
-            PICK_SCRIPT,
+            &crate::pick::script(),
             Box::new(|result| {
                 if let Err(error) = result {
                     log::warn!("pick script: {error:#}");
@@ -806,12 +806,17 @@ impl BrowserView {
         let selector =
             unique_selector(&picked.document, &picked.path).unwrap_or_else(|| "body".into());
         let screenshot = pick_screenshot_path();
+        let source = picked.source.as_ref().map(|reported| {
+            let roots = self.project_folders(cx);
+            resolve_source(reported, &roots, &|path| path.is_file())
+        });
         let draft = PageComment {
             selector,
             text: short_text(&picked.text, 20),
             html: truncate_html(&picked.html),
             styles: picked.styles.clone(),
             screenshot: Some(screenshot.clone()),
+            source,
             comment: String::new(),
         };
         if let Some(host) = &self.host {
@@ -822,6 +827,101 @@ impl BrowserView {
             px((picked.rect.y + picked.rect.height) as f32),
         );
         self.open_popup(None, draft, anchor, window, cx);
+    }
+
+    fn project_folders(&self, cx: &App) -> Vec<std::path::PathBuf> {
+        let Some(workspace) = self.workspace.upgrade() else {
+            return Vec::new();
+        };
+        workspace
+            .read(cx)
+            .project()
+            .read(cx)
+            .visible_worktrees(cx)
+            .map(|worktree| worktree.read(cx).abs_path().to_path_buf())
+            .collect()
+    }
+
+    /// Opens the source file of a comment at its line.
+    fn open_source(&mut self, source: &PageSource, window: &mut Window, cx: &mut Context<Self>) {
+        let (Some(abs_path), Some(workspace)) = (source.abs_path.clone(), self.workspace.upgrade())
+        else {
+            return;
+        };
+        let opening = workspace.update(cx, |workspace, cx| {
+            workspace.open_abs_path(
+                abs_path,
+                OpenOptions {
+                    visible: Some(OpenVisible::None),
+                    ..Default::default()
+                },
+                window,
+                cx,
+            )
+        });
+        let point = source.line.map(|line| {
+            language::Point::new(
+                line.saturating_sub(1),
+                source.column.unwrap_or(1).saturating_sub(1),
+            )
+        });
+        cx.spawn_in(window, async move |_, cx| {
+            let item = opening.await?;
+            if let Some(point) = point {
+                cx.update(|window, cx| {
+                    if let Some(editor) = item.act_as::<Editor>(cx) {
+                        editor.update(cx, |editor, cx| {
+                            editor.go_to_singleton_buffer_point(point, window, cx)
+                        });
+                    }
+                })?;
+            }
+            anyhow::Ok(())
+        })
+        .detach_and_log_err(cx);
+    }
+
+    fn render_source_row(&self, source: PageSource, cx: &mut Context<Self>) -> AnyElement {
+        let openable = source.abs_path.is_some();
+        let color = if openable {
+            Color::Accent
+        } else {
+            Color::Muted
+        };
+        h_flex()
+            .id("browser-comment-source")
+            .gap_1p5()
+            .min_w_0()
+            .child(
+                Icon::new(IconName::FileCode)
+                    .size(IconSize::XSmall)
+                    .color(color),
+            )
+            .child(
+                Label::new(source.location())
+                    .size(LabelSize::Small)
+                    .color(color)
+                    .buffer_font(cx)
+                    .truncate(),
+            )
+            .when_some(source.component.clone(), |this, component| {
+                this.child(
+                    Label::new(format!("· {component}"))
+                        .size(LabelSize::Small)
+                        .color(Color::Muted)
+                        .flex_none(),
+                )
+            })
+            .when(openable, |this| {
+                this.cursor_pointer()
+                    .tooltip(Tooltip::text(tr("Open in editor", "在编辑器中打开")))
+                    .on_click(
+                        cx.listener(move |this, _, window, cx| {
+                            this.open_source(&source, window, cx)
+                        }),
+                    )
+            })
+            .into_any_element()
     }
 
     fn open_popup(
@@ -943,6 +1043,11 @@ impl BrowserView {
             format!("{} “{}”", popup.draft.selector, popup.draft.text)
         };
         let editing = popup.index.is_some();
+        let source_row = popup
+            .draft
+            .source
+            .clone()
+            .map(|source| self.render_source_row(source, cx));
         let colors = cx.theme().colors();
         Some(
             gpui::deferred(
@@ -977,6 +1082,7 @@ impl BrowserView {
                                     .buffer_font(cx)
                                     .truncate(),
                             )
+                            .children(source_row)
                             .child(
                                 div()
                                     .px_2()
@@ -1082,8 +1188,6 @@ impl BrowserView {
             .into_any_element()
     }
 }
-
-const PICK_SCRIPT: &str = include_str!("pick.js");
 
 /// Element screenshots go to `<data dir>/browser/picks`; ones older than a
 /// week are deleted when Solo starts (see [`crate::clean_up_picks`]).
@@ -1400,7 +1504,135 @@ fn restored_address(saved: Option<String>) -> Option<String> {
 
 #[cfg(test)]
 mod tests {
-    use super::restored_address;
+    use super::*;
+    use gpui::TestAppContext;
+    use settings::SettingsStore;
+
+    fn init_test(cx: &mut TestAppContext) {
+        cx.update(|cx| {
+            let settings_store = SettingsStore::test(cx);
+            cx.set_global(settings_store);
+            cx.set_global(db::AppDatabase::test_new());
+            theme_settings::init(theme::LoadThemes::JustBase, cx);
+            editor::init(cx);
+            crate::init(cx);
+        });
+    }
+
+    fn pick_message(source: &str) -> String {
+        format!(
+            r#"{{"type":"pick","path":[1,0],"text":"Buy milk","html":"<li>Buy milk</li>","styles":[],"rect":{{"x":10,"y":20,"width":100,"height":30}},"document":{{"t":"html","k":[{{"t":"head"}},{{"t":"body","k":[{{"t":"li","c":["todo-item"]}}]}}]}}{source}}}"#
+        )
+    }
+
+    /// Picking an element of a development page shows where it is in the
+    /// project's source, and clicking the row opens that line. A page that
+    /// says nothing, or says it badly, is picked like before.
+    #[gpui::test]
+    async fn test_picked_element_shows_its_source_and_opens_it(cx: &mut TestAppContext) {
+        init_test(cx);
+        let fs = fs::FakeFs::new(cx.executor());
+        let lines = (1..=40)
+            .map(|line| {
+                format!(
+                    "line {line}
+"
+                )
+            })
+            .collect::<String>();
+        fs.insert_tree(
+            "/proj",
+            serde_json::json!({ "src": { "components": { "TodoItem.tsx": lines } } }),
+        )
+        .await;
+        let project = Project::test(fs, ["/proj".as_ref()], cx).await;
+        let (multi_workspace, cx) = cx.add_window_view(|window, cx| {
+            workspace::MultiWorkspace::test_new(project.clone(), window, cx)
+        });
+        let workspace = multi_workspace.read_with(cx, |multi, _| multi.workspace().clone());
+        let view = workspace.update_in(cx, |workspace, window, cx| {
+            let view = cx.new(|cx| BrowserView::new(None, workspace.weak_handle(), window, cx));
+            workspace.add_item_to_active_pane(Box::new(view.clone()), None, true, window, cx);
+            view
+        });
+        cx.run_until_parked();
+
+        let message = pick_message(
+            r#","source":{"file":"/proj/src/components/TodoItem.tsx","line":24,"column":7,"component":"TodoItem"}"#,
+        );
+        view.update_in(cx, |view, window, cx| {
+            view.handle_pick_message(&message, window, cx)
+        });
+        let source = view.read_with(cx, |view, _| {
+            view.popup
+                .as_ref()
+                .and_then(|popup| popup.draft.source.clone())
+                .expect("the comment box has the source")
+        });
+        assert_eq!(source.location(), "src/components/TodoItem.tsx:24");
+        assert_eq!(source.component.as_deref(), Some("TodoItem"));
+
+        view.update_in(cx, |view, window, cx| view.open_source(&source, window, cx));
+        cx.run_until_parked();
+        let (path, row) = workspace.update_in(cx, |workspace, window, cx| {
+            let editor = workspace
+                .active_item(cx)
+                .and_then(|item| item.act_as::<Editor>(cx))
+                .expect("the file is open in an editor");
+            let path = editor
+                .read(cx)
+                .buffer()
+                .read(cx)
+                .as_singleton()
+                .and_then(|buffer| buffer.read(cx).file().map(|file| file.path().clone()));
+            let row = editor.update(cx, |editor, cx| {
+                editor
+                    .selections
+                    .newest::<language::Point>(&editor.display_snapshot(cx))
+                    .head()
+                    .row
+            });
+            let _ = window;
+            (path, row)
+        });
+        assert_eq!(
+            path.map(|path| path.as_unix_str().to_string()),
+            Some("src/components/TodoItem.tsx".to_string())
+        );
+        assert_eq!(row, 23, "line 24 is row 23");
+
+        for source in [
+            "",
+            r#","source":{"file":7}"#,
+            r#","source":{"file":"src/nowhere.tsx","line":"x"}"#,
+        ] {
+            view.update_in(cx, |view, window, cx| {
+                view.handle_pick_message(&pick_message(source), window, cx)
+            });
+            let source = view.read_with(cx, |view, _| {
+                let popup = view.popup.as_ref().expect("the comment box is open");
+                assert_eq!(popup.draft.selector, "li");
+                popup.draft.source.clone()
+            });
+            assert_eq!(source, None);
+        }
+        // A file the project doesn't have is shown as the page wrote it, and
+        // there is nothing to open.
+        view.update_in(cx, |view, window, cx| {
+            view.handle_pick_message(
+                &pick_message(r#","source":{"file":"/src/missing.tsx","line":3}"#),
+                window,
+                cx,
+            )
+        });
+        let source = view
+            .read_with(cx, |view, _| {
+                view.popup.as_ref().unwrap().draft.source.clone()
+            })
+            .expect("the source is kept");
+        assert_eq!(source.location(), "src/missing.tsx:3");
+        assert_eq!(source.abs_path, None);
+    }
 
     #[test]
     fn empty_tabs_are_restored_without_an_address() {

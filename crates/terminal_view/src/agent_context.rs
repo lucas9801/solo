@@ -19,7 +19,7 @@ use language::{DiagnosticSeverity, Point};
 use picker::{Picker, PickerDelegate};
 use settings::Settings as _;
 use solo_actions::agent_terminal::{
-    DocumentComment, PageComment, SendDiagnosticsToAgent, SendDocumentCommentsToAgent,
+    DocumentComment, PageComment, PageSource, SendDiagnosticsToAgent, SendDocumentCommentsToAgent,
     SendPageCommentsToAgent, SendPositionToAgent, SendSelectionToAgent,
 };
 use task::RevealStrategy;
@@ -412,6 +412,13 @@ impl AgentContext {
                     } else {
                         message.push_str(&format!("- {} \"{quote}\" — {text}\n", comment.selector));
                     }
+                    if let Some(source) = &comment.source {
+                        let line = page_source_line(source, util::i18n::is_chinese());
+                        message.push_str(&format!(
+                            "  {line}
+"
+                        ));
+                    }
                     if !comment.html.is_empty() {
                         // On one line, so the HTML can't look like more items.
                         let html = comment
@@ -440,6 +447,23 @@ impl AgentContext {
                 message
             }
         }
+    }
+}
+
+/// Where a commented element is in the page's source: the file and line, and
+/// the component it's in.
+fn page_source_line(source: &PageSource, chinese: bool) -> String {
+    let location = source.location();
+    // On one line, whatever the page put in the names.
+    let component = source
+        .component
+        .as_deref()
+        .map(|name| name.replace('\n', " "));
+    match (chinese, component) {
+        (true, Some(name)) => format!("源码：{location}（组件 {name}）"),
+        (true, None) => format!("源码：{location}"),
+        (false, Some(name)) => format!("source: {location} (component {name})"),
+        (false, None) => format!("source: {location}"),
     }
 }
 
@@ -1119,6 +1143,7 @@ mod tests {
                     screenshot: Some(PathBuf::from(
                         r"C:\Users\me\AppData\Local\Solo\browser\picks\1.png",
                     )),
+                    source: None,
                     comment: "字号改成 20px".into(),
                 },
                 PageComment {
@@ -1127,6 +1152,7 @@ mod tests {
                     html: "<button class=\"save\">\n  Say \"hi\"\n</button>".into(),
                     styles: Vec::new(),
                     screenshot: None,
+                    source: None,
                     comment: "Make it the primary color.\nAnd 8px from Cancel.".into(),
                 },
                 PageComment {
@@ -1147,6 +1173,82 @@ mod tests {
                 "- button.save \"Say 'hi'\" — Make it the primary color.\n  And 8px from Cancel.\n",
                 "  html: <button class=\"save\"> Say \"hi\" </button>\n",
                 "- div:nth-child(2) — Remove this\n",
+            )
+        );
+    }
+
+    #[test]
+    fn test_page_source_line() {
+        let source = PageSource {
+            file: "src/components/TodoItem.tsx".into(),
+            abs_path: None,
+            line: Some(24),
+            column: Some(7),
+            component: Some("TodoItem".into()),
+        };
+        assert_eq!(
+            page_source_line(&source, false),
+            "source: src/components/TodoItem.tsx:24 (component TodoItem)"
+        );
+        assert_eq!(
+            page_source_line(&source, true),
+            "源码：src/components/TodoItem.tsx:24（组件 TodoItem）"
+        );
+        let file_only = PageSource {
+            file: "src/App.vue".into(),
+            line: None,
+            component: None,
+            ..source
+        };
+        assert_eq!(page_source_line(&file_only, false), "source: src/App.vue");
+        assert_eq!(page_source_line(&file_only, true), "源码：src/App.vue");
+    }
+
+    #[gpui::test]
+    async fn test_page_comments_with_a_source_without_an_agent_go_to_the_clipboard(
+        cx: &mut gpui::TestAppContext,
+    ) {
+        let (_, workspace, window) = crate::tests::init_test_with_window(cx).await;
+        let action = SendPageCommentsToAgent {
+            url: "http://localhost:5173/".into(),
+            comments: vec![PageComment {
+                selector: "li.todo".into(),
+                comment: "gray out when done".into(),
+                source: Some(PageSource {
+                    file: "src/components/TodoItem.tsx".into(),
+                    line: Some(24),
+                    component: Some("TodoItem".into()),
+                    ..Default::default()
+                }),
+                ..Default::default()
+            }],
+            choose_terminal: false,
+        };
+        window
+            .update(cx, |_, window, cx| {
+                send_page_comments(&workspace, action, window, cx)
+            })
+            .unwrap();
+        cx.run_until_parked();
+        let pasted = cx
+            .update(|cx| cx.read_from_clipboard().and_then(|item| item.text()))
+            .unwrap_or_default();
+        let expected = page_source_line(
+            &PageSource {
+                file: "src/components/TodoItem.tsx".into(),
+                line: Some(24),
+                component: Some("TodoItem".into()),
+                ..Default::default()
+            },
+            util::i18n::is_chinese(),
+        );
+        assert_eq!(
+            pasted,
+            format!(
+                "Comments on http://localhost:5173/:
+- li.todo — gray out when done
+  {expected}
+"
             )
         );
     }

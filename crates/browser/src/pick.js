@@ -11,6 +11,8 @@
     } catch (_) {}
   };
 
+  // @@SOURCE@@
+
   let host = null;
   let box = null;
   let label = null;
@@ -214,7 +216,7 @@
     const element = target(event);
     if (!element) return;
     const rect = element.getBoundingClientRect();
-    post({
+    const picked = {
       type: "pick",
       path: pathOf(element),
       text: (element.innerText || element.textContent || "").slice(0, 200),
@@ -224,6 +226,10 @@
       scrollX: window.scrollX,
       scrollY: window.scrollY,
       document: snapshot(),
+    };
+    soloPickSource.resolve(element, window).then((source) => {
+      if (source) picked.source = source;
+      post(picked);
     });
   };
 

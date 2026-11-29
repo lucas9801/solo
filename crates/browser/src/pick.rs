@@ -1,7 +1,10 @@
 //! Picking elements on a page to comment on: the selector for a picked element,
 //! and what the page reports about it.
 
-use serde::Deserialize;
+use std::path::{Path, PathBuf};
+
+use serde::{Deserialize, Deserializer};
+use solo_actions::agent_terminal::PageSource;
 
 /// One element of the page's DOM, as the pick script reports it: enough to
 /// build a selector and check that it matches only the picked element.
@@ -244,6 +247,161 @@ pub struct PickedElement {
     #[serde(rename = "scrollY", default)]
     pub scroll_y: f64,
     pub document: DomNode,
+    /// Where the page's development build says the element comes from. A
+    /// report that doesn't parse is dropped, not the whole pick.
+    #[serde(default, deserialize_with = "lenient_source")]
+    pub source: Option<ReportedSource>,
+}
+
+/// The source location of an element, as the page reports it.
+#[derive(Clone, Debug, Default, Deserialize, PartialEq)]
+pub struct ReportedSource {
+    pub file: String,
+    #[serde(default)]
+    pub line: Option<u32>,
+    #[serde(default)]
+    pub column: Option<u32>,
+    #[serde(default)]
+    pub component: Option<String>,
+}
+
+fn lenient_source<'de, D: Deserializer<'de>>(
+    deserializer: D,
+) -> Result<Option<ReportedSource>, D::Error> {
+    let value = serde_json::Value::deserialize(deserializer)?;
+    Ok(serde_json::from_value::<ReportedSource>(value)
+        .ok()
+        .filter(|source| !source.file.trim().is_empty()))
+}
+
+/// The pick script with its source-location code spliced in.
+pub fn script() -> String {
+    include_str!("pick.js").replace("// @@SOURCE@@", include_str!("pick_source.js"))
+}
+
+fn percent_decode(text: &str) -> String {
+    let bytes = text.as_bytes();
+    let mut decoded = Vec::with_capacity(bytes.len());
+    let mut index = 0;
+    while index < bytes.len() {
+        let hex = bytes
+            .get(index + 1..index + 3)
+            .and_then(|pair| std::str::from_utf8(pair).ok())
+            .and_then(|pair| u8::from_str_radix(pair, 16).ok());
+        match (bytes[index], hex) {
+            (b'%', Some(byte)) => {
+                decoded.push(byte);
+                index += 3;
+            }
+            (byte, _) => {
+                decoded.push(byte);
+                index += 1;
+            }
+        }
+    }
+    String::from_utf8_lossy(&decoded).into_owned()
+}
+
+fn has_drive(path: &str) -> bool {
+    let bytes = path.as_bytes();
+    bytes.len() >= 2 && bytes[0].is_ascii_alphabetic() && bytes[1] == b':'
+}
+
+/// The path part of what a page calls a file: a served URL, a `file:` URL, a
+/// dev server's `/@fs/` path or a plain path, with `/` separators.
+fn source_path(raw: &str) -> String {
+    let mut path = raw.trim().to_string();
+    if let Some((scheme, rest)) = path.split_once("://") {
+        path = if scheme.eq_ignore_ascii_case("file") {
+            rest.to_string()
+        } else {
+            // Drops the host; `webpack://app/./src/a.js` has one too.
+            rest.find('/')
+                .map(|slash| rest[slash..].to_string())
+                .unwrap_or_default()
+        };
+        if let Some(end) = path.find(['?', '#']) {
+            path.truncate(end);
+        }
+        path = percent_decode(&path);
+    }
+    let mut path = path.replace('\\', "/");
+    if let Some(rest) = path.strip_prefix("/@fs/") {
+        path = if has_drive(rest) {
+            rest.to_string()
+        } else {
+            format!("/{rest}")
+        };
+    }
+    if path.starts_with('/') && has_drive(&path[1..]) {
+        path.remove(0);
+    }
+    path
+}
+
+fn strip_root<'a>(path: &'a str, root: &str) -> Option<&'a str> {
+    let root = root.trim_end_matches('/');
+    let head = path.get(..root.len())?;
+    let same = if has_drive(root) {
+        head.eq_ignore_ascii_case(root)
+    } else {
+        head == root
+    };
+    let rest = path.get(root.len()..)?.strip_prefix('/')?;
+    (same && !rest.is_empty()).then_some(rest)
+}
+
+/// The project-relative name for a file the page reported, and where it is on
+/// disk. A path inside one of the project's folders becomes relative to it; a
+/// served path (`/src/App.tsx`) or a relative one is looked for under each
+/// folder; anything else stays as the page wrote it.
+pub fn resolve_source(
+    reported: &ReportedSource,
+    roots: &[PathBuf],
+    exists: &dyn Fn(&Path) -> bool,
+) -> PageSource {
+    let path = source_path(&reported.file);
+    let roots: Vec<String> = roots
+        .iter()
+        .map(|root| root.to_string_lossy().replace('\\', "/"))
+        .collect();
+    let (file, abs_path) = if path.starts_with('/') || has_drive(&path) {
+        let inside = roots
+            .iter()
+            .find_map(|root| strip_root(&path, root).map(|rest| (root, rest)));
+        if let Some((root, rest)) = inside {
+            (rest.to_string(), Some(Path::new(root).join(rest)))
+        } else {
+            let served = path.trim_start_matches('/');
+            let under_root = roots
+                .iter()
+                .map(|root| Path::new(root).join(served))
+                .find(|candidate| !has_drive(&path) && exists(candidate));
+            match under_root {
+                Some(found) => (served.to_string(), Some(found)),
+                None if exists(Path::new(&path)) => (path.clone(), Some(PathBuf::from(&path))),
+                None if has_drive(&path) => (path.clone(), None),
+                None => (served.to_string(), None),
+            }
+        }
+    } else {
+        let relative = path.trim_start_matches("./").to_string();
+        let found = roots
+            .iter()
+            .map(|root| Path::new(root).join(&relative))
+            .find(|candidate| exists(candidate));
+        (relative, found)
+    };
+    PageSource {
+        file,
+        abs_path,
+        line: reported.line,
+        column: reported.column,
+        component: reported
+            .component
+            .clone()
+            .filter(|component| !component.trim().is_empty()),
+    }
 }
 
 #[derive(Clone, Copy, Debug, Default, Deserialize, PartialEq)]
@@ -282,6 +440,129 @@ pub fn short_text(text: &str, count: usize) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn reported(file: &str) -> ReportedSource {
+        ReportedSource {
+            file: file.into(),
+            line: Some(24),
+            column: Some(7),
+            component: Some("TodoItem".into()),
+        }
+    }
+
+    fn resolve(file: &str, existing: &[&str]) -> PageSource {
+        let roots = [PathBuf::from(r"E:\demo\app"), PathBuf::from("/srv/other")];
+        let existing: Vec<PathBuf> = existing.iter().map(PathBuf::from).collect();
+        resolve_source(&reported(file), &roots, &|path| {
+            existing.iter().any(|candidate| candidate == path)
+        })
+    }
+
+    #[test]
+    fn absolute_paths_in_the_project_become_relative() {
+        let source = resolve("E:/demo/app/src/components/TodoItem.tsx", &[]);
+        assert_eq!(source.file, "src/components/TodoItem.tsx");
+        assert_eq!(
+            source.abs_path,
+            Some(Path::new("E:/demo/app").join("src/components/TodoItem.tsx"))
+        );
+        assert_eq!(source.location(), "src/components/TodoItem.tsx:24");
+        assert_eq!(source.component.as_deref(), Some("TodoItem"));
+        // A drive letter's case and a Vite `/@fs/` prefix don't matter.
+        assert_eq!(
+            resolve("/@fs/e:/demo/app/src/App.vue", &[]).file,
+            "src/App.vue"
+        );
+        assert_eq!(
+            resolve("file:///E:/demo/app/src/My%20File.svelte", &[]).file,
+            "src/My File.svelte"
+        );
+    }
+
+    #[test]
+    fn served_paths_are_looked_for_under_the_project() {
+        let found = resolve(
+            "http://localhost:5173/src/App.tsx?t=17",
+            &["E:/demo/app/src/App.tsx"],
+        );
+        assert_eq!(found.file, "src/App.tsx");
+        assert_eq!(
+            found.abs_path,
+            Some(PathBuf::from("E:/demo/app/src/App.tsx"))
+        );
+        let missing = resolve("/src/App.tsx", &[]);
+        assert_eq!(missing.file, "src/App.tsx");
+        assert_eq!(missing.abs_path, None);
+        let relative = resolve("./src/lib/Row.svelte", &["E:/demo/app/src/lib/Row.svelte"]);
+        assert_eq!(relative.file, "src/lib/Row.svelte");
+        assert!(relative.abs_path.is_some());
+    }
+
+    #[test]
+    fn files_outside_the_project_stay_as_written() {
+        let outside = resolve(r"D:\elsewhere\lib\Row.tsx", &[]);
+        assert_eq!(outside.file, "D:/elsewhere/lib/Row.tsx");
+        assert_eq!(outside.abs_path, None);
+        let neighbour = resolve("E:/demo/app2/src/a.tsx", &[]);
+        assert_eq!(neighbour.file, "E:/demo/app2/src/a.tsx");
+        let on_disk = resolve("D:/elsewhere/Row.tsx", &["D:/elsewhere/Row.tsx"]);
+        assert_eq!(on_disk.file, "D:/elsewhere/Row.tsx");
+        assert!(on_disk.abs_path.is_some());
+    }
+
+    #[test]
+    fn a_bad_source_report_does_not_lose_the_pick() {
+        let pick = |source: &str| {
+            let json = format!(
+                r#"{{"path":[1],"text":"hi","html":"<p>","styles":[],"rect":{{"x":0,"y":0,"width":1,"height":1}},"document":{{"t":"html"}}{source}}}"#
+            );
+            serde_json::from_str::<PickedElement>(&json)
+        };
+        let good = pick(r#","source":{"file":"src/A.tsx","line":3,"component":"A"}"#).unwrap();
+        assert_eq!(good.source.unwrap().line, Some(3));
+        assert_eq!(pick("").unwrap().source, None);
+        assert_eq!(pick(r#","source":{"file":5}"#).unwrap().source, None);
+        assert_eq!(
+            pick(r#","source":{"file":"x","line":"nine"}"#)
+                .unwrap()
+                .source,
+            None
+        );
+        assert_eq!(pick(r#","source":{"file":"  "}"#).unwrap().source, None);
+        assert_eq!(pick(r#","source":"src/A.tsx""#).unwrap().source, None);
+    }
+
+    /// Runs the JavaScript side's tests (test_data/pick_source.test.js) when
+    /// node is installed.
+    #[test]
+    #[allow(clippy::disallowed_methods, reason = "a test blocking on node is fine")]
+    fn source_lookup_script_tests_pass() {
+        let tests = Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("test_data")
+            .join("pick_source.test.js");
+        let Ok(output) = std::process::Command::new("node")
+            .arg("--test")
+            .arg(&tests)
+            .output()
+        else {
+            eprintln!("node isn't installed: skipped {}", tests.display());
+            return;
+        };
+        assert!(
+            output.status.success(),
+            "{}\n{}",
+            String::from_utf8_lossy(&output.stdout),
+            String::from_utf8_lossy(&output.stderr)
+        );
+    }
+
+    #[test]
+    fn the_script_has_the_source_code_spliced_in() {
+        let script = script();
+        assert!(!script.contains("@@SOURCE@@"));
+        assert!(script.contains("soloPickSource.resolve("));
+        assert!(script.contains("const soloPickSource"));
+    }
 
     fn node(tag: &str) -> DomNode {
         DomNode {
