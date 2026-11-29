@@ -341,7 +341,10 @@ impl ShotEditor {
             editor.set_placeholder_text(tr("Text", "文字"), window, cx);
             editor
         });
-        window.focus(&editor.focus_handle(cx), cx);
+        // After the click is over: pressing the mouse also gives the focus to
+        // the picture's own handle, and would take it back from the text box.
+        let focus = editor.focus_handle(cx);
+        window.defer(cx, move |window, cx| window.focus(&focus, cx));
         self.text_input = Some(TextInput { at, editor });
     }
 
@@ -637,7 +640,16 @@ impl ShotEditor {
         if !lines.is_empty() {
             let scale = fit.scale;
             let head_length = stroke_width(width) * 5.;
+            // At the picture's corner: an absolute child with no place of its own
+            // would go where the layout leaves it, below the picture.
             elements.push(
+                div()
+                    .absolute()
+                    .top_0()
+                    .left_0()
+                    .size_full()
+                    .debug_selector(|| "shot-marks".into())
+                    .child(
                 canvas(
                     |_, _, _| (),
                     move |bounds, _, window, _| {
@@ -684,9 +696,9 @@ impl ShotEditor {
                         }
                     },
                 )
-                .absolute()
-                .size_full()
-                .into_any_element(),
+                .size_full(),
+                    )
+                    .into_any_element(),
             );
         }
         if let Some((from, to)) = self.frame {
@@ -1124,6 +1136,37 @@ mod tests {
             [255, 255, 255],
             "the top is untouched"
         );
+    }
+
+    #[gpui::test]
+    async fn marks_are_drawn_on_the_picture_and_the_text_box_takes_the_keyboard(
+        cx: &mut TestAppContext,
+    ) {
+        let (editor, _sent, _directory, cx) = open_editor(cx, false);
+        drag(&editor, cx, (100., 80.), (300., 220.));
+        draw(cx);
+        // The marks' layer starts at the picture's corner, not below it.
+        let layer = cx.debug_bounds("shot-marks").expect("the marks are drawn");
+        let corner = window_point(&editor, cx, (0., 0.));
+        assert_eq!(layer.origin, corner);
+
+        editor.update_in(cx, |editor, window, cx| {
+            editor.select_tool(Tool::Text, window, cx)
+        });
+        let at = window_point(&editor, cx, (50., 60.));
+        cx.simulate_mouse_down(at, MouseButton::Left, Modifiers::none());
+        cx.simulate_mouse_up(at, MouseButton::Left, Modifiers::none());
+        cx.run_until_parked();
+        let focused = editor.update_in(cx, |editor, window, cx| {
+            editor
+                .text_input
+                .as_ref()
+                .expect("a text box opened")
+                .editor
+                .focus_handle(cx)
+                .is_focused(window)
+        });
+        assert!(focused, "typing goes to the text box");
     }
 
     #[gpui::test]

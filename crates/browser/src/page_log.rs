@@ -329,7 +329,8 @@ pub fn script_location(address: &str, line: u64) -> Option<String> {
         Ok(url) if matches!(url.scheme(), "http" | "https") => {
             let path = url.path().trim_start_matches('/');
             if path.is_empty() {
-                url.host_str().unwrap_or(address).to_string()
+                // An inline script of the page itself: the page is the file.
+                "/".to_string()
             } else {
                 path.to_string()
             }
@@ -935,7 +936,7 @@ mod tests {
         );
         assert_eq!(
             script_location("http://localhost:3000/", 3).as_deref(),
-            Some("localhost:3")
+            Some("/:3")
         );
         assert_eq!(script_location("", 3), None);
         assert_eq!(
