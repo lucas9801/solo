@@ -381,6 +381,7 @@ impl Harness {
             working_directory: Some(entry.working_directory.clone()),
             context_paths: link.context_paths.clone(),
             position_files: link.position_files.clone(),
+            position_symbol: None,
         };
         let workspace = self.workspace_for(&entry.working_directory);
         let resolution = self
@@ -389,6 +390,7 @@ impl Harness {
                 resolve_path_like_target(
                     &workspace,
                     &target,
+                    Vec::new(),
                     LinkPurpose::Click,
                     cx,
                     BackgroundPathChecks::LocalFileSystem,
@@ -750,6 +752,7 @@ async fn bench_other_tab_search(cx: &mut TestAppContext) {
             working_directory: Some(PathBuf::from(working_directory)),
             context_paths: Vec::new(),
             position_files: Vec::new(),
+            position_symbol: None,
         };
         let runs = 5;
         let started = std::time::Instant::now();
@@ -764,6 +767,7 @@ async fn bench_other_tab_search(cx: &mut TestAppContext) {
                     resolve_path_like_target(
                         &workspace,
                         &target,
+                        Vec::new(),
                         LinkPurpose::Click,
                         cx,
                         BackgroundPathChecks::LocalFileSystem,

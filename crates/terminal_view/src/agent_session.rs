@@ -365,7 +365,7 @@ impl TerminalView {
         })
     }
 
-    fn set_agent_session(
+    pub(crate) fn set_agent_session(
         &mut self,
         location: SessionLocation,
         cx: &mut Context<Self>,
