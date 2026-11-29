@@ -121,9 +121,15 @@ pub(crate) struct AgentActivity {
     /// SOLO: since when the screen has plainly shown the idle prompt, without
     /// work or a question on it, while a hook's report says the agent works.
     screen_idle_since: Option<Instant>,
-    /// SOLO: the screen, not a report, ended the turn the hook said was under
-    /// way: Codex doesn't report a request that failed.
-    screen_ended_turn: bool,
+    /// SOLO: when the screen, not a report, ended the turn the hook said was
+    /// under way (Codex doesn't report a request that failed). The turn stays
+    /// ended until the agent reports again or its screen shows work or a
+    /// question: a screen that merely says less (its title cleared, say)
+    /// doesn't start it again.
+    screen_ended_at: Option<Instant>,
+    /// How often the stop of a turn was notified, in tests.
+    #[cfg(test)]
+    stop_notifications: usize,
     /// SOLO: how long the agent has worked in its turns.
     pub(crate) clock: TurnClock,
     /// SOLO: how fast the model answered, as the agent (or Solo's plugin for
@@ -396,10 +402,17 @@ fn quiet_deadline(
     Some(last_sign + QUIET_AFTER)
 }
 
+/// The agents whose idle screen ends a turn they didn't report ending, by
+/// their bundled rules: Codex, whose hooks don't say when a request failed.
+/// Others report that (Claude Code) or keep their prompt on screen while they
+/// answer (Qwen Code), which the idle rules can't tell from stopping.
+fn screen_may_end_turn(manifest: &::agent_detection::Manifest) -> bool {
+    manifest.id == "codex" && manifest.origin.is_none()
+}
+
 /// Since when the screen has plainly shown an agent waiting for a prompt with
 /// nothing else on it, given since when it did (`idle_since`) and the screen's
-/// last reading. Only rules that name the idle prompt count, and not Claude
-/// Code's: it reports a turn that failed to end.
+/// last reading.
 fn screen_shows_idle(
     screen_read: bool,
     screen: &ScreenReading,
@@ -410,10 +423,22 @@ fn screen_shows_idle(
         && screen.visible_idle
         && !screen.visible_working
         && !screen.visible_blocker
-        && screen
-            .manifest
-            .is_some_and(|manifest| manifest.id != "claude");
+        && screen.manifest.is_some_and(screen_may_end_turn);
     plainly_idle.then(|| idle_since.unwrap_or(now))
+}
+
+/// When the screen's idle prompt, shown since `idle_since`, and the agent's
+/// last output (`output_at`) were both over `QUIET_AFTER` ago, if they are:
+/// Codex's idle prompt is only read from its title, which an older version
+/// or a title setting leaves unchanged while it prints its answer.
+fn screen_quiet_since(
+    idle_since: Option<Instant>,
+    output_at: Option<Instant>,
+    now: Instant,
+) -> Option<Instant> {
+    let idle_since = idle_since?;
+    let quiet_since = output_at.map_or(idle_since, |output_at| output_at.max(idle_since));
+    (now.saturating_duration_since(quiet_since) >= QUIET_AFTER).then_some(quiet_since)
 }
 
 /// What to show for an agent that is `status` now and was shown as
@@ -465,11 +490,12 @@ fn status_from(
 
 impl AgentActivity {
     /// Whether the agent's stop is one it reported through a hook, or its
-    /// screen plainly shows an idle prompt.
+    /// screen plainly shows an idle prompt: either lasting (`screen_ended_at`:
+    /// the screen ended a turn the hook never reported ending) or at once.
     fn stop_confirmed(&self) -> bool {
         match self.hook {
             Some(hook) => {
-                self.screen_ended_turn
+                self.screen_ended_at.is_some()
                     || matches!(
                         hook.kind,
                         AgentHookKind::Stopped | AgentHookKind::Idle | AgentHookKind::SessionStarted
@@ -513,12 +539,24 @@ impl TerminalView {
         self.agent_activity.unseen_finish = true;
     }
 
-    /// Makes the screen's idle prompt count as having lasted `by` longer.
+    /// Makes the screen's idle prompt, and the agent's last output, count as
+    /// `by` older.
     #[cfg(test)]
-    pub(crate) fn backdate_screen_idle_for_test(&mut self, by: Duration) {
-        if let Some(idle_since) = self.agent_activity.screen_idle_since {
-            self.agent_activity.screen_idle_since = idle_since.checked_sub(by);
+    pub(crate) fn backdate_screen_for_test(&mut self, by: Duration, output_too: bool) {
+        let activity = &mut self.agent_activity;
+        activity.screen_idle_since = activity
+            .screen_idle_since
+            .and_then(|idle_since| idle_since.checked_sub(by));
+        if output_too {
+            activity.output_at = activity
+                .output_at
+                .and_then(|output_at| output_at.checked_sub(by));
         }
+    }
+
+    #[cfg(test)]
+    pub(crate) fn stop_notifications_for_test(&self) -> usize {
+        self.agent_activity.stop_notifications
     }
 
     #[cfg(test)]
@@ -603,7 +641,7 @@ impl TerminalView {
         activity.screen_read_at = None;
         // A report starts what the screen has to show for a while again.
         activity.screen_idle_since = None;
-        activity.screen_ended_turn = false;
+        activity.screen_ended_at = None;
         activity.hook = Some(HookReport {
             kind: hook.kind,
             received_at: Instant::now(),
@@ -682,8 +720,8 @@ impl TerminalView {
         let new = status.as_ref().map(|(_, status)| *status);
         // SOLO: the turn's time. A stop inferred from quiet came with the
         // agent's last output.
-        let ended_at = if self.agent_activity.screen_ended_turn {
-            self.agent_activity.screen_idle_since.unwrap_or(now)
+        let ended_at = if let Some(ended_at) = self.agent_activity.screen_ended_at {
+            ended_at
         } else if self.agent_activity.stop_confirmed() {
             now
         } else {
@@ -735,6 +773,10 @@ impl TerminalView {
             if let Some(worked_for) = worked_for
                 && self.agent_activity.stop_confirmed()
             {
+                #[cfg(test)]
+                {
+                    self.agent_activity.stop_notifications += 1;
+                }
                 self.notify_agent_stopped(worked_for, window, cx);
             }
             cx.emit(ItemEvent::UpdateTab);
@@ -816,9 +858,15 @@ impl TerminalView {
                 .map(|scrolled_at| scrolled_at + SCROLL_HOLD)
                 .filter(|at| *at > now);
             let idle_lasted = (new == Some(AgentStatus::Working))
-                .then_some(self.agent_activity.screen_idle_since)
+                .then(|| {
+                    let idle_since = self.agent_activity.screen_idle_since?;
+                    let quiet_since = self
+                        .agent_activity
+                        .output_at
+                        .map_or(idle_since, |output_at| output_at.max(idle_since));
+                    Some(quiet_since + QUIET_AFTER)
+                })
                 .flatten()
-                .map(|idle_since| idle_since + QUIET_AFTER)
                 .filter(|at| *at > now);
             [
                 after_output,
@@ -901,7 +949,7 @@ impl TerminalView {
                         activity.screen_read = false;
                         activity.screen_read_at = None;
                         activity.screen_idle_since = None;
-                        activity.screen_ended_turn = false;
+                        activity.screen_ended_at = None;
                         // SOLO: and its times and speeds are its own.
                         activity.clock = TurnClock::default();
                         activity.responses = Default::default();
@@ -979,7 +1027,11 @@ impl TerminalView {
             activity.screen_idle_since,
             now,
         );
-        activity.screen_ended_turn = false;
+        // Work or a question on the screen means the agent isn't done.
+        if activity.screen_read && (activity.screen.visible_working || activity.screen.visible_blocker)
+        {
+            activity.screen_ended_at = None;
+        }
         let (status, source) = match activity.hook {
             Some(hook) if running => {
                 let status = status_from_hook(
@@ -1005,14 +1057,15 @@ impl TerminalView {
                     // something else.
                     (AgentStatus::Working, StatusSource::ScreenOverHook)
                 } else if status == AgentStatus::Working
-                    && activity
-                        .screen_idle_since
-                        .is_some_and(|idle_since| now.duration_since(idle_since) >= QUIET_AFTER)
+                    && let Some(ended_at) = activity.screen_ended_at.or_else(|| {
+                        screen_quiet_since(activity.screen_idle_since, activity.output_at, now)
+                    })
                 {
                     // The agent never reported the end of its turn (a request
                     // that failed, say), but its screen has shown it waiting
-                    // for a prompt, with no work or question, all this while.
-                    activity.screen_ended_turn = true;
+                    // for a prompt, with no work or question, and it printed
+                    // nothing, all this while.
+                    activity.screen_ended_at = Some(ended_at);
                     (AgentStatus::Idle, StatusSource::ScreenOverHook)
                 } else {
                     (status, StatusSource::Hook)
@@ -1787,8 +1840,47 @@ mod tests {
             ..Default::default()
         };
         assert!(!activity.stop_confirmed());
-        activity.screen_ended_turn = true;
+        activity.screen_ended_at = Some(Instant::now());
         assert!(activity.stop_confirmed());
+    }
+
+    #[test]
+    fn test_only_codex_ends_a_turn_from_its_idle_screen() {
+        let now = Instant::now();
+        let reading = |program: &str| {
+            let mut reading = ScreenReading::default();
+            reading.visible_idle = true;
+            reading.manifest = agent_detection::manifest_for(program);
+            reading
+        };
+        for program in ["claude", "qwen", "copilot", "gemini", "opencode", "cursor-agent"] {
+            let reading = reading(program);
+            assert!(reading.manifest.is_some(), "{program} has no rules");
+            assert_eq!(
+                screen_shows_idle(true, &reading, None, now),
+                None,
+                "{program}"
+            );
+        }
+        assert_eq!(
+            screen_shows_idle(true, &reading("codex"), None, now),
+            Some(now)
+        );
+    }
+
+    #[test]
+    fn test_the_screen_ends_a_turn_only_when_quiet_too() {
+        let start = Instant::now();
+        let at = |seconds: u64| start + Duration::from_secs(seconds);
+        assert_eq!(screen_quiet_since(None, None, at(10)), None);
+        assert_eq!(screen_quiet_since(Some(at(0)), None, at(2)), None);
+        assert_eq!(screen_quiet_since(Some(at(0)), None, at(3)), Some(at(0)));
+        // Output after the idle prompt appeared starts the wait again.
+        assert_eq!(screen_quiet_since(Some(at(0)), Some(at(2)), at(4)), None);
+        assert_eq!(
+            screen_quiet_since(Some(at(0)), Some(at(2)), at(5)),
+            Some(at(2))
+        );
     }
 
     mod screens {
@@ -1799,22 +1891,43 @@ mod tests {
         use terminal::Terminal;
 
         const PROMPT: &[u8] = b"\x1b]133;A\x07$ \x1b]133;B\x07";
+        const FINISH: &[u8] = b"\r\n\x1b]133;D;0\x07\x1b]133;A\x07$ \x1b]133;B\x07";
         const RUN_CODEX: &[u8] = b"codex\r\n\x1b]633;E;codex\x07\x1b]133;C\x07";
         const RUN_CLAUDE: &[u8] = b"claude\r\n\x1b]633;E;claude\x07\x1b]133;C\x07";
         const IDLE_TITLE: &[u8] = b"\x1b]0;parser\x07";
+        const NO_TITLE: &[u8] = b"\x1b]0;\x07";
         const WORKING_TITLE: &[u8] = "\x1b]0;\u{280b} parser\x07".as_bytes();
-        const AFTER_ERROR: &str = "\u{25a0} Quota exceeded. Check your plan and billing details.\r\n\r\n\u{203a} Ask Codex to do anything\r\n\r\n  ? for shortcuts                                       95% context left\r\n";
+        const AFTER_ERROR: &str = include_str!(
+            "../../agent_detection/test_screens/codex/idle--after-an-error.txt"
+        );
+        const STREAMING: &str = include_str!(
+            "../../agent_detection/test_screens/codex/idle--streaming-answer-with-idle-title.txt"
+        );
+        const WORKING: &str =
+            include_str!("../../agent_detection/test_screens/codex/working--timer.txt");
+        const APPROVAL: &str = include_str!(
+            "../../agent_detection/test_screens/codex/blocked--command-approval.txt"
+        );
+
+        struct Turn {
+            terminal: Entity<Terminal>,
+            view: Entity<TerminalView>,
+            ends: Rc<Cell<usize>>,
+            cx: VisualTestContext,
+        }
 
         fn write(terminal: &Entity<Terminal>, bytes: &[u8], cx: &mut VisualTestContext) {
             terminal.update(cx, |terminal, cx| terminal.write_raw_output(bytes, cx));
             cx.run_until_parked();
         }
 
-        fn screen_of(text: &str) -> String {
+        /// The screen text of a test screen file, as the terminal gets it.
+        fn screen_of(text: &str) -> Vec<u8> {
             text.split_once("---\n")
                 .expect("no --- line")
                 .1
                 .replace('\n', "\r\n")
+                .into_bytes()
         }
 
         fn hook(
@@ -1839,34 +1952,54 @@ mod tests {
             });
         }
 
+        /// The status after updating it, with the screen read afresh (it is
+        /// read at most every SCREEN_READ_INTERVAL, which a test outruns).
         fn status(view: &Entity<TerminalView>, cx: &mut VisualTestContext) -> Option<AgentStatus> {
             view.update_in(cx, |view, window, cx| {
-                // Screens are read at most every SCREEN_READ_INTERVAL, which a test outruns.
                 view.agent_activity.screen_read_at = None;
                 view.update_agent_status(window, cx)
             });
+            shown(view, cx)
+        }
+
+        /// The status as it is, without updating it.
+        fn shown(view: &Entity<TerminalView>, cx: &mut VisualTestContext) -> Option<AgentStatus> {
             view.read_with(cx, |view, _| view.agent_status().map(|(_, status)| status))
         }
 
-        fn idle_since(
-            view: &Entity<TerminalView>,
-            cx: &mut VisualTestContext,
-        ) -> Option<Instant> {
+        /// The agent printed something of its own: its view is told of that
+        /// by an event a display-only terminal doesn't send, and a terminal
+        /// just made counts its own first writes as answering input.
+        fn printed(view: &Entity<TerminalView>, cx: &mut VisualTestContext) {
+            view.update(cx, |view, _| {
+                view.agent_activity.output_at = Some(Instant::now())
+            });
+        }
+
+        fn idle_since(view: &Entity<TerminalView>, cx: &mut VisualTestContext) -> Option<Instant> {
             view.read_with(cx, |view, _| view.agent_activity.screen_idle_since)
         }
 
-        /// A prompt was submitted to the agent in a background terminal.
-        async fn turn_under_way(
-            program: &[u8],
-            cx: &mut TestAppContext,
-        ) -> (
-            Entity<Terminal>,
-            Entity<TerminalView>,
-            Rc<Cell<usize>>,
-            VisualTestContext,
-        ) {
+        fn ended_at(view: &Entity<TerminalView>, cx: &mut VisualTestContext) -> Option<Instant> {
+            view.read_with(cx, |view, _| view.agent_activity.screen_ended_at)
+        }
+
+        fn notifications(view: &Entity<TerminalView>, cx: &mut VisualTestContext) -> usize {
+            view.read_with(cx, |view, _| view.stop_notifications_for_test())
+        }
+
+        fn backdate(view: &Entity<TerminalView>, output_too: bool, cx: &mut VisualTestContext) {
+            view.update(cx, |view, _| {
+                view.backdate_screen_for_test(QUIET_AFTER, output_too)
+            });
+        }
+
+        /// A prompt was submitted to the agent, in a terminal nobody looks
+        /// at: another terminal has the focus.
+        async fn turn_under_way(program: &[u8], cx: &mut TestAppContext) -> Turn {
             let (project, _workspace, window) = init_test_with_window(cx).await;
             let (_, terminal, view) = add_display_only_terminal(&project, window, false, false, cx);
+            add_display_only_terminal(&project, window, true, false, cx);
             let mut cx = VisualTestContext::from_window(window.into(), cx);
             let ends = Rc::new(Cell::new(0));
             cx.update(|_, cx| {
@@ -1881,40 +2014,85 @@ mod tests {
             write(&terminal, PROMPT, &mut cx);
             write(&terminal, program, &mut cx);
             hook(&view, AgentHookKind::PromptSubmitted, 1, &mut cx);
-            (terminal, view, ends, cx)
+            Turn {
+                terminal,
+                view,
+                ends,
+                cx,
+            }
+        }
+
+        /// The error screen has been up for 3 seconds, and the agent printed
+        /// nothing since: the turn ended.
+        async fn ended_turn(cx: &mut TestAppContext) -> Turn {
+            let mut turn = turn_under_way(RUN_CODEX, cx).await;
+            let cx = &mut turn.cx;
+            write(&turn.terminal, IDLE_TITLE, cx);
+            write(&turn.terminal, &screen_of(AFTER_ERROR), cx);
+            assert_eq!(status(&turn.view, cx), Some(AgentStatus::Working));
+            backdate(&turn.view, true, cx);
+            assert_eq!(status(&turn.view, cx), Some(AgentStatus::Finished));
+            turn
         }
 
         #[gpui::test]
         async fn test_idle_screen_ends_a_turn_without_a_stop(cx: &mut TestAppContext) {
-            let (terminal, view, ends, mut cx) = turn_under_way(RUN_CODEX, cx).await;
+            let Turn {
+                terminal: _terminal,
+                view,
+                ends,
+                mut cx,
+            } = ended_turn(cx).await;
             let cx = &mut cx;
-            write(&terminal, IDLE_TITLE, cx);
-            write(&terminal, AFTER_ERROR.as_bytes(), cx);
-            assert_eq!(status(&view, cx), Some(AgentStatus::Working));
-
-            view.update(cx, |view, _| {
-                view.backdate_screen_idle_for_test(QUIET_AFTER)
-            });
-            assert_eq!(status(&view, cx), Some(AgentStatus::Idle));
+            // Done, not seen, notified once, decided by the screen.
             assert_eq!(ends.get(), 1);
+            assert_eq!(notifications(&view, cx), 1);
+            assert!(view.read_with(cx, |view, _| view.has_unseen_finish()));
             let explanation = view.read_with(cx, |view, _| view.agent_status_explanation());
             assert_eq!(
                 explanation.and_then(|explanation| explanation.source),
                 Some(StatusSource::ScreenOverHook)
             );
 
-            // The stop that comes late doesn't end it again.
+            // The stop that comes late doesn't end it or notify again.
             hook(&view, AgentHookKind::Stopped, 2, cx);
-            assert_eq!(status(&view, cx), Some(AgentStatus::Idle));
+            assert_eq!(status(&view, cx), Some(AgentStatus::Finished));
             assert_eq!(ends.get(), 1);
+            assert_eq!(notifications(&view, cx), 1);
+        }
+
+        #[gpui::test]
+        async fn test_the_recheck_timer_ends_the_turn(cx: &mut TestAppContext) {
+            let Turn {
+                terminal,
+                view,
+                ends,
+                mut cx,
+            } = turn_under_way(RUN_CODEX, cx).await;
+            let cx = &mut cx;
+            write(&terminal, IDLE_TITLE, cx);
+            write(&terminal, &screen_of(AFTER_ERROR), cx);
+            // Nothing asks for the status after this: the timer it set does.
+            assert_eq!(status(&view, cx), Some(AgentStatus::Working));
+            backdate(&view, true, cx);
+            cx.executor().advance_clock(QUIET_AFTER * 2);
+            cx.run_until_parked();
+            assert_eq!(shown(&view, cx), Some(AgentStatus::Finished));
+            assert_eq!(ends.get(), 1);
+            assert_eq!(notifications(&view, cx), 1);
         }
 
         #[gpui::test]
         async fn test_work_on_screen_before_three_seconds_keeps_working(cx: &mut TestAppContext) {
-            let (terminal, view, ends, mut cx) = turn_under_way(RUN_CODEX, cx).await;
+            let Turn {
+                terminal,
+                view,
+                ends,
+                mut cx,
+            } = turn_under_way(RUN_CODEX, cx).await;
             let cx = &mut cx;
             write(&terminal, IDLE_TITLE, cx);
-            write(&terminal, AFTER_ERROR.as_bytes(), cx);
+            write(&terminal, &screen_of(AFTER_ERROR), cx);
             assert_eq!(status(&view, cx), Some(AgentStatus::Working));
             assert!(idle_since(&view, cx).is_some());
             // It retried: the title spins again, and the wait starts over.
@@ -1925,28 +2103,162 @@ mod tests {
         }
 
         #[gpui::test]
-        async fn test_a_question_on_screen_is_still_a_question(cx: &mut TestAppContext) {
-            let (terminal, view, ends, mut cx) = turn_under_way(RUN_CODEX, cx).await;
+        async fn test_an_answer_streaming_under_an_idle_title_is_work(cx: &mut TestAppContext) {
+            let Turn {
+                terminal,
+                view,
+                ends,
+                mut cx,
+            } = turn_under_way(RUN_CODEX, cx).await;
             let cx = &mut cx;
             write(&terminal, IDLE_TITLE, cx);
-            let approval = screen_of(include_str!(
-                "../../agent_detection/test_screens/codex/blocked--command-approval.txt"
-            ));
-            write(&terminal, approval.as_bytes(), cx);
+            write(&terminal, &screen_of(STREAMING), cx);
+            printed(&view, cx);
+            assert_eq!(status(&view, cx), Some(AgentStatus::Working));
+            assert!(idle_since(&view, cx).is_some());
+            assert!(
+                view.read_with(cx, |view, _| view.agent_activity.output_at.is_some()),
+                "the agent's output wasn't seen"
+            );
+            // The idle title has lasted, but the agent keeps printing.
+            backdate(&view, false, cx);
+            assert_eq!(status(&view, cx), Some(AgentStatus::Working));
+            assert_eq!(ends.get(), 0);
+            // Once it's quiet too, it's over.
+            backdate(&view, true, cx);
+            assert_eq!(status(&view, cx), Some(AgentStatus::Finished));
+            assert_eq!(ends.get(), 1);
+        }
+
+        #[gpui::test]
+        async fn test_work_after_the_screen_ended_a_turn_is_working(cx: &mut TestAppContext) {
+            let Turn {
+                terminal,
+                view,
+                ends,
+                mut cx,
+            } = ended_turn(cx).await;
+            let cx = &mut cx;
+            // It retried and works on.
+            write(&terminal, WORKING_TITLE, cx);
+            write(&terminal, &screen_of(WORKING), cx);
+            assert_eq!(status(&view, cx), Some(AgentStatus::Working));
+            assert_eq!(ended_at(&view, cx), None);
+            assert_eq!(ends.get(), 1);
+        }
+
+        #[gpui::test]
+        async fn test_a_vaguer_screen_doesnt_restart_an_ended_turn(cx: &mut TestAppContext) {
+            let Turn {
+                terminal,
+                view,
+                ends,
+                mut cx,
+            } = ended_turn(cx).await;
+            let cx = &mut cx;
+            // The title is cleared: the screen no longer plainly shows the
+            // idle prompt, but it shows no work either.
+            write(&terminal, NO_TITLE, cx);
+            assert_eq!(status(&view, cx), Some(AgentStatus::Finished));
+            assert!(ended_at(&view, cx).is_some());
+            assert_eq!(ends.get(), 1);
+            assert_eq!(notifications(&view, cx), 1);
+            assert!(view.read_with(cx, |view, _| view.has_unseen_finish()));
+        }
+
+        #[gpui::test]
+        async fn test_a_new_prompt_after_the_screen_ended_a_turn_starts_one(
+            cx: &mut TestAppContext,
+        ) {
+            let Turn {
+                terminal: _terminal,
+                view,
+                ends,
+                mut cx,
+            } = ended_turn(cx).await;
+            let cx = &mut cx;
+            hook(&view, AgentHookKind::PromptSubmitted, 3, cx);
+            assert_eq!(ended_at(&view, cx), None);
+            assert_eq!(status(&view, cx), Some(AgentStatus::Working));
+            assert_eq!(ends.get(), 1);
+        }
+
+        #[gpui::test]
+        async fn test_a_restarted_agent_starts_afresh(cx: &mut TestAppContext) {
+            let Turn {
+                terminal,
+                view,
+                ends: _ends,
+                mut cx,
+            } = ended_turn(cx).await;
+            let cx = &mut cx;
+            write(&terminal, FINISH, cx);
+            write(&terminal, RUN_CODEX, cx);
+            status(&view, cx);
+            assert_eq!(ended_at(&view, cx), None);
+        }
+
+        #[gpui::test]
+        async fn test_a_question_on_screen_is_still_a_question(cx: &mut TestAppContext) {
+            let Turn {
+                terminal,
+                view,
+                ends,
+                mut cx,
+            } = turn_under_way(RUN_CODEX, cx).await;
+            let cx = &mut cx;
+            write(&terminal, IDLE_TITLE, cx);
+            write(&terminal, &screen_of(APPROVAL), cx);
             assert_eq!(status(&view, cx), Some(AgentStatus::NeedsInput));
             assert_eq!(idle_since(&view, cx), None);
             assert_eq!(ends.get(), 0);
         }
 
         #[gpui::test]
-        async fn test_claude_code_is_left_to_its_hooks(cx: &mut TestAppContext) {
-            let (terminal, view, ends, mut cx) = turn_under_way(RUN_CLAUDE, cx).await;
+        async fn test_the_screen_counts_after_an_answered_question(
+            cx: &mut TestAppContext,
+        ) {
+            let Turn {
+                terminal,
+                view,
+                ends,
+                mut cx,
+            } = turn_under_way(RUN_CODEX, cx).await;
             let cx = &mut cx;
-            let idle = screen_of(include_str!(
-                "../../agent_detection/test_screens/claude/idle--prompt.txt"
-            ));
             write(&terminal, IDLE_TITLE, cx);
-            write(&terminal, idle.as_bytes(), cx);
+            write(&terminal, &screen_of(APPROVAL), cx);
+            hook(&view, AgentHookKind::NeedsInput, 2, cx);
+            assert_eq!(status(&view, cx), Some(AgentStatus::NeedsInput));
+            // The answer, then the agent's own output a moment later.
+            terminal.update(cx, |terminal, _| terminal.input(b"1".to_vec()));
+            std::thread::sleep(Duration::from_millis(450));
+            write(&terminal, &screen_of(AFTER_ERROR), cx);
+            printed(&view, cx);
+            assert_eq!(status(&view, cx), Some(AgentStatus::Working));
+            // The idle screen counts from here; the end itself needs 3
+            // seconds of quiet after the answer, which a test can't skip
+            // (the answer's time is the terminal's own).
+            assert!(idle_since(&view, cx).is_some());
+            assert_eq!(ends.get(), 0);
+        }
+
+        #[gpui::test]
+        async fn test_claude_code_is_left_to_its_hooks(cx: &mut TestAppContext) {
+            let Turn {
+                terminal,
+                view,
+                ends,
+                mut cx,
+            } = turn_under_way(RUN_CLAUDE, cx).await;
+            let cx = &mut cx;
+            write(&terminal, IDLE_TITLE, cx);
+            write(
+                &terminal,
+                &screen_of(include_str!(
+                    "../../agent_detection/test_screens/claude/idle--prompt.txt"
+                )),
+                cx,
+            );
             assert_eq!(status(&view, cx), Some(AgentStatus::Working));
             assert_eq!(idle_since(&view, cx), None);
             assert_eq!(ends.get(), 0);

@@ -34,7 +34,7 @@ fn manifests() -> &'static HashMap<String, Manifest> {
 }
 
 /// The rules for the agent run as `program` (its program name).
-fn manifest_for(program: &str) -> Option<&'static Manifest> {
+pub(crate) fn manifest_for(program: &str) -> Option<&'static Manifest> {
     manifests()
         .values()
         .find(|manifest| manifest.is_for(program))
