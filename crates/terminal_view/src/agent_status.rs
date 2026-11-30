@@ -1923,7 +1923,9 @@ mod tests {
 
         /// The screen text of a test screen file, as the terminal gets it.
         fn screen_of(text: &str) -> Vec<u8> {
-            text.split_once("---\n")
+            // A checkout with CRLF line endings gives the file CRLFs.
+            text.replace("\r\n", "\n")
+                .split_once("---\n")
                 .expect("no --- line")
                 .1
                 .replace('\n', "\r\n")
