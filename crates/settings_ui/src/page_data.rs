@@ -9570,8 +9570,13 @@ fn browser_page() -> SettingsPage {
                 description: Some("Forget the pages Solo's browser has opened, which the address bar suggests from. Open tabs and the zoom set for each site stay.".into()),
                 button_text: "Clear".into(),
                 button_text_fn: None,
-                on_click: Arc::new(|_, _, cx| {
-                    cx.dispatch_action(&solo_actions::browser::ClearBrowsingHistory);
+                // Through this window: the app's active window is not always one
+                // of its own (the dispatch then fails with "window not found").
+                on_click: Arc::new(|_, window, cx| {
+                    window.dispatch_action(
+                        Box::new(solo_actions::browser::ClearBrowsingHistory),
+                        cx,
+                    );
                 }),
                 files: USER,
             }),

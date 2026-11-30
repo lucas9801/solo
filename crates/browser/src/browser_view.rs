@@ -30,8 +30,8 @@ use solo_actions::agent_terminal::{PageComment, SendPageCommentsToAgent};
 
 use crate::{
     address::{
-        OpenTab, Suggestion, SuggestionSource, display_address, normalize_address, same_page,
-        site_of, suggest,
+        OpenTab, Suggestion, SuggestionSource, display_address, history_title, normalize_address,
+        same_page, site_of, suggest,
     },
     host::{EnvironmentConfig, ForwardedKeys, Host, HostEvent, NewWindowRequest},
     persistence::{BrowserDb, BrowsingHistory, SiteZoom},
@@ -392,7 +392,12 @@ impl BrowserView {
                     let page = view.read(cx);
                     OpenTab {
                         url: page.url.clone(),
-                        title: page.title.clone().unwrap_or_default(),
+                        // A page without a title is called by its address.
+                        title: page
+                            .title
+                            .as_deref()
+                            .and_then(|title| history_title(title, &page.url))
+                            .unwrap_or_default(),
                     }
                 };
                 (tab, view)
@@ -1311,15 +1316,18 @@ impl BrowserView {
                     )
                     .when(!suggestion.title.is_empty(), |row| {
                         row.child(
-                            Label::new(suggestion.title.clone())
-                                .size(LabelSize::Small)
-                                .color(Color::Muted)
-                                .single_line(),
+                            div().min_w_0().overflow_hidden().child(
+                                Label::new(suggestion.title.clone())
+                                    .size(LabelSize::Small)
+                                    .color(Color::Muted)
+                                    .single_line()
+                                    .truncate(),
+                            ),
                         )
                     })
                     .when(open_tab.is_some(), |row| {
                         row.child(
-                            div().ml_auto().child(
+                            div().flex_none().ml_auto().child(
                                 Label::new(tr("Open", "已打开"))
                                     .size(LabelSize::XSmall)
                                     .color(Color::Muted),
@@ -2144,6 +2152,23 @@ mod tests {
         address.read_with(cx, |view, _| {
             assert_eq!(view.url(), "http://localhost:3000/docs");
             assert!(view.suggestions.is_empty());
+        });
+    }
+
+    #[gpui::test]
+    async fn an_open_tab_without_a_title_is_listed_by_its_address_only(cx: &mut TestAppContext) {
+        init_test(cx);
+        let (views, cx) = open_tabs(&["", "http://localhost:5173/"], cx).await;
+        // The web view calls a page with no title by its address.
+        host_event(
+            &views[1],
+            HostEvent::TitleChanged("localhost:5173/".into()),
+            cx,
+        );
+        typed(&views[0], "5173", cx);
+        views[0].read_with(cx, |view, _| {
+            assert_eq!(view.suggestions.len(), 1);
+            assert_eq!(view.suggestions[0].title, "");
         });
     }
 
