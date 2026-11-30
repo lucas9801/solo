@@ -3010,6 +3010,7 @@ mod tests {
     struct DevServerTest {
         terminal: Entity<Terminal>,
         view: Entity<TerminalView>,
+        workspace: Entity<workspace::Workspace>,
         listener: std::net::TcpListener,
         window: gpui::WindowHandle<workspace::MultiWorkspace>,
         opened: Rc<RefCell<Vec<solo_actions::browser::OpenUrl>>>,
@@ -3034,6 +3035,7 @@ mod tests {
         DevServerTest {
             terminal,
             view,
+            workspace,
             listener,
             window,
             opened,
@@ -3222,12 +3224,23 @@ mod tests {
     }
 
     /// The page opens whichever pane has the focus: terminals sit in the
-    /// terminal panel's panes, not in the workspace's active one.
+    /// terminal panel's panes, not in the workspace's active one, and the
+    /// workspace's focus handle is its active pane's.
     #[gpui::test]
     async fn test_auto_open_does_not_need_the_terminal_to_have_the_focus(cx: &mut TestAppContext) {
-        let test = dev_server_test(cx, false).await;
+        use gpui::Focusable as _;
+        let test = dev_server_test(cx, true).await;
         let cx = &mut VisualTestContext::from_window(test.window.into(), cx);
         write(&test.terminal, SHELL_PROMPT, cx);
+        // Another pane becomes the active one; the terminal's pane isn't.
+        test.workspace.update_in(cx, |workspace, window, cx| {
+            let pane = workspace.active_pane().clone();
+            let other = workspace.split_pane(pane, workspace::SplitDirection::Right, window, cx);
+            let item = cx.new(workspace::item::test::TestItem::new);
+            workspace.add_item(other.clone(), Box::new(item), None, true, true, window, cx);
+            window.focus(&other.focus_handle(cx), cx);
+        });
+        draw(cx);
         set_dev_server_preview(settings::BrowserDevServerPreview::AutoOpen, cx);
         print_address(&test.terminal, &format!("http://localhost:{}/", port_of(&test.listener)), cx);
         assert_eq!(test.opened.borrow().len(), 1);
