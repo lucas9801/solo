@@ -55,7 +55,7 @@ paths.workspace = true
 percent-encoding.workspace = true
 
 [target.'cfg(windows)'.dependencies]
-windows.workspace = true
+windows = { workspace = true, features = ["Win32_NetworkManagement_IpHelper"] }
 
 [dev-dependencies]
 gpui = { workspace = true, features = ["test-support"] }

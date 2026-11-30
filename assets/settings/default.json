@@ -114,8 +114,23 @@
     // "local_in_solo" (localhost and friends in Solo, the rest in the system browser),
     // "all_in_solo" or "all_in_system". Ctrl+Shift+click opens a link the other way.
     "open_links": "local_in_solo",
-    // Let agents started in Solo's terminal control Solo's browser (takes effect after a restart).
+    // Let agents started in Solo's terminal use Solo's browser (through Solo's IDE tools): open pages,
+    // read them, click, type, take screenshots. In tabs they open (with their own browsing data) and
+    // tabs you share with them.
+    "agent_browser": true,
+    // When an agent opens a website outside this computer: "ask" (once for each site) or "allow".
+    // localhost, 127.0.0.1, [::1], *.localhost and local files never ask.
+    "agent_external_sites": "ask",
+    // Websites agents may always open, by project path: { "C:\code\app": ["docs.github.com"] }.
+    "agent_allowed_sites": {},
+    // Open a debugging port on 127.0.0.1 for tools that don't speak MCP (SOLO_BROWSER_CDP in the
+    // terminals). Any program on this computer that finds the port controls the whole browser,
+    // signed-in pages included. Takes effect after a restart.
     "allow_agent_control": false,
+    // What to do when a development server starts in a terminal (it printed a
+    // local address and a program in the terminal listens on it):
+    // "button" (show a preview button), "auto_open" or "off".
+    "dev_server_preview": "button",
   },
   // Image viewer settings
   "image_viewer": {

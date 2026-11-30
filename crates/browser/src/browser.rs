@@ -6,18 +6,22 @@
 //! which picks Solo's browser or the system browser per the "open links" setting.
 
 pub mod address;
+pub mod agent_browser;
 pub mod agent_control;
+mod annotate;
 mod browser_view;
 mod host;
 mod keys;
+pub mod page_log;
 mod persistence;
 pub mod pick;
+pub mod screenshot;
 #[cfg(target_os = "windows")]
 mod webview2;
 
 use gpui::{App, AppContext as _, Context, WeakEntity, Window};
 use settings::{RegisterSetting, Settings};
-use solo_actions::browser::{OpenBrowser, OpenUrl};
+use solo_actions::browser::{ClearBrowsingHistory, OpenBrowser, OpenUrl};
 use workspace::{Toast, Workspace, notifications::NotificationId};
 
 pub use address::{LinkTarget, OpenLinksIn, link_target};
@@ -26,6 +30,12 @@ pub use browser_view::{BrowserEvent, BrowserView, Viewport};
 #[derive(Clone, Debug, RegisterSetting)]
 pub struct BrowserSettings {
     pub open_links: OpenLinksIn,
+    /// Agents may use Solo's browser through Solo's IDE tools.
+    pub agent_browser: bool,
+    pub agent_external_sites: agent_browser::ExternalSites,
+    /// Websites agents may always open, by project folder.
+    pub agent_allowed_sites: std::collections::BTreeMap<String, Vec<String>>,
+    /// Open the browser's debugging port (for tools that don't speak MCP).
     pub allow_agent_control: bool,
 }
 
@@ -38,6 +48,12 @@ impl Settings for BrowserSettings {
                 settings::BrowserOpenLinks::AllInSolo => OpenLinksIn::AllInSolo,
                 settings::BrowserOpenLinks::AllInSystem => OpenLinksIn::AllInSystem,
             },
+            agent_browser: browser.agent_browser.unwrap_or(true),
+            agent_external_sites: match browser.agent_external_sites.unwrap_or_default() {
+                settings::BrowserAgentExternalSites::Ask => agent_browser::ExternalSites::Ask,
+                settings::BrowserAgentExternalSites::Allow => agent_browser::ExternalSites::Allow,
+            },
+            agent_allowed_sites: browser.agent_allowed_sites.unwrap_or_default(),
             allow_agent_control: browser.allow_agent_control.unwrap_or(false),
         }
     }
@@ -46,7 +62,8 @@ impl Settings for BrowserSettings {
 pub fn init(cx: &mut App) {
     workspace::register_serializable_item::<BrowserView>(cx);
     agent_control::init(cx);
-    clean_up_picks(cx);
+    clean_up_old_images(cx);
+    cx.on_action(|_: &ClearBrowsingHistory, cx| browser_view::clear_browsing_history(cx));
     cx.observe_new(|workspace: &mut Workspace, _, _| {
         workspace
             .register_action(|workspace, _: &OpenBrowser, window, cx| {
@@ -62,27 +79,38 @@ pub fn init(cx: &mut App) {
     .detach();
 }
 
-/// Deletes element screenshots (see "Pick") older than a week: they're only
-/// needed until the agent has looked at them.
-fn clean_up_picks(cx: &mut App) {
+/// Deletes element screenshots (see "Pick"), page screenshots and agents'
+/// screenshots older than a week: they're only needed until the agent has
+/// looked at them.
+fn clean_up_old_images(cx: &mut App) {
     cx.background_spawn(async {
-        let Ok(entries) = std::fs::read_dir(browser_view::picks_dir()) else {
-            return;
-        };
-        let week = std::time::Duration::from_secs(7 * 24 * 60 * 60);
-        for entry in entries.flatten() {
-            let old = entry
-                .metadata()
-                .and_then(|metadata| metadata.modified())
-                .ok()
-                .and_then(|modified| modified.elapsed().ok())
-                .is_some_and(|age| age > week);
-            if old {
-                std::fs::remove_file(entry.path()).ok();
-            }
+        for directory in [
+            browser_view::picks_dir(),
+            screenshot::shots_dir(),
+            agent_browser::screenshots_dir(),
+        ] {
+            delete_older_than_a_week(&directory);
         }
     })
     .detach();
+}
+
+fn delete_older_than_a_week(directory: &std::path::Path) {
+    let Ok(entries) = std::fs::read_dir(directory) else {
+        return;
+    };
+    let week = std::time::Duration::from_secs(7 * 24 * 60 * 60);
+    for entry in entries.flatten() {
+        let old = entry
+            .metadata()
+            .and_then(|metadata| metadata.modified())
+            .ok()
+            .and_then(|modified| modified.elapsed().ok())
+            .is_some_and(|age| age > week);
+        if old {
+            std::fs::remove_file(entry.path()).ok();
+        }
+    }
 }
 
 /// Opens a link where the "open links" setting says.
@@ -133,6 +161,7 @@ pub fn open_url(
                 workspace,
                 weak,
                 action.url.clone(),
+                action.reuse_origin,
                 !action.in_background,
                 window,
                 cx,
@@ -152,35 +181,47 @@ fn remote_port_notice_needed(url: &str, project_is_remote: bool, via_wsl: bool) 
             .is_some_and(|url| matches!(url.scheme(), "http" | "https") && address::is_local(&url))
 }
 
-/// Shows a window a page opened in a new tab of Solo's browser.
+/// Shows a window a page opened in a new tab of Solo's browser, with the
+/// opener's browsing data and the agents' access to the opener.
 pub(crate) fn open_new_window(
     workspace: &WeakEntity<Workspace>,
     request: host::NewWindowRequest,
     focus: bool,
+    profile: host::Profile,
+    access: agent_browser::Access,
     window: &mut Window,
     cx: &mut App,
 ) {
     let weak = workspace.clone();
     workspace
         .update(cx, |workspace, cx| {
-            let view = cx.new(|cx| BrowserView::for_new_window(request, weak, window, cx));
+            let view = cx.new(|cx| {
+                BrowserView::for_new_window(request, weak, profile, access, window, cx)
+            });
             workspace.add_item_to_active_pane(Box::new(view), None, focus, window, cx);
         })
         .ok();
 }
 
-/// Switches to the tab already showing `url`, or opens a new one.
+/// Switches to the tab already showing `url`, or opens a new one. Tabs with
+/// the agents' browsing data are not the person's: a link never lands there.
 fn show_page(
     workspace: &mut Workspace,
     weak: WeakEntity<Workspace>,
     url: String,
+    reuse_origin: bool,
     focus: bool,
     window: &mut Window,
     cx: &mut Context<Workspace>,
 ) {
-    let existing = workspace
-        .items_of_type::<BrowserView>(cx)
-        .find(|view| address::same_page(view.read(cx).url(), &url));
+    let existing = workspace.items_of_type::<BrowserView>(cx).find(|view| {
+        let view = view.read(cx);
+        if view.profile == host::Profile::Agent {
+            return false;
+        }
+        let open = view.url();
+        address::same_page(open, &url) || (reuse_origin && address::same_origin(open, &url))
+    });
     if let Some(existing) = existing {
         workspace.activate_item(&existing, true, focus, window, cx);
         return;
@@ -319,7 +360,10 @@ mod tests {
                     })
                     .collect()
             });
-            assert_eq!(shown, ["新建文件", "新建网页", "打开文件", "搜索项目", "搜索符号"]);
+            assert_eq!(
+                shown,
+                ["新建文件", "新建网页", "打开文件", "搜索项目", "搜索符号"]
+            );
         }
     }
 
@@ -457,7 +501,8 @@ mod tests {
             None,
             gpui::Modifiers::default(),
         );
-        cx.executor().advance_clock(std::time::Duration::from_millis(600));
+        cx.executor()
+            .advance_clock(std::time::Duration::from_millis(600));
         cx.run_until_parked();
         let holes = cx.update(|window, _| {
             window
@@ -504,5 +549,140 @@ mod tests {
         ));
         assert!(!remote_port_notice_needed("file:///C:/a.html", true, false));
         assert!(!remote_port_notice_needed("not a url", true, false));
+    }
+
+    /// A dev server's preview goes back to the tab of its origin, also after
+    /// the page moved on, but a plain link only to the very same page.
+    #[gpui::test]
+    async fn test_preview_switches_to_the_tab_of_the_same_origin(cx: &mut TestAppContext) {
+        init_test(cx);
+        let fs = fs::FakeFs::new(cx.executor());
+        let project = Project::test(fs, [], cx).await;
+        let (multi_workspace, cx) = cx.add_window_view(|window, cx| {
+            workspace::MultiWorkspace::test_new(project.clone(), window, cx)
+        });
+        let workspace = multi_workspace.read_with(cx, |multi, _| multi.workspace().clone());
+        let open = |url: &str, reuse_origin: bool, cx: &mut VisualTestContext| {
+            let action = OpenUrl {
+                url: url.to_string(),
+                in_solo: Some(true),
+                reuse_origin,
+                ..Default::default()
+            };
+            workspace.update_in(cx, |workspace, window, cx| {
+                open_url(workspace, &action, window, cx)
+            });
+            cx.run_until_parked();
+        };
+        let tabs = |cx: &mut VisualTestContext| {
+            workspace.update(cx, |workspace, cx| {
+                workspace.items_of_type::<BrowserView>(cx).count()
+            })
+        };
+
+        open("http://localhost:5173/base/", true, cx);
+        assert_eq!(tabs(cx), 1);
+        let view = workspace.update(cx, |workspace, cx| {
+            workspace.items_of_type::<BrowserView>(cx).next().unwrap()
+        });
+        view.update_in(cx, |view, window, cx| {
+            view.navigate("http://localhost:5173/base/dashboard".to_string(), window, cx)
+        });
+        cx.run_until_parked();
+
+        // The page moved on; the preview still finds the tab.
+        open("http://127.0.0.1:5173/base/", true, cx);
+        assert_eq!(tabs(cx), 1);
+        // A link to another path of it opens its own tab.
+        open("http://localhost:5173/other", false, cx);
+        assert_eq!(tabs(cx), 2);
+        // Another scheme or port is another server.
+        open("https://localhost:5173/base/", true, cx);
+        assert_eq!(tabs(cx), 3);
+        open("http://localhost:5174/", true, cx);
+        assert_eq!(tabs(cx), 4);
+    }
+
+    /// A tab an agent opened has the agents' browsing data: neither a link to
+    /// its page nor a preview of its origin switches to it.
+    #[gpui::test]
+    async fn test_links_and_previews_skip_the_tabs_of_agents(cx: &mut TestAppContext) {
+        init_test(cx);
+        let fs = fs::FakeFs::new(cx.executor());
+        let project = Project::test(fs, [], cx).await;
+        let (multi_workspace, cx) = cx.add_window_view(|window, cx| {
+            workspace::MultiWorkspace::test_new(project.clone(), window, cx)
+        });
+        let workspace = multi_workspace.read_with(cx, |multi, _| multi.workspace().clone());
+        let agent = workspace.update_in(cx, |workspace, window, cx| {
+            let weak = cx.entity().downgrade();
+            let view = cx.new(|cx| BrowserView::for_agent("claude".into(), weak, window, cx));
+            workspace.add_item_to_active_pane(Box::new(view.clone()), None, true, window, cx);
+            view
+        });
+        agent.update(cx, |view, cx| {
+            view.navigate_for_agent("http://localhost:5173/".to_string(), cx)
+        });
+        cx.run_until_parked();
+        assert_eq!(
+            agent.read_with(cx, |view, _| view.profile()),
+            host::Profile::Agent
+        );
+
+        let open = |url: &str, reuse_origin: bool, cx: &mut VisualTestContext| {
+            let action = OpenUrl {
+                url: url.to_string(),
+                in_solo: Some(true),
+                reuse_origin,
+                ..Default::default()
+            };
+            workspace.update_in(cx, |workspace, window, cx| {
+                open_url(workspace, &action, window, cx)
+            });
+            cx.run_until_parked();
+        };
+        let tabs = |cx: &mut VisualTestContext| {
+            workspace.update(cx, |workspace, cx| {
+                workspace.items_of_type::<BrowserView>(cx).count()
+            })
+        };
+        let active = |cx: &mut VisualTestContext| {
+            workspace.update(cx, |workspace, cx| {
+                workspace
+                    .active_item(cx)
+                    .and_then(|item| item.act_as::<BrowserView>(cx))
+                    .expect("a browser tab is active")
+            })
+        };
+
+        // The very page the agent's tab shows: the person gets a tab of their own.
+        open("http://localhost:5173/", false, cx);
+        assert_eq!(tabs(cx), 2);
+        let mine = active(cx);
+        assert_ne!(mine, agent);
+        assert_eq!(
+            mine.read_with(cx, |view, _| view.profile()),
+            host::Profile::User
+        );
+
+        // A preview of the origin goes to the person's tab, not the agent's.
+        workspace.update_in(cx, |workspace, window, cx| {
+            workspace.activate_item(&agent, true, true, window, cx);
+        });
+        open("http://127.0.0.1:5173/", true, cx);
+        assert_eq!(tabs(cx), 2);
+        assert_eq!(active(cx), mine);
+
+        // With only the agent's tab on that origin, a preview opens a new one.
+        let pane = workspace.read_with(cx, |workspace, _| workspace.active_pane().clone());
+        pane.update_in(cx, |pane, window, cx| {
+            pane.close_item_by_id(mine.entity_id(), workspace::SaveIntent::Skip, window, cx)
+                .detach();
+        });
+        cx.run_until_parked();
+        assert_eq!(tabs(cx), 1);
+        open("http://localhost:5173/dashboard", true, cx);
+        assert_eq!(tabs(cx), 2);
+        assert_ne!(active(cx), agent);
     }
 }

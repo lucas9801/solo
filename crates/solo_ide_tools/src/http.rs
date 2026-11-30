@@ -29,6 +29,8 @@ const ANSWER_TIMEOUT: Duration = Duration::from_secs(600);
 pub struct Call {
     /// The bearer token it carries.
     pub token: Option<String>,
+    /// Which agent the URL it called names (`?agent=claude`), "agent" if none.
+    pub agent: String,
     pub messages: Value,
     pub reply: SyncSender<Reply>,
 }
@@ -115,6 +117,29 @@ fn check(
     Ok(())
 }
 
+/// The agent a request's URL names: a short lowercase word, else "agent".
+/// The browser's banner and questions call the agent by it.
+fn agent_name(url: &str) -> String {
+    let name = url
+        .split_once('?')
+        .and_then(|(_, query)| {
+            query
+                .split('&')
+                .find_map(|pair| pair.strip_prefix("agent="))
+        })
+        .unwrap_or_default();
+    if !name.is_empty()
+        && name.len() <= 24
+        && name
+            .bytes()
+            .all(|byte| byte.is_ascii_lowercase() || byte.is_ascii_digit() || byte == b'-')
+    {
+        name.to_string()
+    } else {
+        "agent".to_string()
+    }
+}
+
 fn bearer_token(authorization: Option<&str>) -> Option<String> {
     let (scheme, token) = authorization?.trim().split_once(' ')?;
     scheme
@@ -137,6 +162,7 @@ fn handle(mut request: tiny_http::Request, port: u16, calls: &UnboundedSender<Ca
         return;
     }
     let token = bearer_token(header(&request, "authorization"));
+    let agent = agent_name(request.url());
     let mut body = Vec::new();
     if request
         .as_reader()
@@ -157,6 +183,7 @@ fn handle(mut request: tiny_http::Request, port: u16, calls: &UnboundedSender<Ca
     if calls
         .unbounded_send(Call {
             token,
+            agent,
             messages,
             reply,
         })
@@ -226,6 +253,18 @@ mod tests {
             Err(403)
         );
         assert_eq!(check("POST", "/mcp", None, None, 4000), Err(403));
+    }
+
+    #[test]
+    fn names_the_agent_from_the_url() {
+        assert_eq!(agent_name("/mcp?agent=claude"), "claude");
+        assert_eq!(agent_name("/mcp?x=1&agent=codex"), "codex");
+        assert_eq!(agent_name("/mcp"), "agent");
+        assert_eq!(agent_name("/mcp?agent="), "agent");
+        // Whatever the banner shows can't be made up by a request.
+        assert_eq!(agent_name("/mcp?agent=Evil%20Agent"), "agent");
+        assert_eq!(agent_name("/mcp?agent=<b>x</b>"), "agent");
+        assert_eq!(agent_name(&format!("/mcp?agent={}", "a".repeat(40))), "agent");
     }
 
     #[test]

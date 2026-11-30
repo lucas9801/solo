@@ -1791,4 +1791,13 @@
       "right": ["tabular_data::MoveFocusedCell", { "direction": "right" }],
     },
   },
+  {
+    // Marking up a page screenshot: ctrl-c is not "cancel" here, it would throw the marks away.
+    "context": "ShotEditor",
+    "use_key_equivalents": true,
+    "bindings": {
+      "ctrl-c": null,
+      "ctrl-z": "browser::UndoShotMark",
+    },
+  },
 ]

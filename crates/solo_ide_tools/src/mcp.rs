@@ -27,7 +27,9 @@ pub enum Incoming {
     },
 }
 
-pub fn dispatch(message: &Value, instructions: &str) -> Incoming {
+/// Answers one message. With `browser_tools`, the browser's tools are listed
+/// too (they can always be called: while off, they say so).
+pub fn dispatch(message: &Value, instructions: &str, browser_tools: bool) -> Incoming {
     let Some(method) = message.get("method").and_then(Value::as_str) else {
         if message.get("result").is_some() || message.get("error").is_some() {
             return Incoming::Nothing;
@@ -59,12 +61,12 @@ pub fn dispatch(message: &Value, instructions: &str) -> Incoming {
             ))
         }
         "ping" => Incoming::Respond(result(id, json!({}))),
-        "tools/list" => Incoming::Respond(result(id, json!({ "tools": tools() }))),
+        "tools/list" => Incoming::Respond(result(id, json!({ "tools": tools(browser_tools) }))),
         "tools/call" => {
             let Some(name) = params.get("name").and_then(Value::as_str) else {
                 return Incoming::Respond(error(id, INVALID_PARAMS, "missing tool name"));
             };
-            if !TOOL_NAMES.contains(&name) {
+            if !TOOL_NAMES.contains(&name) && !browser::agent_browser::is_browser_tool(name) {
                 return Incoming::Respond(error(
                     id,
                     INVALID_PARAMS,
@@ -139,8 +141,9 @@ fn locator_properties() -> Value {
     })
 }
 
-/// The tools, as `tools/list` gives them. All read-only.
-fn tools() -> Value {
+/// The tools, as `tools/list` gives them: the IDE tools, all read-only, and
+/// with `browser_tools` the browser's.
+fn tools(browser_tools: bool) -> Value {
     let annotations = |title: &str| {
         json!({
             "title": title,
@@ -150,7 +153,7 @@ fn tools() -> Value {
             "openWorldHint": false,
         })
     };
-    json!([
+    let mut tools = json!([
         {
             "name": "workspace_symbols",
             "title": "Workspace symbols",
@@ -191,7 +194,11 @@ fn tools() -> Value {
             },
             "annotations": annotations("Diagnostics"),
         }
-    ])
+    ]);
+    if browser_tools && let Some(tools) = tools.as_array_mut() {
+        tools.extend(browser::agent_browser::definitions());
+    }
+    tools
 }
 
 #[cfg(test)]
@@ -203,6 +210,7 @@ mod tests {
         let Incoming::Respond(answer) = dispatch(
             &json!({"jsonrpc":"2.0","id":1,"method":"initialize","params":{"protocolVersion":"2025-03-26"}}),
             "hi",
+            false,
         ) else {
             panic!()
         };
@@ -214,6 +222,7 @@ mod tests {
         let Incoming::Respond(answer) = dispatch(
             &json!({"jsonrpc":"2.0","id":"a","method":"initialize","params":{"protocolVersion":"1999-01-01"}}),
             "",
+            false,
         ) else {
             panic!()
         };
@@ -222,9 +231,11 @@ mod tests {
 
     #[test]
     fn lists_read_only_tools() {
-        let Incoming::Respond(answer) =
-            dispatch(&json!({"jsonrpc":"2.0","id":2,"method":"tools/list"}), "")
-        else {
+        let Incoming::Respond(answer) = dispatch(
+            &json!({"jsonrpc":"2.0","id":2,"method":"tools/list"}),
+            "",
+            false,
+        ) else {
             panic!()
         };
         let tools = answer["result"]["tools"].as_array().unwrap();
@@ -237,11 +248,52 @@ mod tests {
     }
 
     #[test]
+    fn lists_the_browser_tools_when_agents_may_use_the_browser() {
+        let list = |browser_tools: bool| {
+            let Incoming::Respond(answer) = dispatch(
+                &json!({"jsonrpc":"2.0","id":2,"method":"tools/list"}),
+                "",
+                browser_tools,
+            ) else {
+                panic!()
+            };
+            answer["result"]["tools"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .map(|tool| tool["name"].as_str().unwrap().to_string())
+                .collect::<Vec<_>>()
+        };
+        let without = list(false);
+        assert!(without.iter().all(|name| !name.starts_with("browser_")));
+        let with = list(true);
+        assert_eq!(with[..without.len()], without[..]);
+        assert_eq!(
+            with[without.len()..],
+            browser::agent_browser::TOOL_NAMES
+                .iter()
+                .map(|name| name.to_string())
+                .collect::<Vec<_>>()
+        );
+
+        // Turned off, a call still gets through to say so.
+        assert!(matches!(
+            dispatch(
+                &json!({"jsonrpc":"2.0","id":3,"method":"tools/call","params":{"name":"browser_open","arguments":{"url":"localhost:1"}}}),
+                "",
+                false,
+            ),
+            Incoming::CallTool { .. }
+        ));
+    }
+
+    #[test]
     fn calls_and_other_messages() {
         assert_eq!(
             dispatch(
                 &json!({"jsonrpc":"2.0","id":3,"method":"tools/call","params":{"name":"diagnostics","arguments":{"path":"a.rs"}}}),
-                ""
+                "",
+                false
             ),
             Incoming::CallTool {
                 id: json!(3),
@@ -252,6 +304,7 @@ mod tests {
         let Incoming::Respond(answer) = dispatch(
             &json!({"jsonrpc":"2.0","id":4,"method":"tools/call","params":{"name":"edit_file"}}),
             "",
+            false,
         ) else {
             panic!()
         };
@@ -259,13 +312,15 @@ mod tests {
         assert_eq!(
             dispatch(
                 &json!({"jsonrpc":"2.0","method":"notifications/initialized"}),
-                ""
+                "",
+                false
             ),
             Incoming::Nothing
         );
         let Incoming::Respond(answer) = dispatch(
             &json!({"jsonrpc":"2.0","id":5,"method":"resources/list"}),
             "",
+            false,
         ) else {
             panic!()
         };

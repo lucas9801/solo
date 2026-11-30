@@ -88,7 +88,7 @@ Each task gets its own git worktree and branch, so agents don't get in each othe
 
 ### Built-in browser
 
-Links to local addresses (localhost and the like) open in Solo, so you don't switch windows while developing. Pick elements on a page, comment on them, and send the comments to an agent at once, with their selectors, HTML, styles and screenshots. With a setting on, agents started in Solo's terminals can also open pages, click, fill in forms and take screenshots in this browser while you watch. [More →](docs/site/en/features/browser.md)
+Links to local addresses (localhost and the like) open in Solo, so you don't switch windows while developing, and a development server started in a terminal gets a Preview button next to the directory. Pick elements on a page, comment on them, and send the comments to an agent at once, with their selectors, HTML, styles and screenshots. With a setting on, agents started in Solo's terminals can also open pages, click, fill in forms and take screenshots in this browser while you watch. [More →](docs/site/en/features/browser.md)
 
 ![Built-in browser: OpenCode works on the todo page on the left, Solo's browser shows the page from the local server on the right, with the address bar, viewports and "Pick" in the toolbar](docs/media/en/browser.png)
 
@@ -178,8 +178,10 @@ A newer version shows an update button at the right of the title bar, with no no
 - Web links in the terminal, Markdown previews and the timeline: local addresses open in Solo by default and the rest in the system browser (`browser.open_links` changes it); `Ctrl+Shift`+click opens a link the other way.
 - **New Web Page** in the editor's **+** menu opens an empty tab with the cursor in the address bar.
 - Toolbar: back and forward, the address bar, desktop/tablet/phone viewports, developer tools, find in page.
-- **Pick**: click page elements to comment on them, numbered on the page; "Send to Agent" pastes them into the agent's prompt (without sending it).
-- **Letting agents use the browser** (`browser.allow_agent_control`, off by default): Claude Code and Codex get Playwright MCP (Node.js needed) to open pages, read them, click and take screenshots in Solo's browser.
+- Tabs show the page's own icon. The address bar suggests open tabs and pages visited before as you type (`Up`/`Down`/`Enter`/`Esc`; Settings > Browser > Clear Browsing History deletes them). Zoom shows as a percentage button in the address bar (click it for 100%), remembered for each site.
+- **Pick**: click page elements to comment on them, numbered on the page; on a development page the comment box shows the element's source file and line (click to open it); "Send to Agent" pastes them into the agent's prompt (without sending it).
+- **Page errors and screenshots**: console errors, uncaught exceptions and failed requests (status 4xx or 5xx, network errors) show as a red count in the toolbar; click it for the list, clear it, or send it to an agent. **Screenshot** takes the visible area, the whole page or an area you frame, lets you draw boxes, pen strokes, arrows and text on it, and pastes the picture's path with your note and the page's errors into the agent's prompt (without sending it). Pictures are kept in `%LOCALAPPDATA%\Solo\browser\shots` for a week.
+- **Letting agents use the browser** (`browser.agent_browser`, on by default): Claude Code and Codex open pages in Solo's browser, read them, click, type and take screenshots, in tabs they open (with browsing data of their own) and tabs you share; websites outside this computer ask first. No Node.js, no debugging port (that is a separate setting, off by default).
 
 **Parallel tasks and the agent command line**
 

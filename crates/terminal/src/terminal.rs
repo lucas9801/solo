@@ -7,6 +7,8 @@ pub use alacritty::link_probe;
 mod host;
 #[cfg(windows)]
 pub use host::{HostLink, RunningHost, end_running_host, running_hosts};
+mod dev_server;
+pub use dev_server::{DevServer, DevServerPreview, DevServerPreviewSettings};
 mod mermaid;
 pub use mermaid::is_complete as mermaid_diagram_is_complete;
 // SOLO: what runs under a reconnected terminal's shell.
@@ -727,6 +729,9 @@ pub enum Event {
     /// SOLO: an AI agent (or Solo's plugin for it) reported how fast its
     /// model answered a request (see [`shell_integration::AgentResponse`]).
     AgentResponse(shell_integration::AgentResponse),
+    /// SOLO: a development server started in this terminal listens on this
+    /// local port (see [`Terminal::dev_servers`]).
+    DevServerStarted(DevServer),
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -859,7 +864,10 @@ pub fn path_is_on_network(path: &str) -> bool {
     let Some(rest) = path.strip_prefix("\\\\") else {
         return false;
     };
-    match rest.strip_prefix("?\\").or_else(|| rest.strip_prefix(".\\")) {
+    match rest
+        .strip_prefix("?\\")
+        .or_else(|| rest.strip_prefix(".\\"))
+    {
         Some(device) => {
             let bytes = device.as_bytes();
             !(bytes.len() >= 2 && bytes[0].is_ascii_alphabetic() && bytes[1] == b':')
@@ -1355,6 +1363,14 @@ impl TerminalBuilder {
             agent_without_hooks: None,
             cwd_history: Vec::new(),
             pending_cwd_boundary: None,
+            dev_servers: Default::default(),
+            dev_server_auto_opened: Default::default(),
+            dev_server_scanned_at: None,
+            dev_server_scan_later: None,
+            dev_server_polling: false,
+            dev_server_poll: Task::ready(()),
+            #[cfg(any(test, feature = "test-support"))]
+            dev_server_test_pid: None,
             #[cfg(any(test, feature = "test-support"))]
             input_log: Vec::new(),
             #[cfg(test)]
@@ -1745,6 +1761,14 @@ impl TerminalBuilder {
                         .unwrap_or_default()
                 },
                 pending_cwd_boundary: None,
+                dev_servers: Default::default(),
+                dev_server_auto_opened: Default::default(),
+                dev_server_scanned_at: None,
+                dev_server_scan_later: None,
+                dev_server_polling: false,
+                dev_server_poll: Task::ready(()),
+                #[cfg(any(test, feature = "test-support"))]
+                dev_server_test_pid: None,
                 #[cfg(any(test, feature = "test-support"))]
                 input_log: Vec::new(),
                 #[cfg(test)]
@@ -1970,6 +1994,17 @@ pub struct Terminal {
     agent_without_hooks: Option<(String, Instant)>,
     cwd_history: Vec<CwdHistoryEntry>,
     pending_cwd_boundary: Option<i32>,
+    /// SOLO: local ports the output named, and which of them a process under
+    /// the shell listens on (see `dev_server`).
+    dev_servers: dev_server::DevServers,
+    /// The origins of the servers whose page was opened by itself.
+    dev_server_auto_opened: std::collections::HashSet<String>,
+    dev_server_scanned_at: Option<Instant>,
+    dev_server_scan_later: Option<Task<()>>,
+    dev_server_polling: bool,
+    dev_server_poll: Task<()>,
+    #[cfg(any(test, feature = "test-support"))]
+    dev_server_test_pid: Option<u32>,
     #[cfg(any(test, feature = "test-support"))]
     input_log: Vec<Vec<u8>>,
     #[cfg(test)]
@@ -2114,6 +2149,7 @@ impl Terminal {
             }
             TerminalBackendEvent::Wakeup => {
                 self.detect_init_command_startup_marker();
+                self.scan_for_dev_servers(cx);
                 cx.emit(Event::Wakeup);
 
                 if let TerminalType::Pty { info, .. } = &self.terminal_type {
@@ -2904,6 +2940,7 @@ impl Terminal {
             .advance(&mut *term, bytes);
         drop(term);
         self.detect_init_command_startup_marker();
+        self.scan_for_dev_servers(cx);
         cx.emit(Event::Wakeup);
     }
 
@@ -4251,6 +4288,7 @@ impl Terminal {
         if let Some(e) = exit_status {
             self.child_exited = Some(e);
         }
+        self.forget_dev_servers(cx);
         self.complete_init_command_startup_handshake();
         let task = match &mut self.task {
             Some(task) => task,
@@ -8014,6 +8052,210 @@ mod tests {
             ]
         );
     }
+
+    fn dev_server_ports(terminal: &Entity<Terminal>, cx: &mut VisualTestContext) -> Vec<u16> {
+        terminal.read_with(cx, |terminal, _| {
+            terminal
+                .dev_servers()
+                .iter()
+                .map(|server| server.port)
+                .collect()
+        })
+    }
+
+    /// Lets the terminal look for ports a few times.
+    fn settle_dev_servers(cx: &mut VisualTestContext) {
+        for _ in 0..6 {
+            cx.executor().advance_clock(dev_server::POLL_INTERVAL);
+            cx.run_until_parked();
+        }
+    }
+
+    fn print_local_address(terminal: &Entity<Terminal>, address: &str, cx: &mut VisualTestContext) {
+        terminal.update(cx, |terminal, cx| {
+            terminal.write_raw_output(format!("  Local:   {address}\r\n").as_bytes(), cx)
+        });
+        cx.run_until_parked();
+    }
+
+    /// A terminal whose shell is this test process.
+    #[cfg(windows)]
+    #[gpui::test]
+    async fn test_dev_server_needs_output_and_a_listening_port(cx: &mut TestAppContext) {
+        let (terminal, cx) = init_terminal_test_with_window(cx, b"");
+        terminal.update(cx, |terminal, _| {
+            terminal.dev_server_test_pid = Some(std::process::id());
+        });
+        let started = std::rc::Rc::new(std::cell::RefCell::new(Vec::new()));
+        cx.update(|_, cx| {
+            let started = started.clone();
+            cx.subscribe(&terminal, move |_, event: &Event, _| {
+                if let Event::DevServerStarted(server) = event {
+                    started.borrow_mut().push(server.port);
+                }
+            })
+            .detach();
+        });
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").expect("bind");
+        let listening = listener.local_addr().expect("address").port();
+
+        // Output naming a port nothing listens on (the TCP port multiplexer
+        // is never in use on a desktop): no server.
+        print_local_address(&terminal, "http://localhost:1/", cx);
+        settle_dev_servers(cx);
+        assert_eq!(dev_server_ports(&terminal, cx), Vec::<u16>::new());
+
+        // The output names a port something under the terminal listens on.
+        print_local_address(
+            &terminal,
+            &format!("https://localhost:{listening}/app/"),
+            cx,
+        );
+        settle_dev_servers(cx);
+        assert_eq!(dev_server_ports(&terminal, cx), vec![listening]);
+        assert_eq!(*started.borrow(), vec![listening]);
+        // The page is the one the output printed.
+        terminal.read_with(cx, |terminal, _| {
+            assert_eq!(
+                terminal.dev_servers()[0].url(),
+                format!("https://localhost:{listening}/app/")
+            );
+        });
+
+        // The server stops.
+        drop(listener);
+        settle_dev_servers(cx);
+        assert_eq!(dev_server_ports(&terminal, cx), Vec::<u16>::new());
+        assert_eq!(*started.borrow(), vec![listening]);
+    }
+
+    #[cfg(windows)]
+    #[gpui::test]
+    async fn test_dev_server_listening_but_not_named(cx: &mut TestAppContext) {
+        let (terminal, cx) = init_terminal_test_with_window(cx, b"");
+        terminal.update(cx, |terminal, _| {
+            terminal.dev_server_test_pid = Some(std::process::id());
+        });
+        let _listener = std::net::TcpListener::bind("127.0.0.1:0").expect("bind");
+        terminal.update(cx, |terminal, cx| {
+            terminal.write_raw_output(b"just some output\r\n", cx)
+        });
+        settle_dev_servers(cx);
+        assert_eq!(dev_server_ports(&terminal, cx), Vec::<u16>::new());
+    }
+
+    /// The port is listened on, and the output names it, but by a program
+    /// that is not under this terminal's shell (another terminal's).
+    #[cfg(windows)]
+    #[gpui::test]
+    #[allow(clippy::disallowed_methods, reason = "a test starting a process")]
+    async fn test_dev_server_of_another_process_is_not_this_terminals(cx: &mut TestAppContext) {
+        let (terminal, cx) = init_terminal_test_with_window(cx, b"");
+        let mut other = std::process::Command::new("ping")
+            .args(["-n", "30", "127.0.0.1"])
+            .stdout(std::process::Stdio::null())
+            .spawn()
+            .expect("start ping");
+        terminal.update(cx, |terminal, _| {
+            terminal.dev_server_test_pid = Some(other.id());
+        });
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").expect("bind");
+        let port = listener.local_addr().expect("address").port();
+        print_local_address(&terminal, &format!("http://localhost:{port}/"), cx);
+        settle_dev_servers(cx);
+        other.kill().ok();
+        other.wait().ok();
+        assert_eq!(dev_server_ports(&terminal, cx), Vec::<u16>::new());
+    }
+
+    /// A terminal that is not running a program (display only) has nothing
+    /// to look under.
+    #[gpui::test]
+    async fn test_dev_server_without_a_program(cx: &mut TestAppContext) {
+        let (terminal, cx) = init_terminal_test_with_window(cx, b"");
+        print_local_address(&terminal, "http://localhost:5173/", cx);
+        settle_dev_servers(cx);
+        terminal.read_with(cx, |terminal, _| {
+            assert!(terminal.dev_servers().is_empty());
+            assert!(terminal.dev_servers.is_idle());
+        });
+    }
+
+    #[gpui::test]
+    async fn test_dev_server_setting_off_skips_the_scan(cx: &mut TestAppContext) {
+        use gpui::UpdateGlobal as _;
+        let (terminal, cx) = init_terminal_test_with_window(cx, b"");
+        terminal.update(cx, |terminal, _| {
+            terminal.dev_server_test_pid = Some(std::process::id());
+        });
+        cx.update(|_, cx| {
+            settings::SettingsStore::update_global(cx, |store, cx| {
+                store.update_user_settings(cx, |settings| {
+                    settings.browser.get_or_insert_default().dev_server_preview =
+                        Some(settings::BrowserDevServerPreview::Off);
+                });
+            })
+        });
+        print_local_address(&terminal, "http://localhost:5173/", cx);
+        settle_dev_servers(cx);
+        terminal.read_with(cx, |terminal, _| {
+            assert!(terminal.dev_servers.is_idle());
+            assert!(!terminal.dev_server_polling);
+        });
+    }
+
+    #[gpui::test]
+    async fn test_debugger_ports_are_not_dev_servers(cx: &mut TestAppContext) {
+        let (terminal, cx) = init_terminal_test_with_window(cx, b"");
+        terminal.update(cx, |terminal, _| {
+            terminal.dev_server_test_pid = Some(std::process::id());
+        });
+        terminal.update(cx, |terminal, cx| {
+            terminal.write_raw_output(
+                b"Debugger listening on ws://127.0.0.1:9229/abc\r\nListening on port 9222\r\n",
+                cx,
+            )
+        });
+        cx.run_until_parked();
+        terminal.read_with(cx, |terminal, _| assert!(terminal.dev_servers.is_idle()));
+    }
+
+    fn test_dev_server(host: &str) -> DevServer {
+        DevServer {
+            port: 5173,
+            scheme: "http",
+            host: host.to_string(),
+            path: "/".to_string(),
+        }
+    }
+
+    #[gpui::test]
+    async fn test_a_dev_server_page_opens_by_itself_once(cx: &mut TestAppContext) {
+        let (terminal, cx) = init_terminal_test_with_window(cx, b"");
+        terminal.read_with(cx, |terminal, _| {
+            assert!(terminal.dev_server_may_auto_open(&test_dev_server("localhost")));
+        });
+        terminal.update(cx, |terminal, cx| {
+            terminal.mark_dev_server_auto_opened(test_dev_server("localhost").origin(), cx)
+        });
+        terminal.read_with(cx, |terminal, _| {
+            assert!(!terminal.dev_server_may_auto_open(&test_dev_server("localhost")));
+            // Another spelling of the same machine is the same server.
+            assert!(!terminal.dev_server_may_auto_open(&test_dev_server("127.0.0.1")));
+            assert!(terminal.dev_server_was_auto_opened("http://localhost:5173"));
+        });
+    }
+
+    /// The screen of a terminal connected again to a host an earlier Solo
+    /// left running is replayed: the servers on it are not new.
+    #[gpui::test]
+    async fn test_a_reconnected_terminal_does_not_open_pages_by_itself(cx: &mut TestAppContext) {
+        let (terminal, cx) = init_terminal_test_with_window(cx, b"");
+        terminal.update(cx, |terminal, _| terminal.reconnected_to_host = true);
+        terminal.read_with(cx, |terminal, _| {
+            assert!(!terminal.dev_server_may_auto_open(&test_dev_server("localhost")));
+        });
+    }
 }
 
 #[cfg(test)]
@@ -8057,9 +8299,15 @@ mod link_target_tests {
             path(drive("C:/My Tools/setup.exe"))
         );
         // Not a drive: kept.
-        assert_eq!(target("file:///home/me/a.txt", true), path("/home/me/a.txt"));
+        assert_eq!(
+            target("file:///home/me/a.txt", true),
+            path("/home/me/a.txt")
+        );
         // `localhost` is this computer.
-        assert_eq!(target("FILE://localhost/C:/x.bat", true), path(drive("C:/x.bat")));
+        assert_eq!(
+            target("FILE://localhost/C:/x.bat", true),
+            path(drive("C:/x.bat"))
+        );
         // Spaces and other characters are decoded.
         assert_eq!(
             target("file:///E:/%E6%B5%8B%E8%AF%95/My%20Tools/a.txt", true),
@@ -8083,7 +8331,10 @@ mod link_target_tests {
         // Local long paths are files.
         assert_eq!(target(r"\\?\C:\x.txt", false), path(r"\\?\C:\x.txt"));
         assert_eq!(target(r"\\.\C:\x.txt", false), path(r"\\.\C:\x.txt"));
-        assert_eq!(target(r"C:\tools\setup.exe", false), path(r"C:\tools\setup.exe"));
+        assert_eq!(
+            target(r"C:\tools\setup.exe", false),
+            path(r"C:\tools\setup.exe")
+        );
     }
 
     #[test]
@@ -8108,7 +8359,10 @@ mod link_target_tests {
     #[test]
     fn mailto_keeps_only_harmless_parameters() {
         assert_eq!(
-            target("mailto:a@b.com?subject=Hi&attach=C:\\secret.txt&body=x", true),
+            target(
+                "mailto:a@b.com?subject=Hi&attach=C:\\secret.txt&body=x",
+                true
+            ),
             Some(MaybeNavigationTarget::Url(
                 "mailto:a@b.com?subject=Hi&body=x".to_string()
             ))

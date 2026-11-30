@@ -482,7 +482,6 @@ fn write_agent_files() {
     integrate_copilot(is_windows, &mut env);
     integrate_opencode(&mut env);
     crate::agent_integrations::integrate_more_agents(is_windows, &mut env);
-    integrate_browser(is_windows, &mut env);
 }
 
 /// A `-Command` for PowerShell that runs `script`, which is written to the
@@ -567,18 +566,11 @@ pub fn clear_claude_cite_paths(env: &mut HashMap<String, String>) {
     env.remove("SOLO_CLAUDE_APPEND_PROMPT");
 }
 
-/// SOLO: the remote debugging port of Solo's browser, when agents may control
-/// it (the `browser.allow_agent_control` setting). 0 when they may not.
+/// SOLO: the remote debugging port of Solo's browser, when it's open (the
+/// `browser.allow_agent_control` setting, "Open Debugging Port"). 0 when it's not.
 static BROWSER_DEBUGGING_PORT: std::sync::atomic::AtomicU16 = std::sync::atomic::AtomicU16::new(0);
 
-/// SOLO: The Playwright MCP server agents use to control Solo's browser, at a
-/// fixed version so a new release can't change what agents can do unnoticed.
-pub const PLAYWRIGHT_MCP_PACKAGE: &str = "@playwright/mcp@0.0.85";
-
-/// The name agents see the browser's MCP server under.
-pub const BROWSER_MCP_SERVER_NAME: &str = "solo-browser";
-
-/// SOLO: Sets the port terminals started from now on hand to agents, or `None`
+/// SOLO: Sets the port terminals started from now on hand to tools, or `None`
 /// to hand them nothing.
 pub fn set_browser_debugging_port(port: Option<u16>) {
     BROWSER_DEBUGGING_PORT.store(port.unwrap_or(0), std::sync::atomic::Ordering::Relaxed);
@@ -591,58 +583,11 @@ pub fn browser_debugging_port() -> Option<u16> {
     }
 }
 
-/// The command that runs the Playwright MCP server against Solo's browser.
-/// `npx` is a batch file on Windows, which agents can only start through cmd.
-fn browser_mcp_command(port: u16, is_windows: bool) -> (String, Vec<String>) {
-    let mut args = vec![
-        "-y".to_string(),
-        PLAYWRIGHT_MCP_PACKAGE.to_string(),
-        "--cdp-endpoint".to_string(),
-        format!("http://127.0.0.1:{port}"),
-    ];
-    if is_windows {
-        args.splice(0..0, ["/c".to_string(), "npx".to_string()]);
-        ("cmd".to_string(), args)
-    } else {
-        ("npx".to_string(), args)
-    }
-}
-
-/// Claude Code's `--mcp-config` file for Solo's browser.
-fn browser_mcp_config(port: u16, is_windows: bool) -> serde_json::Value {
-    let (command, args) = browser_mcp_command(port, is_windows);
-    serde_json::json!({
-        "mcpServers": {
-            BROWSER_MCP_SERVER_NAME: {
-                "type": "stdio",
-                "command": command,
-                "args": args,
-            }
-        }
-    })
-}
-
-/// Codex's `-c` override that adds the same server for one session.
-fn codex_browser_mcp_override(port: u16, is_windows: bool) -> String {
-    let (command, args) = browser_mcp_command(port, is_windows);
-    let quote = |text: &str| format!("'{}'", text.replace('\'', ""));
-    format!(
-        "mcp_servers.{BROWSER_MCP_SERVER_NAME}={{command={},args=[{}]}}",
-        quote(&command),
-        args.iter()
-            .map(|arg| quote(arg))
-            .collect::<Vec<_>>()
-            .join(",")
-    )
-}
-
-/// SOLO: Lets agents started from the integrated shell control Solo's browser,
-/// when that's allowed. Every terminal gets `SOLO_BROWSER_CDP` (the debugging
-/// endpoint). Claude Code gets a `solo-browser` MCP server through the
-/// `claude` wrapper's `--mcp-config` (which adds to the user's own servers),
-/// and Codex through a `-c mcp_servers...` override in `SOLO_CODEX_ARGS`; so
-/// call this after [`integrate_claude_code`] and [`integrate_codex`].
-pub fn integrate_browser(is_windows: bool, env: &mut HashMap<String, String>) {
+/// SOLO: Gives terminals the browser's debugging endpoint in
+/// `SOLO_BROWSER_CDP`, for tools that don't speak MCP, when the port is open.
+/// Claude Code and Codex don't need it: they get Solo's browser tools with the
+/// IDE tools (`ide_tools`), with no Node.js.
+pub fn integrate_browser(_is_windows: bool, env: &mut HashMap<String, String>) {
     let Some(port) = browser_debugging_port() else {
         return;
     };
@@ -650,22 +595,6 @@ pub fn integrate_browser(is_windows: bool, env: &mut HashMap<String, String>) {
         "SOLO_BROWSER_CDP".to_string(),
         format!("http://127.0.0.1:{port}"),
     );
-    if env.contains_key("SOLO_CLAUDE_SETTINGS") {
-        let config = browser_mcp_config(port, is_windows);
-        match serde_json::to_string_pretty(&config)
-            .map_err(std::io::Error::other)
-            .and_then(|config| write_script(&format!("browser-mcp-{port}.json"), &config))
-        {
-            Ok(path) => {
-                env.insert("SOLO_CLAUDE_MCP_CONFIG".to_string(), path);
-            }
-            Err(error) => log::warn!("failed to write the browser's MCP config: {error}"),
-        }
-    }
-    if let Some(args) = env.get_mut("SOLO_CODEX_ARGS") {
-        args.push_str("\n-c\n");
-        args.push_str(&codex_browser_mcp_override(port, is_windows));
-    }
 }
 
 /// SOLO: Lets Codex started from the integrated shell report what it's doing
@@ -1917,7 +1846,7 @@ mod tests {
 
     // One test, as the port is process-wide.
     #[test]
-    fn agents_get_the_browser_only_when_allowed() {
+    fn terminals_get_the_debugging_port_only_when_it_is_open() {
         let integrated = |env: &mut HashMap<String, String>| {
             integrate_claude_code(cfg!(windows), false, env);
             env.insert("SOLO_CODEX_ARGS".to_string(), "-c\nhooks=x".to_string());
@@ -1931,49 +1860,25 @@ mod tests {
         assert!(!env.contains_key("SOLO_CLAUDE_MCP_CONFIG"));
         assert_eq!(env["SOLO_CODEX_ARGS"], "-c\nhooks=x");
 
+        // With the port open: the endpoint only. No Playwright server for
+        // Claude Code or Codex (it needed Node.js); they use Solo's tools.
         set_browser_debugging_port(Some(51234));
         let mut env = HashMap::default();
         integrated(&mut env);
         set_browser_debugging_port(None);
         assert_eq!(env["SOLO_BROWSER_CDP"], "http://127.0.0.1:51234");
-        let config = std::fs::read_to_string(&env["SOLO_CLAUDE_MCP_CONFIG"]).unwrap();
-        let config: serde_json::Value = serde_json::from_str(&config).unwrap();
-        let server = &config["mcpServers"]["solo-browser"];
-        let args: Vec<&str> = server["args"]
-            .as_array()
-            .unwrap()
-            .iter()
-            .map(|arg| arg.as_str().unwrap())
-            .collect();
-        assert!(args.contains(&PLAYWRIGHT_MCP_PACKAGE));
-        assert!(args.ends_with(&["--cdp-endpoint", "http://127.0.0.1:51234"]));
-        if cfg!(windows) {
-            assert_eq!(server["command"], "cmd");
-            assert_eq!(&args[..2], &["/c", "npx"]);
-        }
-        let codex: Vec<&str> = env["SOLO_CODEX_ARGS"].split('\n').collect();
-        assert_eq!(&codex[..2], &["-c", "hooks=x"]);
-        assert_eq!(codex[2], "-c");
-        assert!(codex[3].starts_with("mcp_servers.solo-browser={command="));
-        assert!(codex[3].contains("'http://127.0.0.1:51234'"));
-
-        // Without the Claude Code hooks there is no wrapper to pass the file.
-        set_browser_debugging_port(Some(51234));
-        let mut env = HashMap::default();
-        integrate_browser(cfg!(windows), &mut env);
-        set_browser_debugging_port(None);
-        assert!(env.contains_key("SOLO_BROWSER_CDP"));
         assert!(!env.contains_key("SOLO_CLAUDE_MCP_CONFIG"));
+        assert_eq!(env["SOLO_CODEX_ARGS"], "-c\nhooks=x");
     }
 
-    /// The bash wrapper passes the browser's MCP config to `claude` only when
+    /// The bash wrapper passes the MCP config (Solo's IDE and browser tools) to `claude` only when
     /// there is one. Runs a fake `claude`: PATH holds nothing else.
     #[test]
     #[allow(
         clippy::disallowed_methods,
         reason = "a test waiting for a short shell script"
     )]
-    fn bash_wrapper_adds_the_browser_mcp_config() {
+    fn bash_wrapper_adds_the_mcp_config() {
         // Not WSL's bash in System32: it has its own file system.
         let Some(bash) = std::env::var_os("PATH").and_then(|path| {
             std::env::split_paths(&path)

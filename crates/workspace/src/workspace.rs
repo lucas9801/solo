@@ -5372,6 +5372,7 @@ impl Workspace {
             alternate: modifiers.control && modifiers.shift,
             in_background: false,
             in_solo: None,
+            reuse_origin: false,
         };
         if window.is_action_available(&action, cx) {
             window.dispatch_action(action.boxed_clone(), cx);

@@ -1086,6 +1086,36 @@ pub mod agent_terminal {
         pub url: String,
         pub comments: Vec<PageComment>,
         pub choose_terminal: bool,
+        /// The page's errors to send along, when the person left that on.
+        pub issues: Vec<PageIssue>,
+    }
+
+    /// Pastes a screenshot of a web page, a note and the page's errors into
+    /// the prompt of the agent used last, or of one to choose.
+    #[derive(PartialEq, Clone, Debug, Action)]
+    #[action(namespace = terminal, no_json, no_register)]
+    pub struct SendPageReportToAgent {
+        pub url: String,
+        pub screenshot: Option<std::path::PathBuf>,
+        pub note: String,
+        pub issues: Vec<PageIssue>,
+        pub choose_terminal: bool,
+    }
+
+    /// Something that went wrong in a page: a console error or a failed request.
+    #[derive(PartialEq, Clone, Debug)]
+    pub enum PageIssue {
+        Console {
+            message: String,
+            /// `path:line` of the script that reported it.
+            location: Option<String>,
+        },
+        Request {
+            method: String,
+            path: String,
+            /// The HTTP status, or why the request failed.
+            status: String,
+        },
     }
 
     #[derive(PartialEq, Clone, Debug, Default)]
@@ -1100,7 +1130,32 @@ pub mod agent_terminal {
         pub styles: Vec<(String, String)>,
         /// A screenshot of the element.
         pub screenshot: Option<std::path::PathBuf>,
+        /// Where the element is in the page's source files, when the page
+        /// is a development build that says so.
+        pub source: Option<PageSource>,
         pub comment: String,
+    }
+
+    #[derive(PartialEq, Clone, Debug, Default)]
+    pub struct PageSource {
+        /// Relative to the project when it is in it, else as the page gave it.
+        pub file: String,
+        /// The file on disk, when it was found.
+        pub abs_path: Option<std::path::PathBuf>,
+        /// 1-based.
+        pub line: Option<u32>,
+        pub column: Option<u32>,
+        pub component: Option<String>,
+    }
+
+    impl PageSource {
+        /// `file:line`, or `file` when the page gave no line.
+        pub fn location(&self) -> String {
+            match self.line {
+                Some(line) => format!("{}:{line}", self.file),
+                None => self.file.clone(),
+            }
+        }
     }
 
     #[derive(PartialEq, Clone, Debug)]
@@ -1125,6 +1180,9 @@ pub mod browser {
         [
             /// Opens a new tab of Solo's browser in the editor area.
             OpenBrowser,
+            /// Deletes the list of pages Solo's browser has opened, which the
+            /// address bar suggests from.
+            ClearBrowsingHistory,
         ]
     );
 
@@ -1146,5 +1204,10 @@ pub mod browser {
         /// link menu.
         #[serde(default)]
         pub in_solo: Option<bool>,
+        /// Switches to the tab of the same scheme, host and port, whatever
+        /// page it has moved to since (a development server's preview),
+        /// rather than only to a tab with this very address.
+        #[serde(default)]
+        pub reuse_origin: bool,
     }
 }

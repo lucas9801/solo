@@ -135,7 +135,7 @@ nothing to clean up there.
 | --- | --- |
 | `%APPDATA%\Solo` | Settings: `settings.json`, `keymap.json`, `tasks.json`, `debug.json`, `AGENTS.md`, `workflows.json` (saved commands) |
 | `%LOCALAPPDATA%\Solo` | Data: `logs\`, `db\` (workspace and session state), `extensions\`, `languages\` (downloaded language servers), `node\`, `external_agents\`, `terminal_sessions\` (restored terminal contents, removed after 30 days), `agent_turns\` (agent turn snapshots), `terminal-host\` (the terminal host's copy), `hang_traces\` |
-| `%LOCALAPPDATA%\Solo\browser` | The built-in browser's cookies, site data and element screenshots (`picks\`, kept for a week) |
+| `%LOCALAPPDATA%\Solo\browser` | The built-in browser's cookies, site data, element screenshots (`picks\`) and page screenshots (`shots\`), both kept for a week. The pages it visited (the address bar's suggestions) and the zoom set for each site are in `db\`, with the rest of Solo's state |
 | `%LOCALAPPDATA%\Solo\solo-shell-integration` | Shell integration scripts and the files agents get for their status hooks (Claude Code's settings, Copilot's plugin, OpenCode's and Pi's plugins, ...). Solo Code keeps them in its package folder. Solo 2.5.2 and earlier used `%TEMP%\solo-shell-integration`; Solo still writes copies there while that folder exists, for terminals an older Solo started |
 | `%TEMP%\solo-update` | Update installers downloaded by Solo installed with the GitHub installer, and their logs |
 | `.solo\` in a project | Project settings, tasks and debug scenarios (Zed's `.zed\` is read too) |
@@ -166,7 +166,10 @@ the directory, branch and command, the tokens and time of the turn and the
 session, and how fast the model answers: the time to the first token and the
 output speed of the latest request and their session averages. While Solo is
 in the background, you get a desktop notification when an agent needs your
-input. A notification when an agent stops after working for a while is off by
+input. When Codex fails a request (say, an exceeded quota) it doesn't report the
+end of the turn: if the screen shows its empty input box for 3 seconds, with no
+work or question on it, Solo counts the turn as ended, as if it had stopped. A
+notification when an agent stops after working for a while is off by
 default; turn it on in Settings > Terminal > Notifications
 (`agent_stopped_notifications`).
 
@@ -421,19 +424,62 @@ without it, the tab says so and offers the download).
   is already open is switched to rather than opened again. The editor
   pane's **+** menu (**New Web Page**) and the command palette's
   **browser: open browser** open an empty tab.
+- **Dev server preview**: when a development server starts in a terminal (the
+  terminal printed a local address such as `Local: http://localhost:5173/` or
+  `listening on :3000`, and a program under that terminal's shell listens on
+  the port), a **localhost:5173 Preview** button shows at the right of the
+  directory line above the input. It opens the page in Solo (with the scheme
+  and base path the server printed, `https://` and Vite's `base` included), or
+  switches to the tab that already shows that server (same scheme, host and
+  port, also after the page went to another path). With several servers in one terminal the latest shows and the arrow
+  beside it picks another. The button goes when nothing listens on the port
+  any more. Settings > Browser > **When a Dev Server Starts**: show the
+  button (default), open the page automatically (without taking the focus),
+  or do nothing. "Open automatically" opens a server's page once per terminal
+  (not again after a restart of the server), not in a terminal connected
+  again after Solo restarted, and, when the window you work in isn't the
+  terminal's, leaves the button. Ports of debuggers (9229, 9222) and of
+  servers that don't answer HTTP (gRPC) don't count. Where the button
+  doesn't show, which also holds for servers an agent starts there: the
+  button sits in the input editor's line, so it's missing while a full screen
+  program runs in the terminal, when the input editor is turned off, when the
+  shell isn't integrated with Solo, and in terminals that run a task. A
+  server must print its address in the terminal: Claude Code's background
+  commands (`run_in_background`) keep their output out of the terminal. A
+  server running inside WSL, Docker or http.sys isn't found, as its listening
+  process isn't under the terminal's shell.
 - **Toolbar**: back, forward, reload (right-click: reload without the cache),
   the address (`5173` and `localhost:5173` both mean
   `http://localhost:5173/`; only http, https and local HTML and PDF files open), the
-  viewport (desktop, tablet 768 x 1024, phone 390 x 844), **Pick**, and the
+  viewport (desktop, tablet 768 x 1024, phone 390 x 844), **Pick**, **Screenshot**, and the
   `...` menu: developer tools (`f12`), find in page (`ctrl-f`), open in the
   system browser, copy address.
+- **Tab icon**: a tab shows the page's own icon (16 pixels, taken from what
+  the page has already loaded; Solo makes no request of its own for it), and
+  a globe while the page has none or is still loading.
+- **Address suggestions**: while you type in the address bar, a list shows the
+  other tabs that are open (marked *Open*; choosing one switches to it)
+  followed by pages visited before, the most visited first and then the most
+  recent, at most 8. Every word typed has to be in the address or the title.
+  `down` and `up` choose (they wrap around), `enter` opens the choice,
+  `esc` closes the list; with nothing chosen `enter` opens what you typed.
+  Visited pages are only http and https pages and local HTML files, and a
+  page counts once however often it is reloaded; addresses are kept without
+  user name, password and the part after `#`. They are kept in Solo's
+  database on this computer. **Settings > Browser > Clear Browsing History**
+  deletes them (open tabs and zoom are not touched).
+- **Zoom**: `ctrl`+wheel and `ctrl`+`+` / `-` zoom the page. When the zoom is
+  not 100%, a button with the percentage (90%, say) sits at the right end of
+  the address bar; click it to go back to 100%. Each site (by its host name,
+  any port) keeps its own zoom, which any tab that opens it uses. Local files
+  have no site and are not remembered.
 - Links that open a new window open a new tab. Open tabs come back after a
   restart (only their addresses are kept).
 - While a page has focus, Solo's shortcuts with `ctrl` or `alt` (and function
   keys) still work, except those pages need for text: `ctrl-a/c/v/x/z/y`,
   word moves and deletes, `ctrl-b/i/u/k`, `ctrl-enter`. `esc` and `tab` stay
   with the page.
-- Cookies and site data are kept in `%LOCALAPPDATA%\Solo\browser`.
+- Cookies and site data are kept in `%LOCALAPPDATA%\Solo\browser`; the pages visited and the zoom of each site in Solo's database (`%LOCALAPPDATA%\Solo\db`).
 
 **Comments on page elements.** **Pick** outlines the element under the mouse
 with its selector and size; clicking one (the page's own click handlers don't
@@ -447,29 +493,97 @@ few computed styles, and the path of a screenshot of the element, kept in
 comments are copied to the clipboard. After a reload or a hot update the
 elements are found again by their selectors.
 
-**Letting agents use the browser.** With Settings > Browser > **Allow Agents
-to Control the Browser** on (off by default; takes effect after Solo
-restarts), Solo's browser opens a debugging port on 127.0.0.1 (a random one),
-and agents started afterwards in Solo's terminals can open pages, read them,
-click, fill in forms and take screenshots in it, while you watch. **This
-includes pages you are signed in to, and any program on this computer that
-finds the port can do the same**, so turn it on only while you need it.
+On a development page (a Vite dev server, for example) the comment box also
+shows where the element is in the source, `src/components/TodoItem.tsx:24 ·
+TodoItem`, and clicking that line opens the file there; the same line,
+`source: file:line (component Name)`, goes to the agent. Solo reads what React
+(`_debugSource`, or the debug stack and the module's source map in React 19),
+Vue (the component's file, with no line) and Svelte leave on the page. Paths
+inside the project are shown relative to it; others are shown as the page gave
+them and can't be clicked. Only the development information of React, Vue and
+Svelte is read: other frameworks, production builds and minified pages show
+nothing.
 
-- Claude Code gets a `solo-browser` MCP server (Playwright MCP, run with
-  `npx`; Node.js is needed): the `claude` wrapper adds `--mcp-config` before
-  `--settings`, which adds it to your own MCP servers without changing them.
-  It needs `"claude_code_hooks"` on, like the wrapper itself.
-- Codex gets the same server through a `-c mcp_servers.solo-browser=...`
-  override for each session (needs `"codex_hooks"`).
-- Every terminal gets `SOLO_BROWSER_CDP=http://127.0.0.1:<port>`. For other
-  agents (Copilot CLI, OpenCode), add an MCP server that runs
-  `npx -y @playwright/mcp@0.0.85 --cdp-endpoint $SOLO_BROWSER_CDP` in their
-  own MCP configuration.
+**Page errors.** While a page is open, Solo collects what the page reports: console
+errors (including uncaught exceptions, with the file and line) and failed requests
+(status 4xx or 5xx, or a network error; method, path, status and time taken; a missing
+`/favicon.ico` is left out). It uses the browser's own events, not a debugging port. A
+red count next to the address bar shows how many there are (the last 50 of the page; going
+to another page empties the list). Click it for the list: **Clear** empties it, **Send to
+Agent** pastes it into the prompt of the agent used last (the arrow chooses another agent).
+Only the page itself is watched: errors inside a cross-site iframe are not collected. A
+message is cut to about 500 characters. When you send picked elements, the errors go
+along; the arrow next to **Send to Agent** has an **Attach page errors to comments**
+switch. A screenshot always takes them along.
+
+**Screenshots.** **Screenshot** offers **Visible Area**, **Full Page** (up to 16000 pixels
+tall) and **Frame an Area** (you drag over a picture of what the page shows, not over the
+page itself). A page much taller than the window is shown at the window's width, and you
+scroll it with the mouse wheel. The picture opens over the page
+for marking up: box, pen, arrow, text and undo, with a note line below; **Send to Agent**
+pastes the picture's path, the page's address, your note and the page's errors into the
+agent's prompt (without sending it), **Cancel** throws the picture away. Pictures are kept in
+`%LOCALAPPDATA%\Solo\browser\shots` for a week. With no agent running, the text is
+copied to the clipboard.
+
+**Letting agents use the browser.** Claude Code and Codex in Solo's
+terminals can open pages in Solo's browser, read them, click, type, wait for
+the page, take screenshots, and read the console errors and network requests.
+Nothing to install (no Node.js) and no debugging port: Solo runs the tools
+itself, next to its IDE tools (`terminal.ide_tools` must be on, as for those),
+and the agent reaches them with its project's own random token, so it can only
+use tabs of its own project. Settings > Browser > **Agents Can Use the
+Browser** turns this off (it's on by default).
+
+- **Which tabs.** Only tabs the agent opened and tabs you share. The ones it
+  opens show up in the editor area (without taking the focus), with the
+  agent's logo on the tab's icon, and use their own browsing data, so none of
+  your logins or cookies. To let it work in a page you're signed in to, open
+  the tab's `⋯` menu and choose **Share with Agent**; **Stop Sharing with
+  Agent** takes it back. All your other tabs are invisible to agents.
+- **While it works** a banner under the toolbar says "claude is working in
+  this tab" and shows the current action. **Stop** takes the tab back at once:
+  the agent's next calls fail, with a message telling it not to retry.
+- **Websites outside this computer** ask first. localhost, 127.0.0.1, [::1],
+  `*.localhost` and local HTML files open without asking; for any other site
+  a card asks **Deny**, **Allow Once** or **Always Allow This Site**. "Always"
+  is kept for the project, in `browser.agent_allowed_sites` (Settings >
+  Browser > **Always Allowed Websites** shows how many and removes them all;
+  edit settings.json to remove one). Settings > Browser > **Websites Agents
+  Open** can be set to "Allow all". The same question comes when a link, a
+  redirect or a script in a tab the agent works in leads to such a site (the
+  load is cancelled until you answer). What you type in the address bar is
+  never stopped.
+- **Tools:** `browser_open`, `browser_tabs`, `browser_read` (the page as text
+  with `[ref=e3]` references), `browser_click`, `browser_type`,
+  `browser_press_key`, `browser_wait` (a text, or the network idle),
+  `browser_screenshot` (a PNG in `%LOCALAPPDATA%\Solo\browser\agent-screenshots`,
+  kept a week), `browser_console`, `browser_network`, `browser_eval` and
+  `browser_close` (only tabs it opened). Each takes an optional `tab`. The
+  agents see their descriptions and parameters in the MCP tool list.
+- **What is and isn't covered.** Solo asks about top-level page loads only:
+  requests a page makes for images, scripts and the like, iframes, and
+  whatever `browser_eval` sends are not asked about. Once an agent has worked
+  in a shared tab, loads to other websites that you didn't start yourself
+  (a timer, a redirect, a meta refresh) are asked about until you navigate
+  yourself. In a shared tab the agent runs JavaScript with your signed-in
+  state and sees what you see there, so share only what you'd show it. Windows
+  a shared tab opens are not shared. The tabs agents open use one browsing
+  profile ("SoloAgent") for all projects, kept across restarts; every agent
+  working in a project's terminals can use the tabs another agent of that
+  project opened. A website on another computer (`file://server/share/...`,
+  `\server\share`) counts as an external website.
+- **Other tools** that don't speak MCP can use the debugging port: Settings >
+  Browser > **Open Debugging Port** (off by default; it was called "Allow
+  Agents to Control the Browser", and keeps its value as
+  `browser.allow_agent_control`; takes effect after Solo restarts). Terminals
+  then get `SOLO_BROWSER_CDP=http://127.0.0.1:<port>`. **Any program on this
+  computer that finds the port controls the whole browser, signed-in pages
+  included**, so turn it on only while you need it. Claude Code and Codex no
+  longer get a Playwright server from it.
 - Pages that open from a page (links that open a new window) appear as tabs
-  in the editor area without taking the focus. A new tab the agent creates
-  itself (Playwright's "new tab") opens in a separate window outside Solo, so
-  ask the agent to use the tab that is already open. At least one browser tab
-  must be open for the agent to find the browser.
+  in the editor area without taking the focus, with the same browsing data as
+  the page that opened them.
 
 ### Updates, even crashes, don't stop your agents
 Each terminal's shell runs in a small background process,

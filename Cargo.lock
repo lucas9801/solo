@@ -2195,16 +2195,20 @@ version = "0.1.0"
 dependencies = [
  "anyhow",
  "base64",
+ "chrono",
  "db",
  "editor",
  "fs",
  "futures 0.3.34",
  "gpui",
+ "image",
+ "language",
  "log",
  "menu",
  "paths",
  "project",
  "raw-window-handle",
+ "resvg",
  "serde",
  "serde_json",
  "settings",
@@ -15029,7 +15033,11 @@ name = "solo_ide_tools"
 version = "0.1.0"
 dependencies = [
  "anyhow",
+ "browser",
  "collections",
+ "db",
+ "editor",
+ "fs",
  "futures 0.3.34",
  "gpui",
  "language",
@@ -15042,8 +15050,11 @@ dependencies = [
  "settings",
  "terminal",
  "text",
+ "theme",
+ "theme_settings",
  "tiny_http",
  "util",
+ "workspace",
 ]
 
 [[package]]
