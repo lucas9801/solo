@@ -956,19 +956,33 @@ impl BrowserView {
                     .size(IconSize::XSmall)
                     .color(color),
             )
+            // The line number stays when a long path is cut.
             .child(
-                Label::new(source.location())
-                    .size(LabelSize::Small)
-                    .color(color)
-                    .buffer_font(cx)
-                    .truncate(),
+                div().min_w_0().child(
+                    Label::new(source.file.clone())
+                        .size(LabelSize::Small)
+                        .color(color)
+                        .buffer_font(cx)
+                        .truncate(),
+                ),
             )
+            .when_some(source.line, |this, line| {
+                this.child(
+                    Label::new(format!(":{line}"))
+                        .size(LabelSize::Small)
+                        .color(color)
+                        .buffer_font(cx)
+                        .flex_none(),
+                )
+            })
             .when_some(source.component.clone(), |this, component| {
                 this.child(
-                    Label::new(format!("· {component}"))
-                        .size(LabelSize::Small)
-                        .color(Color::Muted)
-                        .flex_none(),
+                    div().max_w(px(100.)).flex_none().child(
+                        Label::new(format!("· {component}"))
+                            .size(LabelSize::Small)
+                            .color(Color::Muted)
+                            .truncate(),
+                    ),
                 )
             })
             .when(openable, |this| {
