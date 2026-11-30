@@ -4,8 +4,8 @@
 //! setting says.
 
 use gpui::{
-    Action as _, AnyElement, App, Entity, Focusable as _, InteractiveElement as _, IntoElement,
-    ParentElement, Styled, Window, div, px,
+    Action as _, AnyElement, App, Entity, InteractiveElement as _, IntoElement, ParentElement,
+    Styled, Window, div, px,
 };
 use settings::Settings as _;
 use terminal::{DevServer, DevServerPreview, DevServerPreviewSettings, Terminal};
@@ -14,6 +14,8 @@ use ui::{
     Color, ContextMenu, Icon, IconButton, IconName, IconPosition, IconSize, PopoverMenu, Tooltip,
     prelude::*,
 };
+
+use workspace::MultiWorkspace;
 
 use crate::{TerminalView, input::TerminalInput};
 
@@ -172,7 +174,7 @@ pub(crate) fn render_preview_button(
 
 impl TerminalView {
     /// A development server started in the terminal: opens its page when the
-    /// setting says so, but only in the window the user works in. Where it
+    /// setting says so, but only in the workspace the window shows. Where it
     /// can't, the preview button stays (see [`visible_servers`]); a server
     /// of this terminal is opened once, whatever restarts.
     pub(crate) fn dev_server_started(
@@ -188,13 +190,16 @@ impl TerminalView {
         if !terminal.read(cx).dev_server_may_auto_open(&server) {
             return;
         }
-        let in_focused_workspace = self.workspace.upgrade().is_some_and(|workspace| {
-            workspace
-                .read(cx)
-                .focus_handle(cx)
-                .contains_focused(window, cx)
+        // The workspace the window shows, not the one holding the focus: a
+        // workspace's focus handle is its active pane's, and terminals sit in
+        // the terminal panel's panes.
+        let in_shown_workspace = self.workspace.upgrade().is_some_and(|workspace| {
+            window
+                .root::<MultiWorkspace>()
+                .flatten()
+                .is_some_and(|multi_workspace| multi_workspace.read(cx).workspace() == &workspace)
         });
-        if !in_focused_workspace {
+        if !in_shown_workspace {
             return;
         }
         // Without moving focus: the user may be typing.

@@ -3221,8 +3221,20 @@ mod tests {
         assert_eq!(test.opened.borrow().len(), 1);
     }
 
-    /// Where the page can't be opened (the focus isn't in the terminal's
-    /// workspace), the button stays.
+    /// The page opens whichever pane has the focus: terminals sit in the
+    /// terminal panel's panes, not in the workspace's active one.
+    #[gpui::test]
+    async fn test_auto_open_does_not_need_the_terminal_to_have_the_focus(cx: &mut TestAppContext) {
+        let test = dev_server_test(cx, false).await;
+        let cx = &mut VisualTestContext::from_window(test.window.into(), cx);
+        write(&test.terminal, SHELL_PROMPT, cx);
+        set_dev_server_preview(settings::BrowserDevServerPreview::AutoOpen, cx);
+        print_address(&test.terminal, &format!("http://localhost:{}/", port_of(&test.listener)), cx);
+        assert_eq!(test.opened.borrow().len(), 1);
+    }
+
+    /// Where the page can't be opened (the terminal's workspace isn't the
+    /// one the window shows), the button stays.
     #[gpui::test]
     async fn test_auto_open_falls_back_to_the_button_without_focus(cx: &mut TestAppContext) {
         let test = dev_server_test(cx, false).await;
