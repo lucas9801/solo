@@ -368,6 +368,8 @@ impl BrowserView {
                     // the pick script.
                     self.applied_viewport = None;
                     if self.picking {
+                        // The new document's script counts its clicks from 1.
+                        self.last_pick_seq = 0;
                         self.inject_pick_script();
                     }
                 }
@@ -1754,6 +1756,35 @@ mod tests {
             cx.run_until_parked();
             assert_eq!(active_editor_path(&workspace, cx), before, "{file}");
         }
+    }
+
+    /// A page that was navigated to counts its clicks from 1 again; its first
+    /// click must not look like an old one of the page before.
+    #[gpui::test]
+    async fn test_clicks_after_a_navigation_are_taken(cx: &mut TestAppContext) {
+        let (view, _, cx) = browser_in_project(cx).await;
+        start_picking(&view, cx);
+        for seq in 1..=3 {
+            pick(
+                &view,
+                &pick_message(&source_of("/proj/src/other.tsx"), seq),
+                cx,
+            );
+        }
+        view.update_in(cx, |view, window, cx| {
+            view.handle_host_event(HostEvent::Loading(true), window, cx);
+            view.handle_host_event(HostEvent::Loading(false), window, cx);
+        });
+        pick(
+            &view,
+            &pick_message(&source_of("/proj/src/components/TodoItem.tsx"), 1),
+            cx,
+        );
+        assert_eq!(
+            draft_source(&view, cx).map(|source| source.file),
+            Some("src/components/TodoItem.tsx".to_string()),
+            "the first click of the new page is taken"
+        );
     }
 
     /// The page can post a pick at any time, and a click that was still
