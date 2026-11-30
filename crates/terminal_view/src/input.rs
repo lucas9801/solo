@@ -3010,7 +3010,6 @@ mod tests {
     struct DevServerTest {
         terminal: Entity<Terminal>,
         view: Entity<TerminalView>,
-        workspace: Entity<workspace::Workspace>,
         listener: std::net::TcpListener,
         window: gpui::WindowHandle<workspace::MultiWorkspace>,
         opened: Rc<RefCell<Vec<solo_actions::browser::OpenUrl>>>,
@@ -3035,7 +3034,6 @@ mod tests {
         DevServerTest {
             terminal,
             view,
-            workspace,
             listener,
             window,
             opened,
@@ -3223,27 +3221,91 @@ mod tests {
         assert_eq!(test.opened.borrow().len(), 1);
     }
 
-    /// The page opens whichever pane has the focus: terminals sit in the
-    /// terminal panel's panes, not in the workspace's active one, and the
-    /// workspace's focus handle is its active pane's.
+    /// The real layout: the terminal sits in the terminal panel, which has
+    /// the focus, while the workspace's active pane is still a center one.
+    /// A workspace's focus handle is its active pane's, so the page still
+    /// opens only if the check isn't made with it.
     #[gpui::test]
-    async fn test_auto_open_does_not_need_the_terminal_to_have_the_focus(cx: &mut TestAppContext) {
+    async fn test_auto_open_for_a_terminal_in_the_terminal_panel(cx: &mut TestAppContext) {
         use gpui::Focusable as _;
-        let test = dev_server_test(cx, true).await;
-        let cx = &mut VisualTestContext::from_window(test.window.into(), cx);
-        write(&test.terminal, SHELL_PROMPT, cx);
-        // Another pane becomes the active one; the terminal's pane isn't.
-        test.workspace.update_in(cx, |workspace, window, cx| {
-            let pane = workspace.active_pane().clone();
-            let other = workspace.split_pane(pane, workspace::SplitDirection::Right, window, cx);
-            let item = cx.new(workspace::item::test::TestItem::new);
-            workspace.add_item(other.clone(), Box::new(item), None, true, true, window, cx);
-            window.focus(&other.focus_handle(cx), cx);
+        // Opening the panel starts a real terminal in it.
+        cx.executor().allow_parking();
+        let (project, workspace, window) = crate::tests::init_test_with_window(cx).await;
+        let opened = Rc::new(RefCell::new(Vec::new()));
+        workspace.update(cx, |workspace, _| {
+            let opened = opened.clone();
+            workspace.register_action(move |_, action: &solo_actions::browser::OpenUrl, _, _| {
+                opened.borrow_mut().push(action.clone());
+            });
         });
-        draw(cx);
+        let (panel, terminal, view) = window
+            .update(cx, |_, window, cx| {
+                workspace.update(cx, |workspace, cx| {
+                    let panel =
+                        cx.new(|cx| crate::terminal_panel::TerminalPanel::new(workspace, window, cx));
+                    workspace.add_panel(panel.clone(), window, cx);
+                    // The dock shows, as it does when a terminal sits in it.
+                    workspace.open_panel::<crate::terminal_panel::TerminalPanel>(window, cx);
+                    let terminal = cx.new(|cx| {
+                        TerminalBuilder::new_display_only(
+                            Default::default(),
+                            settings::AlternateScroll::On,
+                            None,
+                            0,
+                            cx.background_executor(),
+                            PathStyle::local(),
+                        )
+                        .subscribe(cx)
+                    });
+                    terminal.update(cx, |terminal, _| {
+                        terminal.set_shell_nonce("test-nonce");
+                        terminal.set_dev_server_pid_for_test(std::process::id());
+                    });
+                    let view = cx.new(|cx| {
+                        TerminalView::new(
+                            terminal.clone(),
+                            workspace.weak_handle(),
+                            None,
+                            project.downgrade(),
+                            window,
+                            cx,
+                        )
+                    });
+                    let pane = panel.read(cx).active_pane.clone();
+                    pane.update(cx, |pane, cx| {
+                        pane.add_item(Box::new(view.clone()), true, true, None, window, cx)
+                    });
+                    (panel, terminal, view)
+                })
+            })
+            .unwrap();
+        let cx = &mut VisualTestContext::from_window(window.into(), cx);
+        cx.update(|window, cx| {
+            let focus_handle = view.read(cx).focus_handle.clone();
+            window.focus(&focus_handle, cx);
+        });
+        write(&terminal, SHELL_PROMPT, cx);
+        cx.update(|window, cx| {
+            let focus_handle = view.read(cx).focus_handle.clone();
+            window.focus(&focus_handle, cx);
+        });
+        // What the bug was about: the terminal has the focus, in a pane that
+        // isn't the workspace's active one.
+        cx.update(|window, cx| {
+            let workspace = workspace.read(cx);
+            assert_ne!(
+                workspace.active_pane(),
+                &panel.read(cx).active_pane,
+                "the center pane is still the workspace's active pane"
+            );
+            assert!(view.read(cx).focus_handle.contains_focused(window, cx));
+            assert!(!workspace.focus_handle(cx).contains_focused(window, cx));
+        });
+
         set_dev_server_preview(settings::BrowserDevServerPreview::AutoOpen, cx);
-        print_address(&test.terminal, &format!("http://localhost:{}/", port_of(&test.listener)), cx);
-        assert_eq!(test.opened.borrow().len(), 1);
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        print_address(&terminal, &format!("http://localhost:{}/", port_of(&listener)), cx);
+        assert_eq!(opened.borrow().len(), 1);
     }
 
     /// Where the page can't be opened (the terminal's workspace isn't the
