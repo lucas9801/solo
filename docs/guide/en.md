@@ -548,13 +548,15 @@ Browser** turns this off (it's on by default).
   `*.localhost` and local HTML files open without asking; for any other site
   a card asks **Deny**, **Allow Once** or **Always Allow This Site**. "Always"
   is kept for the project, in `browser.agent_allowed_sites` (Settings >
-  Browser > **Always Allowed Websites** shows how many and removes them all;
-  edit settings.json to remove one). Settings > Browser > **Websites Agents
-  Open** can be set to "Allow all". The same question comes when a link, a
+  Browser > **Always Allowed Websites** lists them by project, with
+  **Remove** beside each and **Remove All**). Settings > Browser > **Websites
+  Agents Open** can be set to "Allow all". The same question comes when a link, a
   redirect or a script in a tab the agent works in leads to such a site (the
   load is cancelled until you answer). What you type in the address bar is
   never stopped.
-- **Tools:** `browser_open`, `browser_tabs`, `browser_read` (the page as text
+- **Tools:** `browser_open`, `browser_tabs` (also lists the dev servers
+  running in the project's terminals, with the terminal's id and title, so
+  the agent doesn't look for the port in the output), `browser_read` (the page as text
   with `[ref=e3]` references), `browser_click`, `browser_type`,
   `browser_press_key`, `browser_wait` (a text, or the network idle),
   `browser_screenshot` (a PNG in `%LOCALAPPDATA%\Solo\browser\agent-screenshots`,

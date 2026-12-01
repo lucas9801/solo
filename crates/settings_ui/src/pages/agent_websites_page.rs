@@ -119,39 +119,89 @@ pub(crate) fn render_agent_websites_page(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use fs::FakeFs;
     use gpui::TestAppContext;
 
+    fn sites(project: &str, hosts: &[&str]) -> (String, Vec<String>) {
+        (
+            project.to_string(),
+            hosts.iter().map(|host| host.to_string()).collect(),
+        )
+    }
+
     #[gpui::test]
-    fn lists_and_removes_single_sites(cx: &mut TestAppContext) {
+    async fn lists_sites_removes_one_and_removes_all(cx: &mut TestAppContext) {
+        let settings_text = serde_json::json!({
+            "browser": {
+                "agent_allowed_sites": {
+                    "C:\\work\\app": ["docs.github.com", "example.com"],
+                    "C:\\work\\empty": [],
+                    "C:\\work\\shop": ["stripe.com"],
+                }
+            }
+        })
+        .to_string();
+        let fs = FakeFs::new(cx.executor());
+        let settings_path = paths::settings_file();
+        if let Some(directory) = settings_path.parent() {
+            fs.insert_tree(directory, serde_json::json!({})).await;
+        }
+        fs.insert_file(settings_path, settings_text.clone().into_bytes())
+            .await;
         cx.update(|cx| {
-            let store = SettingsStore::test(cx);
+            let mut store = SettingsStore::test(cx);
+            store
+                .set_user_settings(&settings_text, cx)
+                .result()
+                .expect("valid settings");
             cx.set_global(store);
-            cx.update_global::<SettingsStore, _>(|store, cx| {
-                store.update_user_settings(cx, |content| {
-                    content
-                        .browser
-                        .get_or_insert_default()
-                        .agent_allowed_sites = Some(
-                        [
-                            (
-                                "C:\\work\\app".to_string(),
-                                vec!["docs.github.com".to_string(), "example.com".to_string()],
-                            ),
-                            ("C:\\work\\empty".to_string(), Vec::new()),
-                        ]
-                        .into_iter()
-                        .collect(),
-                    );
-                });
-            });
+            <dyn Fs>::set_global(fs.clone(), cx);
             // Projects with nothing allowed aren't listed.
             assert_eq!(
                 allowed_sites(cx),
-                [(
-                    "C:\\work\\app".to_string(),
-                    vec!["docs.github.com".to_string(), "example.com".to_string()]
-                )]
+                [
+                    sites("C:\\work\\app", &["docs.github.com", "example.com"]),
+                    sites("C:\\work\\shop", &["stripe.com"]),
+                ]
             );
         });
+
+        // "Remove" beside one website: the project's others stay, and so do
+        // other projects'.
+        cx.update(|cx| {
+            remove_allowed_site("C:\\work\\app".to_string(), Some("example.com".to_string()), cx)
+        });
+        cx.run_until_parked();
+        cx.update(|cx| {
+            assert_eq!(
+                allowed_sites(cx),
+                [
+                    sites("C:\\work\\app", &["docs.github.com"]),
+                    sites("C:\\work\\shop", &["stripe.com"]),
+                ]
+            );
+        });
+        let saved = fs.load(settings_path).await.expect("settings file");
+        assert!(!saved.contains("example.com"), "{saved}");
+        assert!(saved.contains("docs.github.com"), "{saved}");
+
+        // The project's last website: the project goes from the list.
+        cx.update(|cx| {
+            remove_allowed_site("C:\\work\\shop".to_string(), Some("stripe.com".to_string()), cx)
+        });
+        cx.run_until_parked();
+        cx.update(|cx| {
+            assert_eq!(
+                allowed_sites(cx),
+                [sites("C:\\work\\app", &["docs.github.com"])]
+            );
+        });
+
+        // "Remove All".
+        cx.update(|cx| remove_allowed_site(String::new(), None, cx));
+        cx.run_until_parked();
+        cx.update(|cx| assert!(allowed_sites(cx).is_empty()));
+        let saved = fs.load(settings_path).await.expect("settings file");
+        assert!(!saved.contains("docs.github.com"), "{saved}");
     }
 }
