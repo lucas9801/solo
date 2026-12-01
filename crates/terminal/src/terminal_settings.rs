@@ -92,6 +92,8 @@ pub struct TerminalSettings {
     pub confirm_close: TerminalConfirmClose,
     pub agent_task_command: String,
     pub agent_control: AgentControl,
+    /// SOLO: agents are told about `solo-cli agent` (`agent_cli_prompt`).
+    pub agent_cli_prompt: bool,
     pub agent_usage_display: AgentUsageDisplay,
 }
 
@@ -203,6 +205,7 @@ impl settings::Settings for TerminalSettings {
             confirm_close: user_content.confirm_close.unwrap(),
             agent_task_command: user_content.agent_task_command.unwrap(),
             agent_control: user_content.agent_control.unwrap_or_default(),
+            agent_cli_prompt: user_content.agent_cli_prompt.unwrap_or(true),
             agent_usage_display: user_content.agent_usage_display.unwrap_or_default(),
             path_hyperlink_regexes: project_content
                 .path_hyperlink_regexes

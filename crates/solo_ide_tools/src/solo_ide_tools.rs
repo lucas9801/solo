@@ -173,7 +173,8 @@ async fn answer(
 }
 
 /// What the server tells agents when they connect: what the tools are for,
-/// and where the workspace is.
+/// where the workspace is, and (the `agent_cli_prompt` setting) that
+/// `solo-cli agent` reaches the agents in the other terminals.
 fn instructions(project: &gpui::Entity<Project>, browser_tools: bool, cx: &App) -> String {
     let roots: Vec<String> = project
         .read(cx)
@@ -190,6 +191,13 @@ fn instructions(project: &gpui::Entity<Project>, browser_tools: bool, cx: &App) 
     if browser_tools {
         text.push(' ');
         text.push_str(browser::agent_browser::INSTRUCTIONS);
+    }
+    let settings = TerminalSettings::get_global(cx);
+    if let Some(agent_cli) =
+        terminal::ide_tools::agent_cli_instructions(settings.agent_cli_prompt, settings.agent_control)
+    {
+        text.push(' ');
+        text.push_str(agent_cli);
     }
     text
 }
@@ -332,6 +340,101 @@ mod tests {
             ask(&state, Some(&endpoints[1].token), call("browser_read", json!({"tab": tab})), cx).await,
         );
         assert!(error && read.starts_with("No tab"), "{read}");
+    }
+
+    /// What an agent is told when it connects, for each setting the
+    /// solo-cli sentence depends on, starting from the default settings.
+    #[gpui::test]
+    async fn test_agents_are_told_about_solo_cli_unless_turned_off(cx: &mut TestAppContext) {
+        use terminal::terminal_settings::AgentControl;
+
+        let (window, cx) = two_projects(cx).await;
+        let state = Rc::new(RefCell::new(State::default()));
+        let endpoint = cx
+            .update(|_, cx| endpoint(&state, window.projects[0].downgrade().into(), cx))
+            .unwrap();
+        async fn instructions_for(
+            state: &Rc<RefCell<State>>,
+            token: &str,
+            cx: &mut VisualTestContext,
+        ) -> String {
+            let initialize =
+                json!({"jsonrpc": "2.0", "id": 1, "method": "initialize", "params": {}});
+            let Reply::Json(answer) = ask(state, Some(token), initialize, cx).await else {
+                panic!("no answer to initialize")
+            };
+            answer["result"]["instructions"]
+                .as_str()
+                .expect("instructions")
+                .to_string()
+        }
+        let token = endpoint.token.clone();
+        let set = |cx: &mut VisualTestContext,
+                   prompt: Option<bool>,
+                   control: Option<AgentControl>,
+                   browser_tools: Option<bool>| {
+            cx.update(|_, cx| {
+                cx.update_global::<SettingsStore, _>(|store, cx| {
+                    store.update_user_settings(cx, |content| {
+                        let terminal = content.terminal.get_or_insert_default();
+                        terminal.agent_cli_prompt = prompt;
+                        terminal.agent_control = control;
+                        content.browser.get_or_insert_default().agent_browser = browser_tools;
+                    });
+                });
+            });
+        };
+        let full = "With solo-cli agent you can list the agents in the other Solo terminals, \
+                    send them prompts, wait for them and read their answers. \
+                    Run solo-cli agent help first to see how.";
+        let read_only = "With solo-cli agent you can list the agents in the other Solo terminals, \
+                         wait for them and read their answers. \
+                         Run solo-cli agent help first to see how.";
+
+        // As a new user has it: nothing was set.
+        let text = instructions_for(&state, &token, cx).await;
+        let ide = text.find("Solo's IDE tools:").expect("the IDE tools' instructions");
+        let browser = text.find("Browser: browser_open").expect("the browser's");
+        let agent_cli = text.find(full).expect("the solo-cli sentence");
+        assert!(ide < browser && browser < agent_cli, "{text}");
+        assert!(text.ends_with(full), "{text}");
+        assert!(text[..agent_cli].ends_with(" You are in a terminal of Solo. "), "{text}");
+
+        // Without the browser tools, right after the IDE tools'.
+        set(cx, None, None, Some(false));
+        let text = instructions_for(&state, &token, cx).await;
+        assert!(!text.contains("browser_open"), "{text}");
+        assert!(text.contains("Those tools are read-only. You are in a terminal of Solo. With solo-cli"), "{text}");
+        assert!(text.ends_with(full), "{text}");
+
+        // Read-only: nothing about sending prompts.
+        for browser_tools in [Some(false), None] {
+            set(cx, None, Some(AgentControl::ReadOnly), browser_tools);
+            let text = instructions_for(&state, &token, cx).await;
+            assert!(text.ends_with(read_only), "{text}");
+            assert!(!text.contains("send them prompts"), "{text}");
+            assert_eq!(text.contains("browser_open"), browser_tools.is_none(), "{text}");
+        }
+
+        // Explicitly on, with full control.
+        set(cx, Some(true), Some(AgentControl::Full), None);
+        assert!(instructions_for(&state, &token, cx).await.ends_with(full));
+
+        // Off, or agents can't use solo-cli at all: not a word of it.
+        for (prompt, control) in [
+            (Some(false), None),
+            (Some(false), Some(AgentControl::ReadOnly)),
+            (None, Some(AgentControl::Off)),
+            (Some(true), Some(AgentControl::Off)),
+        ] {
+            for browser_tools in [None, Some(false)] {
+                set(cx, prompt, control, browser_tools);
+                let text = instructions_for(&state, &token, cx).await;
+                assert!(!text.contains("solo-cli"), "{prompt:?} {control:?}: {text}");
+                assert!(!text.contains("terminal of Solo"), "{text}");
+                assert!(text.starts_with("Solo's IDE tools:"), "{text}");
+            }
+        }
     }
 
     #[gpui::test]

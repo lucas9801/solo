@@ -35,6 +35,27 @@ pub const CLAUDE_MCP_CONFIG_ENV: &str = "SOLO_CLAUDE_MCP_CONFIG";
 /// take a while to answer.
 const CODEX_TOOL_TIMEOUT_SECS: u32 = 120;
 
+/// SOLO: What agents are told about `solo-cli agent` (with the
+/// `agent_cli_prompt` setting), by agent control level. TOML literal strings
+/// carry them to Codex, so they have no single quotes.
+const AGENT_CLI_FULL: &str = "You are in a terminal of Solo. With solo-cli agent you can list the agents in the other Solo terminals, send them prompts, wait for them and read their answers. Run solo-cli agent help first to see how.";
+const AGENT_CLI_READ_ONLY: &str = "You are in a terminal of Solo. With solo-cli agent you can list the agents in the other Solo terminals, wait for them and read their answers. Run solo-cli agent help first to see how.";
+
+/// SOLO: What to tell agents about `solo-cli agent`: nothing when
+/// `agent_cli_prompt` (`enabled`) is off or `agent_control` is "off".
+pub fn agent_cli_instructions(
+    enabled: bool,
+    control: crate::terminal_settings::AgentControl,
+) -> Option<&'static str> {
+    use crate::terminal_settings::AgentControl;
+    match control {
+        _ if !enabled => None,
+        AgentControl::Full => Some(AGENT_CLI_FULL),
+        AgentControl::ReadOnly => Some(AGENT_CLI_READ_ONLY),
+        AgentControl::Off => None,
+    }
+}
+
 /// Where a workspace's IDE tools are.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Endpoint {
@@ -195,6 +216,25 @@ mod tests {
         Endpoint {
             url: "http://127.0.0.1:41234/mcp".to_string(),
             token: "abc123".to_string(),
+        }
+    }
+
+    #[test]
+    fn agents_are_told_about_solo_cli_by_agent_control() {
+        use crate::terminal_settings::AgentControl;
+        let full = agent_cli_instructions(true, AgentControl::Full).unwrap();
+        assert!(full.contains("send them prompts"), "{full}");
+        assert!(full.contains("Run solo-cli agent help first"), "{full}");
+        let read_only = agent_cli_instructions(true, AgentControl::ReadOnly).unwrap();
+        assert!(!read_only.contains("send them prompts"), "{read_only}");
+        assert!(read_only.contains("wait for them and read their answers"), "{read_only}");
+        assert_eq!(agent_cli_instructions(true, AgentControl::Off), None);
+        for control in [AgentControl::Full, AgentControl::ReadOnly, AgentControl::Off] {
+            assert_eq!(agent_cli_instructions(false, control), None);
+        }
+        // They reach Codex as TOML literal strings.
+        for text in [full, read_only] {
+            assert!(!text.contains(['\'', '\n', '\r']), "{text}");
         }
     }
 
