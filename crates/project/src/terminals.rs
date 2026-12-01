@@ -734,6 +734,13 @@ impl Project {
         &self.terminals.local_handles
     }
 
+    /// Counts `terminal` as one of the project's terminals, as one it
+    /// started would be.
+    #[cfg(any(test, feature = "test-support"))]
+    pub fn add_local_terminal_for_test(&mut self, terminal: &Entity<terminal::Terminal>) {
+        self.terminals.local_handles.push(terminal.downgrade());
+    }
+
     fn resolve_directory_environment(
         &self,
         shell: &str,

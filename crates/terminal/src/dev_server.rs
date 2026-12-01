@@ -336,6 +336,11 @@ impl DevServers {
         self.candidates.clear();
         self.active.clear();
     }
+
+    #[cfg(any(test, feature = "test-support"))]
+    pub fn set_active_for_test(&mut self, servers: Vec<DevServer>) {
+        self.active = servers;
+    }
 }
 
 /// Whether what listens on `port` answers a web request as a web server
@@ -485,6 +490,31 @@ impl Terminal {
     /// last at the end.
     pub fn dev_servers(&self) -> &[DevServer] {
         self.dev_servers.active()
+    }
+
+    /// Makes this the terminal `terminal_id`, titled `title`, where `servers`
+    /// were found running.
+    #[cfg(any(test, feature = "test-support"))]
+    pub fn set_dev_servers_for_test(
+        &mut self,
+        terminal_id: &str,
+        title: &str,
+        servers: Vec<DevServer>,
+        cx: &mut Context<Self>,
+    ) {
+        self.shell_integration = crate::shell_integration::ShellIntegration::default()
+            .with_terminal_id(Some(terminal_id.to_string()));
+        self.title_override = Some(title.to_string());
+        self.dev_servers.set_active_for_test(servers);
+        cx.notify();
+    }
+
+    /// As if the shell reported that `command` started in this terminal and
+    /// still runs.
+    #[cfg(any(test, feature = "test-support"))]
+    pub fn start_command_for_test(&mut self, command: &str, cx: &mut Context<Self>) {
+        self.shell_integration.start_command_for_test(command);
+        cx.notify();
     }
 
     /// Whether the page of `server` may be opened by itself: not for a

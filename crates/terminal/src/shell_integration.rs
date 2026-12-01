@@ -1677,6 +1677,15 @@ impl ShellIntegration {
         &self.blocks
     }
 
+    /// As if the shell reported that `command` started and still runs.
+    #[cfg(any(test, feature = "test-support"))]
+    pub fn start_command_for_test(&mut self, command: &str) {
+        let mut block = CommandBlock::new(0, None);
+        block.command = Some(command.to_string());
+        block.started_at = Some(Instant::now());
+        self.blocks.push(block);
+    }
+
     pub fn shell(&self) -> Option<&str> {
         self.shell.as_deref()
     }
