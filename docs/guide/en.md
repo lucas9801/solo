@@ -457,6 +457,10 @@ without it, the tab says so and offers the download).
 - **Tab icon**: a tab shows the page's own icon (16 pixels, taken from what
   the page has already loaded; Solo makes no request of its own for it), and
   a globe while the page has none or is still loading.
+- **Tab title**: a long title takes at most 12.5 rem of the tab (200 pixels at
+  the default UI font size) and ends with an ellipsis; hovering the tab shows
+  the whole title with the address under it. When the title fits, the tooltip
+  is the address alone. The `ctrl-tab` tab switcher shows the whole title.
 - **Address suggestions**: while you type in the address bar, a list shows the
   other tabs that are open (marked *Open*; choosing one switches to it)
   followed by pages visited before, the most visited first and then the most

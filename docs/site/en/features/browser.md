@@ -21,6 +21,7 @@ Back, forward, reload, the address (`5173` means `http://localhost:5173/`), desk
 ## Icons, address suggestions and zoom
 
 - A tab shows the page's own icon, and a globe when it has none or is still loading.
+- A long title is cut with an ellipsis so the other tabs keep their room; hovering the tab shows the whole title and the address.
 - Typing in the address bar lists the tabs that are open, then pages visited before (the most visited first, at most 8). `up` and `down` choose, `enter` opens, `esc` closes. The list is kept on this computer; Settings > Browser > **Clear Browsing History** deletes it.
 - When a page is not at 100%, a button at the right end of the address bar shows the zoom; click it to go back to 100%. Each site remembers its own zoom.
 
