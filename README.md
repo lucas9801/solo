@@ -1,5 +1,7 @@
 # Solo
 
+![QQ group 1102848163](https://img.shields.io/badge/QQ%20group-1102848163-12b7f5?style=for-the-badge&logo=qq&logoColor=white) [![Download the Windows installer](https://img.shields.io/badge/Download-Windows%20installer-2ea043?style=for-the-badge)](https://github.com/lucas9801/solo/releases/latest/download/Solo-Setup.exe)
+
 English | [简体中文](README.zh-CN.md)
 
 **Agents write the code. You read it, judge it and direct them.**

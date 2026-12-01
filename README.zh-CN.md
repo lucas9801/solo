@@ -1,5 +1,7 @@
 # Solo
 
+![QQ群 1102848163](https://img.shields.io/badge/QQ%E7%BE%A4-1102848163-12b7f5?style=for-the-badge&logo=qq&logoColor=white) [![下载 Windows 安装程序](https://img.shields.io/badge/%E4%B8%8B%E8%BD%BD-Windows%20%E5%AE%89%E8%A3%85%E7%A8%8B%E5%BA%8F-2ea043?style=for-the-badge)](https://github.com/lucas9801/solo/releases/latest/download/Solo-Setup.exe)
+
 [English](README.md) | 简体中文
 
 **让 agent 写代码，你来读、判断和指挥。**
@@ -10,7 +12,7 @@ Solo 是给 AI 编程 agent 用的编辑器，基于 [Zed](https://github.com/ze
 
 **下载**：[Windows x64 安装程序](https://github.com/lucas9801/solo/releases/latest/download/Solo-Setup.exe)（[所有版本](https://github.com/lucas9801/solo/releases)）。安装程序没有签名，SmartScreen 提示时点"更多信息"，再点"仍要运行"。也可以从 [Microsoft Store](https://get.microsoft.com/installer/download/9NBW452JVWN6)（[商店页面](https://apps.microsoft.com/detail/9NBW452JVWN6)）安装：由微软签名，通过商店更新，版本可能比 GitHub 晚一个。
 
-**交流**：QQ 群 1102848163，用着有问题、有想法都可以来聊；bug 也可以提 [Issue](https://github.com/lucas9801/solo/issues)。
+**交流**：QQ 群 **1102848163**，用着有问题、有想法都可以来聊；bug 也可以提 [Issue](https://github.com/lucas9801/solo/issues)。
 
 [用户指南](docs/guide/zh-CN.md) · [和其他工具比较](docs/site/zh/compare/index.md)
 
