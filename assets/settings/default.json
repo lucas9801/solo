@@ -2466,10 +2466,13 @@
     // can list the agents in the other terminals, send them prompts (not
     // with "agent_control": "read_only"), wait for them and read their
     // answers. Solo's IDE tools (`ide_tools`) say so to agents when they
-    // connect; Codex also gets it as developer instructions, unless its own
-    // config (config.toml or an administrator's) has `developer_instructions`.
-    // Nothing is said when `agent_control` is "off". Takes effect in new
-    // terminals.
+    // connect; with `ide_tools` off, Claude Code isn't told. Codex also gets
+    // it as developer instructions, unless `developer_instructions` is set in
+    // its config.toml, an administrator's config, or a project's
+    // .codex/config.toml in the folder the terminal starts in or above it (up
+    // to your home folder or the drive's root; a project you `cd` into later
+    // isn't looked at). Nothing is said when `agent_control` is "off". Takes
+    // effect in new terminals.
     "agent_cli_prompt": true,
     // The command "New Agent Task" runs in the new task's terminal, in the
     // git worktree made for the task (see `git.worktree_directory`).

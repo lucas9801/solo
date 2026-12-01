@@ -740,8 +740,13 @@ fn codex_has_own_telemetry(env: &HashMap<String, String>) -> bool {
 /// instructions come before them. So Codex is told directly too.
 ///
 /// A `-c developer_instructions=...` replaces the user's own, so it's left
-/// out when their config (or an administrator's, or a project's in
-/// `working_directory` or above) mentions `developer_instructions` at all.
+/// out when their config, an administrator's, or a project's `.codex` has
+/// `developer_instructions` as a top-level key, or can't be read as TOML.
+///
+/// Projects are looked up from `working_directory`, the folder the terminal
+/// starts in, up to the home folder or the drive's root: a Codex started
+/// after a `cd` into another project there doesn't have that project's
+/// config looked at.
 pub fn integrate_codex_agent_cli(
     instructions: &str,
     working_directory: Option<&Path>,
@@ -759,10 +764,10 @@ pub fn integrate_codex_agent_cli(
                 .map(|dir| dir.join(".codex").join("config.toml")),
         );
     }
-    let user_has_their_own = files.iter().any(|path| {
-        std::fs::read_to_string(path).is_ok_and(|contents| contents.contains("developer_instructions"))
-    });
-    if user_has_their_own {
+    if files
+        .iter()
+        .any(|path| codex_config_has_developer_instructions(path))
+    {
         return;
     }
     let Some(argument) = codex_developer_instructions_override(instructions) else {
@@ -775,6 +780,27 @@ pub fn integrate_codex_agent_cli(
     }
     args.push_str("-c\n");
     args.push_str(&argument);
+}
+
+/// Whether the Codex config file at `path` has `developer_instructions` as a
+/// top-level key. A file that's there but can't be read or parsed counts as
+/// having it: Solo's override would replace whatever Codex makes of it.
+fn codex_config_has_developer_instructions(path: &Path) -> bool {
+    let contents = match std::fs::read_to_string(path) {
+        Ok(contents) => contents,
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return false,
+        Err(error) => {
+            log::warn!("failed to read {}: {error}", path.display());
+            return true;
+        }
+    };
+    match toml::from_str::<toml::Table>(&contents) {
+        Ok(table) => table.contains_key("developer_instructions"),
+        Err(error) => {
+            log::warn!("{} isn't TOML Solo can read: {error}", path.display());
+            true
+        }
+    }
 }
 
 /// The `-c` value that sets Codex's `developer_instructions` to
@@ -2820,15 +2846,17 @@ mod tests {
     }
 
     /// Codex takes `-c developer_instructions` over the user's own, so it's
-    /// not passed when their config has some.
+    /// not passed when their config has some, or can't be read as TOML.
     #[test]
     fn codexs_own_developer_instructions_are_kept() {
-        let cases: [(&str, &str); 5] = [
+        let cases: [(&str, &str); 6] = [
             ("codex-home/config.toml", "developer_instructions = 'mine'\n"),
             (
                 "codex-home/config.toml",
-                "[profiles.work]\nmodel = 'x'\ndeveloper_instructions = 'mine'\n",
+                "model = 'x'\ndeveloper_instructions = \"\"\"\nmine\n\"\"\"\n[profiles.work]\nmodel = 'y'\n",
             ),
+            // Not TOML: what Codex makes of it is unknown.
+            ("codex-home/config.toml", "developer_instructions = mine\n"),
             (
                 "codex-home/managed_config.toml",
                 "developer_instructions = 'the admin s'\n",
@@ -2858,6 +2886,36 @@ mod tests {
             if cfg!(windows) || !file.starts_with("program-data") {
                 assert!(!env.contains_key("SOLO_CODEX_ARGS"), "{file}");
             }
+        }
+    }
+
+    /// Only a top-level `developer_instructions` key is the user's own: the
+    /// words in a comment, a string or another table's key aren't.
+    #[test]
+    fn developer_instructions_elsewhere_in_codexs_config_dont_count() {
+        let contents = [
+            "# developer_instructions = 'not yet'\nmodel = 'x'\n",
+            "notes = 'set developer_instructions later'\n",
+            "[profiles.work]\ndeveloper_instructions = 'a profile'\n",
+            "my_developer_instructions = 'x'\n",
+            "",
+        ];
+        for contents in contents {
+            let dir = tempfile::tempdir().unwrap();
+            let home = dir.path().join("codex-home");
+            let program_data = dir.path().join("program-data");
+            let project = dir.path().join("project");
+            std::fs::create_dir_all(project.join(".codex")).unwrap();
+            std::fs::create_dir_all(&home).unwrap();
+            std::fs::write(home.join("config.toml"), contents).unwrap();
+            std::fs::write(project.join(".codex").join("config.toml"), contents).unwrap();
+            let mut env = codex_env(&home, &program_data, None);
+            integrate_codex_agent_cli(AGENT_CLI, Some(&project), &mut env);
+            assert_eq!(
+                env.get("SOLO_CODEX_ARGS").map(String::as_str),
+                Some(format!("-c\ndeveloper_instructions='{AGENT_CLI}'").as_str()),
+                "{contents}"
+            );
         }
     }
 

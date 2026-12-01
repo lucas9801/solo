@@ -460,9 +460,11 @@ pub struct TerminalSettingsContent {
     pub agent_control: Option<AgentControl>,
     /// Whether Claude Code and Codex in Solo's terminals are told about
     /// `solo-cli agent` (unless `agent_control` is "off"): Solo's IDE tools
-    /// mention it to agents, and Codex also gets it as developer
-    /// instructions, unless its own config has some. Takes effect in new
-    /// terminals.
+    /// mention it to agents (so Claude Code isn't told with `ide_tools`
+    /// off), and Codex also gets it as developer instructions, unless its
+    /// own config, an administrator's or a project's `.codex/config.toml`
+    /// (from the folder the terminal starts in up) has some. Takes effect in
+    /// new terminals.
     ///
     /// Default: true
     pub agent_cli_prompt: Option<bool>,

@@ -409,8 +409,10 @@ an agent waiting in the background; its menu lists the terminals.
   the end of their `PATH`; in Solo Code from the Microsoft Store, to the
   front), not elsewhere. Claude Code and Codex started in Solo's terminals
   are told what it's for, through Solo's IDE tools, and Codex also through
-  its developer instructions unless your Codex config has its own; turn this
-  off with the setting `"terminal": {"agent_cli_prompt": false}`.
+  its developer instructions unless your Codex config (or a project's
+  `.codex/config.toml` in the folder the terminal starts in) has its own.
+  With `ide_tools` off, only Codex is told. Turn this off with the setting
+  `"terminal": {"agent_cli_prompt": false}`.
 - **Enable Remote Control** in a Claude Code terminal's menu types
   `/remote-control` into Claude Code, so you can carry on from the Claude app
   on your phone.
