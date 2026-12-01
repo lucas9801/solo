@@ -560,6 +560,21 @@ impl Project {
                     if settings.shell_integration && settings.ide_tools && !is_via_remote {
                         terminal::ide_tools::integrate(cx.weak_entity().into(), &mut env, cx);
                     }
+                    // SOLO: and what `solo-cli agent` is for, which Codex's
+                    // model wouldn't see in the IDE tools' instructions.
+                    if settings.shell_integration
+                        && !is_via_remote
+                        && let Some(instructions) = terminal::ide_tools::agent_cli_instructions(
+                            settings.agent_cli_prompt,
+                            settings.agent_control,
+                        )
+                    {
+                        terminal::shell_integration::integrate_codex_agent_cli(
+                            instructions,
+                            local_path.as_deref(),
+                            &mut env,
+                        );
+                    }
                     anyhow::Ok(TerminalBuilder::new(
                         local_path.map(|path| path.to_path_buf()),
                         TerminalMode::interactive(),

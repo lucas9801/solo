@@ -458,6 +458,14 @@ pub struct TerminalSettingsContent {
     ///
     /// Default: "full"
     pub agent_control: Option<AgentControl>,
+    /// Whether Claude Code and Codex in Solo's terminals are told about
+    /// `solo-cli agent` (unless `agent_control` is "off"): Solo's IDE tools
+    /// mention it to agents, and Codex also gets it as developer
+    /// instructions, unless its own config has some. Takes effect in new
+    /// terminals.
+    ///
+    /// Default: true
+    pub agent_cli_prompt: Option<bool>,
     /// Where an agent's token and context usage shows: "always", in a thin
     /// bar at the bottom of its terminal and as a context percentage on its
     /// tab, or "tooltip", only in its tab's tooltip.
@@ -480,7 +488,7 @@ crate::fallible_options::flattened_deserialize!(TerminalSettingsContent {
         notify_long_commands_after_seconds, program_notifications, agent_input_notifications,
         agent_stopped_notifications, check_pull_requests, auto_send_pr_feedback, restore_contents,
         agent_commands, claude_code_hooks, claude_code_cite_paths, codex_hooks, codex_edit_hooks, copilot_hooks, opencode_hooks, ide_tools, more_agent_hooks, global_agent_hooks, keep_running_on_quit, follow_working_directory, confirm_close,
-        agent_task_command, agent_control, agent_usage_display,
+        agent_task_command, agent_control, agent_cli_prompt, agent_usage_display,
     },
     defaults: {},
 });

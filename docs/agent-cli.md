@@ -17,9 +17,10 @@ Solo's terminals set:
 
 If `SOLO_CLI` isn't set, you aren't in a Solo terminal; none of this applies.
 
-Run the commands as `"$SOLO_CLI" agent ...` (bash, zsh) or
-`& $env:SOLO_CLI agent ...` (PowerShell). Below they're written `solo-cli
-agent ...`. Every command takes `--json` for output a script can parse.
+`solo-cli`'s folder is on the terminal's `PATH`, so `solo-cli agent ...`
+works as typed. If another `solo-cli` comes first on `PATH`, run
+`"$SOLO_CLI" agent ...` (bash, zsh) or `& $env:SOLO_CLI agent ...`
+(PowerShell). Every command takes `--json` for output a script can parse.
 
 ## Commands
 
@@ -143,5 +144,8 @@ Tell the user where to look:
   `agent_control`: `"full"` (the default), `"read_only"` (no `send` or
   `new-task`) or `"off"`. Solo logs every command, with the terminal it came
   from, in its log (`zed: open log`).
+- With the terminal setting `agent_cli_prompt` (on by default), Claude Code
+  and Codex started in Solo's terminals are told what `solo-cli agent` is
+  for; nothing is said when `agent_control` is `"off"`.
 - Only the user's own processes on the same machine reach Solo.
 - Windows only, for now.

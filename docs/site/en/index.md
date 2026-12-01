@@ -40,7 +40,7 @@ https://github.com/user-attachments/assets/85627f07-1bb5-4f68-8199-c3afbdc9fa3b
 - **Agent board:** a sidebar listing every agent and task, those waiting for you first; a task's pull request shows its checks and new comments, and you're notified when something needs you.
 - **Agent tasks:** each task gets its own git worktree and branch, so agents don't step on each other; merge it, open a pull request or discard it when done. A task can span several repositories in one workspace. [More →](features/parallel.md)
 - **Built-in browser:** local pages open in a tab next to the terminal, with a Preview button when a development server starts; pick elements on the page, comment on them and send the comments to an agent with their selectors, HTML and screenshots. Page errors show as a red count, and a screenshot of the page, marked up, goes to an agent in one click. Agents can open pages, click, type and take screenshots in it while you watch, in tabs they open and tabs you share; websites outside your computer ask first. [More →](features/browser.md)
-- **Agents can drive Solo:** an agent in a Solo terminal can list, wait for and message the others, or start a new task, with `solo-cli agent`.
+- **Agents can drive Solo:** an agent in a Solo terminal can list, wait for and message the others, or start a new task, with `solo-cli agent`. Claude Code and Codex are told about it when they start in a Solo terminal.
 
 ## A good terminal, too
 

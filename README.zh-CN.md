@@ -190,7 +190,7 @@ agent 写的计划和设计文档在预览里打开，选中文字写批注，�
 - 仓库里的 `.solo/worktrees.json` 决定 worktree 放在哪、复制哪些被忽略的文件（比如 `.env`）、启动前后跑什么命令、每个任务分一个端口。
 - + 菜单里可以直接"在新工作树中新建终端"，选开一个空 shell 或任一装了的 agent。
 - **安装 agent…**（+ 菜单、空的终端栏、命令面板）列出 Solo 能接状态的 11 种 agent：装了的显示版本，没装的有"安装"按钮，把安装命令填进新终端的输入框，不自动运行。+ 菜单里列出装了的 agent。
-- **`solo-cli agent`**：终端里的 agent 可以列出别的终端、给它们发消息、等它们做完、读它们的回答，或者新开一个任务（[说明](docs/agent-cli.md)）；`agent_control` 设置限制它能做到什么程度。
+- **`solo-cli agent`**：终端里的 agent 可以列出别的终端、给它们发消息、等它们做完、读它们的回答，或者新开一个任务（[说明](docs/agent-cli.md)）；`agent_control` 设置限制它能做到什么程度。在 Solo 的终端里可以直接打 `solo-cli`，在那里启动的 Claude Code 和 Codex 也会被告知它的用途（设置 `agent_cli_prompt`，默认打开）。
 
 **终端常驻**
 

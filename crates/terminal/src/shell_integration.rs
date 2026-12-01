@@ -77,9 +77,9 @@ pub const INSTANCE_ENV: &str = "SOLO_INSTANCE";
 ///
 /// When Solo is packaged (the Microsoft Store), that's its copy in Solo's
 /// data folder, which still works in the terminal after Solo is updated (see
-/// [`crate::stable_programs`]), and that folder goes first on `PATH`, so
-/// `solo-cli` can be typed: the installer puts Solo's folder on `PATH`, a
-/// package can't.
+/// [`crate::stable_programs`]). Its folder goes on the terminal's `PATH`, so
+/// `solo-cli` can be typed there: neither the installer nor the zip puts
+/// Solo's folder on the user's `PATH`.
 pub fn add_terminal_env(env: &mut HashMap<String, String>) {
     let terminal_id = new_nonce()[..8].to_string();
     // SOLO: where the agent hook keeps the files an agent is about to edit
@@ -101,18 +101,29 @@ pub fn add_terminal_env(env: &mut HashMap<String, String>) {
         release_channel::instance_identifier(paths::instance_data_dir().map(|dir| dir.as_path())),
     );
     if let Some(cli) = crate::stable_programs::program_path("solo-cli") {
-        if util::packaged::is_packaged()
-            && let Some(dir) = cli.parent()
-        {
-            prepend_to_path(env, dir);
+        if let Some(dir) = cli.parent() {
+            add_cli_dir_to_path(env, dir, util::packaged::is_packaged());
         }
         env.insert(CLI_ENV.to_string(), cli.to_string_lossy().into_owned());
     }
 }
 
-/// Puts `dir` first on the `PATH` in `env` (whatever its case, as Windows
-/// spells it `Path`), or on Solo's own `PATH` if `env` has none.
-fn prepend_to_path(env: &mut HashMap<String, String>, dir: &std::path::Path) {
+/// SOLO: Puts the folder `solo-cli` is in on the terminal's `PATH`. A
+/// packaged Solo's folder holds only Solo's own programs, so it goes first.
+/// An installed Solo's folder also has `conpty.dll`, `OpenConsole.exe` and
+/// the like, which mustn't win over the user's own: it goes last, and only
+/// if it isn't on `PATH` already.
+fn add_cli_dir_to_path(env: &mut HashMap<String, String>, dir: &Path, packaged: bool) {
+    if packaged {
+        prepend_to_path(env, dir);
+    } else {
+        append_to_path(env, dir);
+    }
+}
+
+/// The key of `PATH` in `env` (whatever its case, as Windows spells it
+/// `Path`), and its value there or, if `env` has none, Solo's own.
+fn path_entry(env: &HashMap<String, String>) -> (String, String) {
     let key = env
         .keys()
         .find(|key| key.eq_ignore_ascii_case("PATH"))
@@ -123,11 +134,53 @@ fn prepend_to_path(env: &mut HashMap<String, String>, dir: &std::path::Path) {
         .cloned()
         .or_else(|| std::env::var("PATH").ok())
         .unwrap_or_default();
+    (key, current)
+}
+
+/// Puts `dir` first on the `PATH` in `env`, or on Solo's own `PATH` if `env`
+/// has none.
+fn prepend_to_path(env: &mut HashMap<String, String>, dir: &Path) {
+    let (key, current) = path_entry(env);
     let mut dirs = vec![dir.to_path_buf()];
-    dirs.extend(std::env::split_paths(&current).filter(|path| path != dir));
+    dirs.extend(std::env::split_paths(&current).filter(|path| !same_dir(path, dir)));
     if let Ok(joined) = std::env::join_paths(dirs) {
         env.insert(key, joined.to_string_lossy().into_owned());
     }
+}
+
+/// Puts `dir` last on the `PATH` in `env` (or Solo's own `PATH` if `env` has
+/// none), unless it's on it already.
+fn append_to_path(env: &mut HashMap<String, String>, dir: &Path) {
+    let (key, current) = path_entry(env);
+    if std::env::split_paths(&current).any(|path| same_dir(&path, dir)) {
+        return;
+    }
+    // The rest of `PATH` stays as it is, empty entries and all.
+    let separator = if cfg!(windows) { ';' } else { ':' };
+    let Ok(dir) = std::env::join_paths([dir]) else {
+        return;
+    };
+    let mut path = current;
+    if !path.is_empty() && !path.ends_with(separator) {
+        path.push(separator);
+    }
+    path.push_str(&dir.to_string_lossy());
+    env.insert(key, path);
+}
+
+/// Whether two `PATH` entries name the same folder: on Windows whatever their
+/// case and separators, and with or without a separator at the end.
+fn same_dir(entry: &Path, dir: &Path) -> bool {
+    let normalize = |path: &Path| {
+        let text = path.to_string_lossy();
+        let text = if cfg!(windows) {
+            text.replace('/', "\\").to_lowercase()
+        } else {
+            text.into_owned()
+        };
+        text.trim_end_matches(std::path::MAIN_SEPARATOR).to_string()
+    };
+    normalize(entry) == normalize(dir)
 }
 
 /// The environment variable with the path of `solo-agent-hook`, which agents
@@ -674,6 +727,67 @@ fn shorten_codex_log_batches(
 /// left out. Codex reads it from its config, managed config and
 /// requirements files.
 fn codex_has_own_telemetry(env: &HashMap<String, String>) -> bool {
+    agent_sessions::codex_otel::user_configures_telemetry(&codex_config_files(env))
+}
+
+/// SOLO: Gives Codex `instructions` (what [`crate::ide_tools::agent_cli_instructions`]
+/// says) as its `developer_instructions`, through the codex wrapper's
+/// `SOLO_CODEX_ARGS`.
+///
+/// Codex hands an MCP server's instructions to its model only as the
+/// description of the server's tools: with a model that searches for tools,
+/// only the first 250 characters show up front, and the IDE tools' own
+/// instructions come before them. So Codex is told directly too.
+///
+/// A `-c developer_instructions=...` replaces the user's own, so it's left
+/// out when their config (or an administrator's, or a project's in
+/// `working_directory` or above) mentions `developer_instructions` at all.
+pub fn integrate_codex_agent_cli(
+    instructions: &str,
+    working_directory: Option<&Path>,
+    env: &mut HashMap<String, String>,
+) {
+    let mut files = codex_config_files(env);
+    if let Some(directory) = working_directory {
+        // The home folder's `.codex` is the user's own, read above (or not,
+        // if `CODEX_HOME` is elsewhere).
+        let home = util::paths::home_dir();
+        files.extend(
+            directory
+                .ancestors()
+                .take_while(|dir| !same_dir(dir, home))
+                .map(|dir| dir.join(".codex").join("config.toml")),
+        );
+    }
+    let user_has_their_own = files.iter().any(|path| {
+        std::fs::read_to_string(path).is_ok_and(|contents| contents.contains("developer_instructions"))
+    });
+    if user_has_their_own {
+        return;
+    }
+    let Some(argument) = codex_developer_instructions_override(instructions) else {
+        log::warn!("Codex can't be given the solo-cli instructions as a TOML literal string");
+        return;
+    };
+    let args = env.entry("SOLO_CODEX_ARGS".to_string()).or_default();
+    if !args.is_empty() {
+        args.push('\n');
+    }
+    args.push_str("-c\n");
+    args.push_str(&argument);
+}
+
+/// The `-c` value that sets Codex's `developer_instructions` to
+/// `instructions`, as a TOML literal string (see [`codex_hook_args`] for
+/// why); `None` if one can't hold it.
+fn codex_developer_instructions_override(instructions: &str) -> Option<String> {
+    (!instructions.is_empty() && !instructions.contains(['\'', '\n', '\r']))
+        .then(|| format!("developer_instructions='{instructions}'"))
+}
+
+/// The config files Codex reads its settings from: the user's, and an
+/// administrator's managed config and requirements.
+fn codex_config_files(env: &HashMap<String, String>) -> Vec<PathBuf> {
     let var = |name: &str| {
         env.get(name)
             .cloned()
@@ -698,7 +812,7 @@ fn codex_has_own_telemetry(env: &HashMap<String, String>) -> bool {
         files.push(PathBuf::from("/etc/codex/requirements.toml"));
         files.push(PathBuf::from("/etc/codex/managed_config.toml"));
     }
-    agent_sessions::codex_otel::user_configures_telemetry(&files)
+    files
 }
 
 /// SOLO: Lets GitHub Copilot CLI started from the integrated shell report
@@ -2586,6 +2700,228 @@ mod tests {
         let mut env = HashMap::default();
         prepend_to_path(&mut env, dir);
         assert!(env["PATH"].starts_with(dir_str));
+    }
+
+    /// `solo-cli` can be typed in an installed Solo's terminals: its folder
+    /// goes last, so its `conpty.dll` and `OpenConsole.exe` don't win over
+    /// others, and only once. A packaged Solo's goes first, as before.
+    #[test]
+    fn puts_solo_clis_folder_on_path() {
+        let (dir, first, second, separator) = if cfg!(windows) {
+            (r"C:\Program Files\Solo", r"C:\Windows", r"C:\Tools", ";")
+        } else {
+            ("/opt/solo", "/usr/bin", "/bin", ":")
+        };
+        let path = [first, second].join(separator);
+        let with_path = |key: &str, value: &str| -> HashMap<String, String> {
+            [(key.to_string(), value.to_string())].into_iter().collect()
+        };
+
+        // Installed (the installer, the zip): last.
+        let mut env = with_path("Path", &path);
+        add_cli_dir_to_path(&mut env, Path::new(dir), false);
+        assert_eq!(env.len(), 1);
+        assert_eq!(env["Path"], [first, second, dir].join(separator));
+        // A new terminal of a Solo started from a Solo terminal: not twice.
+        add_cli_dir_to_path(&mut env, Path::new(dir), false);
+        assert_eq!(env["Path"], [first, second, dir].join(separator));
+
+        // Already on PATH, anywhere: left as it is.
+        let on_path = [first, dir, second].join(separator);
+        let mut env = with_path("PATH", &on_path);
+        add_cli_dir_to_path(&mut env, Path::new(dir), false);
+        assert_eq!(env["PATH"], on_path);
+        if cfg!(windows) {
+            for spelling in [r"c:\program files\solo\", "C:/Program Files/Solo"] {
+                let on_path = [first, spelling, second].join(separator);
+                let mut env = with_path("PATH", &on_path);
+                add_cli_dir_to_path(&mut env, Path::new(dir), false);
+                assert_eq!(env["PATH"], on_path, "{spelling}");
+            }
+        }
+
+        // The rest of PATH stays as it is, even with a separator at the end.
+        let trailing = format!("{first}{separator}");
+        let mut env = with_path("PATH", &trailing);
+        add_cli_dir_to_path(&mut env, Path::new(dir), false);
+        assert_eq!(env["PATH"], format!("{first}{separator}{dir}"));
+        let mut env = with_path("PATH", "");
+        add_cli_dir_to_path(&mut env, Path::new(dir), false);
+        assert_eq!(env["PATH"], dir);
+
+        // Without PATH in the terminal's environment: Solo's own, then it.
+        let mut env = HashMap::default();
+        add_cli_dir_to_path(&mut env, Path::new(dir), false);
+        assert!(env["PATH"].ends_with(dir), "{}", env["PATH"]);
+
+        // Packaged (the Microsoft Store): first, and moved there if it was
+        // on PATH already.
+        let mut env = with_path("Path", &[first, dir, second].join(separator));
+        add_cli_dir_to_path(&mut env, Path::new(dir), true);
+        assert_eq!(env["Path"], [dir, first, second].join(separator));
+    }
+
+    /// A fake `CODEX_HOME` and `ProgramData`, so the user's own Codex config
+    /// isn't read.
+    fn codex_env(home: &Path, program_data: &Path, args: Option<&str>) -> HashMap<String, String> {
+        let mut env: HashMap<String, String> = [
+            ("CODEX_HOME".to_string(), home.to_string_lossy().into_owned()),
+            (
+                "ProgramData".to_string(),
+                program_data.to_string_lossy().into_owned(),
+            ),
+        ]
+        .into_iter()
+        .collect();
+        if let Some(args) = args {
+            env.insert("SOLO_CODEX_ARGS".to_string(), args.to_string());
+        }
+        env
+    }
+
+    const AGENT_CLI: &str = "You are in a terminal of Solo. With solo-cli agent you can list the agents in the other Solo terminals, send them prompts, wait for them and read their answers. Run solo-cli agent help first to see how.";
+
+    #[test]
+    fn codex_is_told_about_solo_cli_as_developer_instructions() {
+        let dir = tempfile::tempdir().unwrap();
+        let home = dir.path().join("codex-home");
+        let program_data = dir.path().join("program-data");
+        let project = dir.path().join("project").join("sub");
+        std::fs::create_dir_all(&home).unwrap();
+        std::fs::create_dir_all(&project).unwrap();
+        // A config of the user's that has nothing to do with it.
+        std::fs::write(home.join("config.toml"), "model = 'gpt-5.5'\n").unwrap();
+
+        // After the hooks and the IDE tools.
+        let mut env = codex_env(&home, &program_data, Some("-c\nhooks=x"));
+        integrate_codex_agent_cli(AGENT_CLI, Some(&project), &mut env);
+        let args: Vec<&str> = env["SOLO_CODEX_ARGS"].split('\n').collect();
+        assert_eq!(args.len(), 4, "{args:?}");
+        assert_eq!(&args[..2], ["-c", "hooks=x"]);
+        assert_eq!(args[2], "-c");
+        let (key, value) = args[3].split_once('=').unwrap();
+        assert_eq!(key, "developer_instructions");
+        // The value is TOML Codex can read, and it's the whole sentence.
+        let value: toml::Value = toml::from_str(&format!("v = {value}")).unwrap();
+        assert_eq!(value["v"].as_str(), Some(AGENT_CLI));
+
+        // Alone, when nothing else was added for Codex.
+        let mut env = codex_env(&home, &program_data, None);
+        integrate_codex_agent_cli(AGENT_CLI, None, &mut env);
+        assert_eq!(
+            env["SOLO_CODEX_ARGS"],
+            format!("-c\ndeveloper_instructions='{AGENT_CLI}'")
+        );
+
+        // Text TOML can't hold as a literal string isn't passed.
+        let mut env = codex_env(&home, &program_data, Some("-c\nhooks=x"));
+        integrate_codex_agent_cli("Don't", None, &mut env);
+        assert_eq!(env["SOLO_CODEX_ARGS"], "-c\nhooks=x");
+    }
+
+    /// Codex takes `-c developer_instructions` over the user's own, so it's
+    /// not passed when their config has some.
+    #[test]
+    fn codexs_own_developer_instructions_are_kept() {
+        let cases: [(&str, &str); 5] = [
+            ("codex-home/config.toml", "developer_instructions = 'mine'\n"),
+            (
+                "codex-home/config.toml",
+                "[profiles.work]\nmodel = 'x'\ndeveloper_instructions = 'mine'\n",
+            ),
+            (
+                "codex-home/managed_config.toml",
+                "developer_instructions = 'the admin s'\n",
+            ),
+            (
+                "program-data/OpenAI/Codex/managed_config.toml",
+                "developer_instructions = 'the admin s'\n",
+            ),
+            ("project/.codex/config.toml", "developer_instructions = 'ours'\n"),
+        ];
+        for (file, contents) in cases {
+            let dir = tempfile::tempdir().unwrap();
+            let home = dir.path().join("codex-home");
+            let program_data = dir.path().join("program-data");
+            let project = dir.path().join("project").join("sub");
+            std::fs::create_dir_all(&project).unwrap();
+            let path = dir.path().join(file);
+            std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+            std::fs::write(&path, contents).unwrap();
+            let mut env = codex_env(&home, &program_data, Some("-c\nhooks=x"));
+            integrate_codex_agent_cli(AGENT_CLI, Some(&project), &mut env);
+            if cfg!(windows) || !file.starts_with("program-data") {
+                assert_eq!(env["SOLO_CODEX_ARGS"], "-c\nhooks=x", "{file}");
+            }
+            let mut env = codex_env(&home, &program_data, None);
+            integrate_codex_agent_cli(AGENT_CLI, Some(&project), &mut env);
+            if cfg!(windows) || !file.starts_with("program-data") {
+                assert!(!env.contains_key("SOLO_CODEX_ARGS"), "{file}");
+            }
+        }
+    }
+
+    /// The PowerShell `codex` wrapper passes the instructions, spaces and
+    /// all, as one argument after `-c`.
+    #[cfg(windows)]
+    #[test]
+    #[allow(
+        clippy::disallowed_methods,
+        reason = "a test waiting for a short shell script"
+    )]
+    fn powershell_codex_wrapper_passes_the_instructions_as_one_argument() {
+        let dir = tempfile::tempdir().unwrap();
+        let bin = dir.path().join("bin");
+        std::fs::create_dir_all(&bin).unwrap();
+        std::fs::write(
+            bin.join("codex.ps1"),
+            "foreach ($a in $args) { Write-Output (\"ARG: \" + $a) }\n",
+        )
+        .unwrap();
+        let script = dir.path().join("integration.ps1");
+        std::fs::write(&script, POWERSHELL_SCRIPT).unwrap();
+        let home = dir.path().join("codex-home");
+        let mut env = codex_env(&home, &dir.path().join("program-data"), None);
+        integrate_codex_agent_cli(AGENT_CLI, None, &mut env);
+        let path = format!(
+            "{};{}",
+            bin.display(),
+            std::env::var("PATH").unwrap_or_default()
+        );
+        let Ok(output) = std::process::Command::new("powershell.exe")
+            .args([
+                "-NoProfile",
+                "-NonInteractive",
+                "-ExecutionPolicy",
+                "Bypass",
+            ])
+            .arg("-Command")
+            .arg(format!(
+                ". ([scriptblock]::Create([IO.File]::ReadAllText('{}'))); codex exec hi",
+                script.display()
+            ))
+            .envs(env.iter())
+            .env("PATH", path)
+            .output()
+        else {
+            return;
+        };
+        let stdout = String::from_utf8_lossy(&output.stdout);
+        let args: Vec<&str> = stdout
+            .lines()
+            // The integration's escape sequences can come first on a line.
+            .filter_map(|line| Some(line.split_once("ARG: ")?.1))
+            .collect();
+        assert_eq!(
+            args,
+            [
+                "-c",
+                &format!("developer_instructions='{AGENT_CLI}'"),
+                "exec",
+                "hi"
+            ],
+            "{stdout}"
+        );
     }
 
     #[test]

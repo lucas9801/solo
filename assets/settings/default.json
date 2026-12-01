@@ -2462,6 +2462,15 @@
     // start agent tasks; "read_only" all but sending prompts and starting
     // tasks; "off" nothing.
     "agent_control": "full",
+    // Tell Claude Code and Codex in Solo's terminals that `solo-cli agent`
+    // can list the agents in the other terminals, send them prompts (not
+    // with "agent_control": "read_only"), wait for them and read their
+    // answers. Solo's IDE tools (`ide_tools`) say so to agents when they
+    // connect; Codex also gets it as developer instructions, unless its own
+    // config (config.toml or an administrator's) has `developer_instructions`.
+    // Nothing is said when `agent_control` is "off". Takes effect in new
+    // terminals.
+    "agent_cli_prompt": true,
     // The command "New Agent Task" runs in the new task's terminal, in the
     // git worktree made for the task (see `git.worktree_directory`).
     "agent_task_command": "claude",

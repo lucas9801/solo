@@ -405,8 +405,12 @@ an agent waiting in the background; its menu lists the terminals.
 - An agent can drive the other terminals with `solo-cli agent` (list them,
   send to one, wait for it, read its answer, start a new task); see
   [agent-cli.md](../agent-cli.md). The `agent_control` setting limits this.
-  In Solo Code from the Microsoft Store, `solo-cli` works only in Solo's
-  terminals.
+  `solo-cli` can be typed as is in Solo's terminals (its folder is added to
+  the end of their `PATH`; in Solo Code from the Microsoft Store, to the
+  front), not elsewhere. Claude Code and Codex started in Solo's terminals
+  are told what it's for, through Solo's IDE tools, and Codex also through
+  its developer instructions unless your Codex config has its own; turn this
+  off with the setting `"terminal": {"agent_cli_prompt": false}`.
 - **Enable Remote Control** in a Claude Code terminal's menu types
   `/remote-control` into Claude Code, so you can carry on from the Claude app
   on your phone.
