@@ -169,7 +169,11 @@ mod tests {
         // "Remove" beside one website: the project's others stay, and so do
         // other projects'.
         cx.update(|cx| {
-            remove_allowed_site("C:\\work\\app".to_string(), Some("example.com".to_string()), cx)
+            remove_allowed_site(
+                "C:\\work\\app".to_string(),
+                Some("example.com".to_string()),
+                cx,
+            )
         });
         cx.run_until_parked();
         cx.update(|cx| {
@@ -187,7 +191,11 @@ mod tests {
 
         // The project's last website: the project goes from the list.
         cx.update(|cx| {
-            remove_allowed_site("C:\\work\\shop".to_string(), Some("stripe.com".to_string()), cx)
+            remove_allowed_site(
+                "C:\\work\\shop".to_string(),
+                Some("stripe.com".to_string()),
+                cx,
+            )
         });
         cx.run_until_parked();
         cx.update(|cx| {

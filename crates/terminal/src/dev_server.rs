@@ -509,6 +509,14 @@ impl Terminal {
         cx.notify();
     }
 
+    /// As if the shell reported that `command` started in this terminal and
+    /// still runs.
+    #[cfg(any(test, feature = "test-support"))]
+    pub fn start_command_for_test(&mut self, command: &str, cx: &mut Context<Self>) {
+        self.shell_integration.start_command_for_test(command);
+        cx.notify();
+    }
+
     /// Whether the page of `server` may be opened by itself: not for a
     /// terminal connected again to a host an earlier Solo left running (its
     /// screen is replayed, and the server may be one the user already has

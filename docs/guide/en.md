@@ -555,8 +555,10 @@ Browser** turns this off (it's on by default).
   load is cancelled until you answer). What you type in the address bar is
   never stopped.
 - **Tools:** `browser_open`, `browser_tabs` (also lists the dev servers
-  running in the project's terminals, with the terminal's id and title, so
-  the agent doesn't look for the port in the output), `browser_read` (the page as text
+  running in the project's terminals, with the terminal's id and the command
+  running in it, or else its title, which isn't always the title `solo-cli
+  agent ls` shows; the agent doesn't look for the port in the output),
+  `browser_read` (the page as text
   with `[ref=e3]` references), `browser_click`, `browser_type`,
   `browser_press_key`, `browser_wait` (a text, or the network idle),
   `browser_screenshot` (a PNG in `%LOCALAPPDATA%\Solo\browser\agent-screenshots`,

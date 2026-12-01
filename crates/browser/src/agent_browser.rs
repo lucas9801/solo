@@ -1728,7 +1728,8 @@ async fn tabs(request: &Request, cx: &mut AsyncApp) -> Result<String, String> {
 }
 
 /// The development servers running in the project's terminals, with the
-/// terminal's id as `solo-cli agent ls` shows it, or `None` without any.
+/// terminal's id as `solo-cli agent ls` shows it and what [`terminal_title`]
+/// gives, or `None` without any.
 fn describe_dev_servers(project: &Entity<Project>, cx: &App) -> Option<String> {
     let lines: Vec<String> = project
         .read(cx)
@@ -1757,18 +1758,28 @@ fn describe_dev_servers(project: &Entity<Project>, cx: &App) -> Option<String> {
     ))
 }
 
-/// The command running in the terminal, or its title.
+/// The command running in the terminal, or else the terminal's title (not
+/// always the title `solo-cli agent ls` shows), on one line: a command pasted
+/// over several lines, or a title a program set, would otherwise break the
+/// listing into lines that look like more servers.
 fn terminal_title(terminal: &terminal::Terminal) -> String {
-    terminal
+    let title = terminal
         .shell_integration()
         .blocks()
         .last()
         .filter(|block| block.is_running())
-        .and_then(|block| block.command.as_deref())
-        .map(str::trim)
-        .filter(|command| !command.is_empty())
-        .map(str::to_string)
-        .unwrap_or_else(|| terminal.title(false))
+        .and_then(|block| block.command.clone())
+        .filter(|command| !command.trim().is_empty())
+        .unwrap_or_else(|| terminal.title(false));
+    one_line(&title)
+}
+
+/// `text` with its line breaks and other control characters as single spaces.
+fn one_line(text: &str) -> String {
+    text.split(|character: char| character.is_control() || character.is_whitespace())
+        .filter(|word| !word.is_empty())
+        .collect::<Vec<_>>()
+        .join(" ")
 }
 
 #[derive(Debug, Deserialize)]
@@ -2426,7 +2437,7 @@ pub fn definitions() -> Vec<Value> {
         tool(
             "browser_tabs",
             "List the tabs you can use",
-            "Lists the tabs you can use: the ones you opened and the ones the user shared with you, as `tab N: title address (opened by you / shared by the user)`. Other tabs of the browser aren't visible to you. Also lists the dev servers running in this project's terminals: address, terminal id and title. Takes no arguments.",
+            "Lists the tabs you can use: the ones you opened and the ones the user shared with you, as `tab N: title address (opened by you / shared by the user)`. Other tabs of the browser aren't visible to you. Also lists the dev servers running in this project's terminals: address, terminal id (as in `solo-cli agent ls`) and the command running in the terminal, or else its title (not always the title `solo-cli agent ls` shows). Takes no arguments.",
             json!({}),
             &[],
             false,
@@ -3841,7 +3852,9 @@ mod tests {
             cx.new(|cx| builder.subscribe(cx))
         });
         set_dev_servers(&terminal, terminal_id, title, ports, cx);
-        project.update(cx, |project, _| project.add_local_terminal_for_test(&terminal));
+        project.update(cx, |project, _| {
+            project.add_local_terminal_for_test(&terminal)
+        });
         terminal
     }
 
@@ -3876,18 +3889,30 @@ mod tests {
         let agent = request(&setup, "claude");
 
         // Nothing at all: the answer is the one it always was.
-        let listing = call_tool(&agent, "browser_tabs", json!({}), cx).await.unwrap();
+        let listing = call_tool(&agent, "browser_tabs", json!({}), cx)
+            .await
+            .unwrap();
         assert_eq!(listing, NO_TABS);
 
         // A server in another project's terminal isn't this project's.
-        let other_terminal =
-            add_dev_server_terminal(&setup.other_project, "b2c3d4e5", "node server.js", &[3000], cx);
-        let listing = call_tool(&agent, "browser_tabs", json!({}), cx).await.unwrap();
+        let other_terminal = add_dev_server_terminal(
+            &setup.other_project,
+            "b2c3d4e5",
+            "node server.js",
+            &[3000],
+            cx,
+        );
+        let listing = call_tool(&agent, "browser_tabs", json!({}), cx)
+            .await
+            .unwrap();
         assert_eq!(listing, NO_TABS);
 
         // No tabs, but a server: it's listed, with how to open it.
-        let terminal = add_dev_server_terminal(&setup.project, "a1b2c3d4", "npm run dev", &[5173], cx);
-        let listing = call_tool(&agent, "browser_tabs", json!({}), cx).await.unwrap();
+        let terminal =
+            add_dev_server_terminal(&setup.project, "a1b2c3d4", "npm run dev", &[5173], cx);
+        let listing = call_tool(&agent, "browser_tabs", json!({}), cx)
+            .await
+            .unwrap();
         assert_eq!(
             listing,
             format!(
@@ -3897,9 +3922,14 @@ mod tests {
 
         // Tabs and a server: the servers come after the tabs.
         let (shared, _) = add_tab(&setup.workspace, Access::Shared, cx);
-        let listing = call_tool(&agent, "browser_tabs", json!({}), cx).await.unwrap();
+        let listing = call_tool(&agent, "browser_tabs", json!({}), cx)
+            .await
+            .unwrap();
         let tab_line = format!("tab {}:", tab_id(&shared));
-        assert!(listing.starts_with(&format!("Your tabs:\n{tab_line}")), "{listing}");
+        assert!(
+            listing.starts_with(&format!("Your tabs:\n{tab_line}")),
+            "{listing}"
+        );
         assert!(
             listing.ends_with(&format!(
                 "\n\n{SERVERS_HEADING}\n- http://localhost:5173/ (terminal a1b2c3d4: npm run dev){DATA_NOTE}"
@@ -3910,14 +3940,21 @@ mod tests {
 
         // Tabs and no server: just the tabs.
         set_dev_servers(&terminal, "a1b2c3d4", "npm run dev", &[], cx);
-        let listing = call_tool(&agent, "browser_tabs", json!({}), cx).await.unwrap();
-        assert!(listing.starts_with(&format!("Your tabs:\n{tab_line}")), "{listing}");
+        let listing = call_tool(&agent, "browser_tabs", json!({}), cx)
+            .await
+            .unwrap();
+        assert!(
+            listing.starts_with(&format!("Your tabs:\n{tab_line}")),
+            "{listing}"
+        );
         assert!(!listing.contains(SERVERS_HEADING), "{listing}");
         assert!(listing.ends_with(DATA_NOTE), "{listing}");
 
         // The other project's agent sees its own server, not this one's tab.
         let other = request_for(&setup.other_project, "codex");
-        let listing = call_tool(&other, "browser_tabs", json!({}), cx).await.unwrap();
+        let listing = call_tool(&other, "browser_tabs", json!({}), cx)
+            .await
+            .unwrap();
         assert_eq!(
             listing,
             format!(
@@ -3931,9 +3968,18 @@ mod tests {
     async fn test_browser_tabs_lists_every_server_of_every_terminal(cx: &mut TestAppContext) {
         let (setup, cx) = setup(cx).await;
         let agent = request(&setup, "codex");
-        let _web = add_dev_server_terminal(&setup.project, "a1b2c3d4", "npm run dev", &[5173, 5174], cx);
-        let api = add_dev_server_terminal(&setup.project, "c3d4e5f6", "python -m http.server", &[8000], cx);
-        let listing = call_tool(&agent, "browser_tabs", json!({}), cx).await.unwrap();
+        let _web =
+            add_dev_server_terminal(&setup.project, "a1b2c3d4", "npm run dev", &[5173, 5174], cx);
+        let api = add_dev_server_terminal(
+            &setup.project,
+            "c3d4e5f6",
+            "python -m http.server",
+            &[8000],
+            cx,
+        );
+        let listing = call_tool(&agent, "browser_tabs", json!({}), cx)
+            .await
+            .unwrap();
         assert_eq!(
             listing,
             format!(
@@ -3947,9 +3993,65 @@ mod tests {
         // A closed terminal's servers are gone with it.
         drop(api);
         cx.run_until_parked();
-        let listing = call_tool(&agent, "browser_tabs", json!({}), cx).await.unwrap();
+        let listing = call_tool(&agent, "browser_tabs", json!({}), cx)
+            .await
+            .unwrap();
         assert!(!listing.contains("8000"), "{listing}");
         assert!(listing.contains("localhost:5174"), "{listing}");
+    }
+
+    #[gpui::test]
+    async fn test_browser_tabs_keeps_each_server_on_one_line(cx: &mut TestAppContext) {
+        let (setup, cx) = setup(cx).await;
+        let agent = request(&setup, "claude");
+        let line = |title: &str| format!("\n- http://localhost:5173/ (terminal a1b2c3d4: {title})");
+
+        // The command running in the terminal names it, also when it was
+        // pasted over several lines.
+        let terminal = add_dev_server_terminal(&setup.project, "a1b2c3d4", "pwsh", &[5173], cx);
+        terminal.update(cx, |terminal, cx| {
+            terminal.start_command_for_test("npm run dev `\r\n  -- --port 5173\r\n", cx)
+        });
+        let listing = call_tool(&agent, "browser_tabs", json!({}), cx)
+            .await
+            .unwrap();
+        assert!(
+            listing.contains(&line("npm run dev ` -- --port 5173")),
+            "{listing}"
+        );
+        assert_eq!(
+            listing
+                .lines()
+                .filter(|line| line.starts_with("- "))
+                .count(),
+            1,
+            "{listing}"
+        );
+
+        // Without a command, the terminal's title, whatever a program put in it.
+        set_dev_servers(
+            &terminal,
+            "a1b2c3d4",
+            "vite\n\x1b]0;evil\x07 dev\t",
+            &[5173],
+            cx,
+        );
+        let listing = call_tool(&agent, "browser_tabs", json!({}), cx)
+            .await
+            .unwrap();
+        assert!(listing.contains(&line("vite ]0;evil dev")), "{listing}");
+        assert!(
+            !listing.contains('\x1b') && !listing.contains('\x07'),
+            "{listing}"
+        );
+        assert_eq!(
+            listing
+                .lines()
+                .filter(|line| line.starts_with("- "))
+                .count(),
+            1,
+            "{listing}"
+        );
     }
 
     #[gpui::test]
