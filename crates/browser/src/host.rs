@@ -86,6 +86,9 @@ pub trait PageControl {
     /// The address of a download the page cancelled after
     /// [`Host::refuse_downloads`].
     fn refused_download(&self) -> Option<String>;
+    /// Whether the page can cancel downloads (the web view's runtime has
+    /// the event, and listening to it worked).
+    fn refuses_downloads(&self) -> bool;
     /// The fake page's navigation never finishes.
     #[cfg(test)]
     fn stalls(&self) -> bool {
@@ -104,6 +107,10 @@ impl PageControl for Host {
 
     fn refused_download(&self) -> Option<String> {
         Host::refused_download(self)
+    }
+
+    fn refuses_downloads(&self) -> bool {
+        Host::can_refuse_downloads(self)
     }
 }
 
@@ -296,5 +303,15 @@ impl Host {
         }
         #[cfg(not(target_os = "windows"))]
         None
+    }
+
+    /// Whether [`Self::refuse_downloads`] works for this page.
+    pub fn can_refuse_downloads(&self) -> bool {
+        #[cfg(target_os = "windows")]
+        {
+            self.inner.can_refuse_downloads()
+        }
+        #[cfg(not(target_os = "windows"))]
+        false
     }
 }

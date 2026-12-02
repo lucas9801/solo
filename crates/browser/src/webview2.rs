@@ -487,6 +487,9 @@ struct Inner {
     refuse_downloads: Rc<std::cell::Cell<bool>>,
     /// The address of the last download cancelled for that.
     refused_download: Rc<RefCell<Option<String>>>,
+    /// The download event is listened to: without it (an old runtime, or
+    /// listening failed) downloads can't be cancelled.
+    downloads_watched: bool,
 }
 
 pub struct WebViewHost {
@@ -797,6 +800,11 @@ impl WebViewHost {
     /// The address of the download last cancelled by [`Self::refuse_downloads`].
     pub fn refused_download(&self) -> Option<String> {
         self.inner.borrow().refused_download.borrow().clone()
+    }
+
+    /// Whether a download can be cancelled in this page.
+    pub fn can_refuse_downloads(&self) -> bool {
+        self.inner.borrow().downloads_watched
     }
 
     /// Moves the web view to `placement`, or hides it when `None`.
@@ -1217,14 +1225,17 @@ fn setup_controller(
             &mut token,
         )?;
 
-        // Needs a newer runtime: without it downloads go on as before, which
-        // only a page that refuses downloads minds.
+        // Needs a newer runtime: without it downloads go on as before, and
+        // a page that has to refuse them says it can't
+        // (`can_refuse_downloads`). Not being able to listen is no reason
+        // for the tab to fail.
+        let mut downloads_watched = false;
         if let Ok(webview4) = webview.cast::<ICoreWebView2_4>() {
             let (refuse, refused) = {
                 let inner = inner.borrow();
                 (inner.refuse_downloads.clone(), inner.refused_download.clone())
             };
-            webview4.add_DownloadStarting(
+            match webview4.add_DownloadStarting(
                 &DownloadStartingEventHandler::create(Box::new(move |_, args| {
                     let Some(args) = args else {
                         return Ok(());
@@ -1248,8 +1259,12 @@ fn setup_controller(
                     Ok(())
                 })),
                 &mut token,
-            )?;
+            ) {
+                Ok(()) => downloads_watched = true,
+                Err(error) => log::warn!("WebView2 download event: {error}"),
+            }
         }
+        inner.borrow_mut().downloads_watched = downloads_watched;
 
         let tx = events.clone();
         controller.add_GotFocus(

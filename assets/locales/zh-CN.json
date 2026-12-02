@@ -5952,7 +5952,7 @@
   "Agents Can Use the Browser": "agent 使用浏览器",
   "Claude Code and Codex in Solo's terminals can open pages in Solo's browser, read them, click, type and take screenshots, in tabs they open (with their own browsing data) and tabs you share with them. Needs no Node.js.": "Solo 终端里的 Claude Code、Codex 能在 Solo 浏览器里打开网页、读取、点击、输入、截图：在它们自己开的标签（用单独的浏览数据）和你共享给它们的标签里。不需要 Node.js。",
   "Websites Agents Open": "agent 打开外部网站",
-  "Whether an agent asks before it opens a website outside this computer. localhost and local files never ask.": "agent 打开本机以外的网站前是否先问你。localhost 和本地文件不用问。",
+  "Whether an agent asks before it opens a website outside this computer in a tab (browser_open). localhost and local files never ask, and reading a page with web_read never asks.": "agent 在标签里打开（browser_open）本机以外的网站前是否先问你。localhost 和本地文件不用问；用 web_read 读网页从来不问。",
   "Ask for each site": "每个网站先问",
   "Allow all": "都允许",
   "Always Allowed Websites": "总是允许的网站",

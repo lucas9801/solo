@@ -2194,6 +2194,7 @@ name = "browser"
 version = "0.1.0"
 dependencies = [
  "anyhow",
+ "async-lock",
  "base64",
  "chrono",
  "db",

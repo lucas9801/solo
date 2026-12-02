@@ -1417,7 +1417,8 @@ pub struct BrowserSettingsContent {
     /// Default: true
     pub agent_browser: Option<bool>,
     /// Whether an agent asks before it opens a website outside this
-    /// computer (localhost and local files never ask).
+    /// computer in a tab (browser_open). localhost and local files never
+    /// ask, and reading a page with web_read never asks.
     ///
     /// Default: "ask"
     pub agent_external_sites: Option<BrowserAgentExternalSites>,

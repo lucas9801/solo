@@ -562,14 +562,17 @@ Browser** turns this off (it's on by default).
   closes the page. No tab shows up in the editor area or in `browser_tabs`;
   no website is asked about, and none is added to the always allowed ones.
   Files that aren't web pages (PDFs, downloads) are neither read nor
-  downloaded. Three pages are read at once at most; more wait their turn.
-  Codex runs `web_read` and the browser tools that only look
+  downloaded. Three pages are read at once at most; more wait their turn,
+  and a call gives up after 100 seconds, waiting included. Codex 0.117 and
+  later run `web_read` and the browser tools that only look
   (`browser_tabs`, `browser_read`, `browser_wait`, `browser_screenshot`,
-  `browser_console`, `browser_network`) without asking; `browser_open`,
-  `browser_click` and the others are left to Codex's own settings.
+  `browser_console`, `browser_network`) without asking; older versions
+  ignore that setting and still ask. `browser_open`, `browser_click` and the
+  others are left to Codex's own settings.
 - **Websites outside this computer** ask first. localhost, 127.0.0.1, [::1],
-  `*.localhost` and local HTML files open without asking; for any other site
-  `browser_open` opens a tab for, a card asks once **Deny**, **Allow Once** or **Always Allow This Site**. "Always"
+  `*.localhost` and local HTML files open without asking. When
+  `browser_open` opens any other site, a card asks once: **Deny**, **Allow
+  Once** or **Always Allow This Site**. "Always"
   is kept for the project, in `browser.agent_allowed_sites` (Settings >
   Browser > **Always Allowed Websites** lists them by project, with
   **Remove** beside each and **Remove All**). Settings > Browser > **Websites

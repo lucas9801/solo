@@ -36,8 +36,9 @@ pub const CLAUDE_MCP_CONFIG_ENV: &str = "SOLO_CLAUDE_MCP_CONFIG";
 const CODEX_TOOL_TIMEOUT_SECS: u32 = 120;
 /// The browser tools that only look at pages (`readOnlyHint`, the `browser`
 /// crate's `READ_ONLY_TOOLS`): Codex runs them without asking. The ones that
-/// act on pages are left to Codex's own approval settings. Codex versions
-/// without per-tool settings ignore the key.
+/// act on pages are left to Codex's own approval settings. Per-tool settings
+/// (`tools.<name>.approval_mode`) came in Codex 0.117: older versions ignore
+/// the key (their config isn't strict about unknown keys) and still ask.
 pub const CODEX_APPROVED_TOOLS: &[&str] = &[
     "browser_tabs",
     "browser_read",
