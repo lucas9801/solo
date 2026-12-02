@@ -83,6 +83,14 @@ pub trait PageControl {
     fn call_devtools(&self, method: &str, params_json: &str, callback: Callback);
     #[cfg_attr(not(test), allow(dead_code, reason = "only the tests' fake page is told"))]
     fn navigate(&self, url: &str);
+    /// The address of a download the page cancelled after
+    /// [`Host::refuse_downloads`].
+    fn refused_download(&self) -> Option<String>;
+    /// The fake page's navigation never finishes.
+    #[cfg(test)]
+    fn stalls(&self) -> bool {
+        false
+    }
 }
 
 impl PageControl for Host {
@@ -92,6 +100,10 @@ impl PageControl for Host {
 
     fn navigate(&self, url: &str) {
         Host::navigate(self, url);
+    }
+
+    fn refused_download(&self) -> Option<String> {
+        Host::refused_download(self)
     }
 }
 
@@ -269,5 +281,20 @@ impl Host {
     pub fn release_focus(&self) {
         #[cfg(target_os = "windows")]
         self.inner.release_focus();
+    }
+
+    /// Cancels the downloads the page starts from now on, instead of saving them.
+    pub fn refuse_downloads(&self) {
+        #[cfg(target_os = "windows")]
+        self.inner.refuse_downloads();
+    }
+
+    pub fn refused_download(&self) -> Option<String> {
+        #[cfg(target_os = "windows")]
+        {
+            self.inner.refused_download()
+        }
+        #[cfg(not(target_os = "windows"))]
+        None
     }
 }

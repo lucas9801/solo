@@ -394,7 +394,7 @@ mod tests {
         // As a new user has it: nothing was set.
         let text = instructions_for(&state, &token, cx).await;
         let ide = text.find("Solo's IDE tools:").expect("the IDE tools' instructions");
-        let browser = text.find("Browser: browser_open").expect("the browser's");
+        let browser = text.find("Browser: to look things up").expect("the browser's");
         let agent_cli = text.find(full).expect("the solo-cli sentence");
         assert!(ide < browser && browser < agent_cli, "{text}");
         assert!(text.ends_with(full), "{text}");

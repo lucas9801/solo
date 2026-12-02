@@ -555,9 +555,21 @@ Browser** turns this off (it's on by default).
 - **While it works** a banner under the toolbar says "claude is working in
   this tab" and shows the current action. **Stop** takes the tab back at once:
   the agent's next calls fail, with a message telling it not to retry.
+- **Looking things up opens no tab and asks nothing.** To look things up
+  and read documentation and articles, agents use `web_read`: Solo loads the
+  address in a page nobody sees (with the agents' own browsing data), waits
+  for it, reads its title, its address (after redirects) and its text, and
+  closes the page. No tab shows up in the editor area or in `browser_tabs`;
+  no website is asked about, and none is added to the always allowed ones.
+  Files that aren't web pages (PDFs, downloads) are neither read nor
+  downloaded. Three pages are read at once at most; more wait their turn.
+  Codex runs `web_read` and the browser tools that only look
+  (`browser_tabs`, `browser_read`, `browser_wait`, `browser_screenshot`,
+  `browser_console`, `browser_network`) without asking; `browser_open`,
+  `browser_click` and the others are left to Codex's own settings.
 - **Websites outside this computer** ask first. localhost, 127.0.0.1, [::1],
   `*.localhost` and local HTML files open without asking; for any other site
-  a card asks **Deny**, **Allow Once** or **Always Allow This Site**. "Always"
+  `browser_open` opens a tab for, a card asks once **Deny**, **Allow Once** or **Always Allow This Site**. "Always"
   is kept for the project, in `browser.agent_allowed_sites` (Settings >
   Browser > **Always Allowed Websites** lists them by project, with
   **Remove** beside each and **Remove All**). Settings > Browser > **Websites
@@ -574,7 +586,8 @@ Browser** turns this off (it's on by default).
   `browser_press_key`, `browser_wait` (a text, or the network idle),
   `browser_screenshot` (a PNG in `%LOCALAPPDATA%\Solo\browser\agent-screenshots`,
   kept a week), `browser_console`, `browser_network`, `browser_eval` and
-  `browser_close` (only tabs it opened). Each takes an optional `tab`. The
+  `browser_close` (only tabs it opened), and `web_read` (above). All but
+  `web_read` take an optional `tab`. The
   agents see their descriptions and parameters in the MCP tool list.
 - **What is and isn't covered.** Solo asks about top-level page loads only:
   requests a page makes for images, scripts and the like, iframes, and

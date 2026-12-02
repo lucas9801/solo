@@ -34,6 +34,19 @@ pub const CLAUDE_MCP_CONFIG_ENV: &str = "SOLO_CLAUDE_MCP_CONFIG";
 /// How long Codex waits for a tool: a language server that just started may
 /// take a while to answer.
 const CODEX_TOOL_TIMEOUT_SECS: u32 = 120;
+/// The browser tools that only look at pages (`readOnlyHint`, the `browser`
+/// crate's `READ_ONLY_TOOLS`): Codex runs them without asking. The ones that
+/// act on pages are left to Codex's own approval settings. Codex versions
+/// without per-tool settings ignore the key.
+pub const CODEX_APPROVED_TOOLS: &[&str] = &[
+    "browser_tabs",
+    "browser_read",
+    "browser_wait",
+    "browser_screenshot",
+    "browser_console",
+    "browser_network",
+    "web_read",
+];
 
 /// SOLO: What agents are told about `solo-cli agent` (with the
 /// `agent_cli_prompt` setting), by agent control level. TOML literal strings
@@ -202,9 +215,14 @@ fn write_claude_mcp_config(endpoint: &Endpoint, existing: Option<&str>) -> std::
 /// literal strings, which Windows PowerShell passes on as they are. The token
 /// stays in the environment (`bearer_token_env_var`), off the command line.
 fn codex_override(url: &str) -> String {
+    let approved: Vec<String> = CODEX_APPROVED_TOOLS
+        .iter()
+        .map(|tool| format!("{tool}={{approval_mode='approve'}}"))
+        .collect();
     format!(
-        "mcp_servers.{SERVER_NAME}={{url='{}',bearer_token_env_var='{TOKEN_ENV}',tool_timeout_sec={CODEX_TOOL_TIMEOUT_SECS}}}",
-        url.replace('\'', "")
+        "mcp_servers.{SERVER_NAME}={{url='{}',bearer_token_env_var='{TOKEN_ENV}',tool_timeout_sec={CODEX_TOOL_TIMEOUT_SECS},tools={{{}}}}}",
+        url.replace('\'', ""),
+        approved.join(",")
     )
 }
 
@@ -261,7 +279,7 @@ mod tests {
                 "-c",
                 "hooks=x",
                 "-c",
-                "mcp_servers.solo-ide={url='http://127.0.0.1:41234/mcp?agent=codex',bearer_token_env_var='SOLO_IDE_TOKEN',tool_timeout_sec=120}",
+                "mcp_servers.solo-ide={url='http://127.0.0.1:41234/mcp?agent=codex',bearer_token_env_var='SOLO_IDE_TOKEN',tool_timeout_sec=120,tools={browser_tabs={approval_mode='approve'},browser_read={approval_mode='approve'},browser_wait={approval_mode='approve'},browser_screenshot={approval_mode='approve'},browser_console={approval_mode='approve'},browser_network={approval_mode='approve'},web_read={approval_mode='approve'}}}",
             ]
         );
         // The override is TOML Codex can read.
@@ -270,6 +288,31 @@ mod tests {
         let value: toml::Value = toml::from_str(&format!("v = {value}")).unwrap();
         assert_eq!(value["v"]["bearer_token_env_var"].as_str(), Some(TOKEN_ENV));
         assert!(!codex[3].contains("abc123"));
+        // The tools that only look at pages run without Codex asking; the
+        // ones that act on pages are left to Codex.
+        let tools = value["v"]["tools"].as_table().unwrap();
+        for tool in [
+            "web_read",
+            "browser_tabs",
+            "browser_read",
+            "browser_wait",
+            "browser_screenshot",
+            "browser_console",
+            "browser_network",
+        ] {
+            assert_eq!(tools[tool]["approval_mode"].as_str(), Some("approve"), "{tool}");
+        }
+        for tool in [
+            "browser_open",
+            "browser_click",
+            "browser_type",
+            "browser_press_key",
+            "browser_eval",
+            "browser_close",
+        ] {
+            assert!(!tools.contains_key(tool), "{tool}");
+        }
+        assert_eq!(tools.len(), CODEX_APPROVED_TOOLS.len());
     }
 
     #[test]
@@ -450,7 +493,10 @@ mod tests {
         );
         assert_eq!(
             args("codex"),
-            "-c mcp_servers.solo-ide={url='http://127.0.0.1:41234/mcp?agent=codex',bearer_token_env_var='SOLO_IDE_TOKEN',tool_timeout_sec=120} exec hi"
+            format!(
+                "-c {} exec hi",
+                codex_override("http://127.0.0.1:41234/mcp?agent=codex")
+            )
         );
     }
 

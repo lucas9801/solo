@@ -237,6 +237,24 @@ impl BrowserView {
         )
     }
 
+    /// The page `web_read` reads in: the agents' browsing data, never added to
+    /// a pane or listed to agents, and it goes to any website without asking
+    /// (it only reads). It doesn't download files, or open other windows.
+    pub(crate) fn for_reading(
+        agent: String,
+        workspace: WeakEntity<Workspace>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> Self {
+        let mut view = Self::for_agent(agent, workspace, window, cx);
+        view.agent.reading = true;
+        view.nav_guard.borrow_mut().allow_all = true;
+        if let Some(host) = &view.host {
+            host.refuse_downloads();
+        }
+        view
+    }
+
     /// A tab for a window another page opened; it keeps the opener's browsing
     /// data, and the agents' access to it.
     pub(crate) fn for_new_window(
@@ -454,8 +472,9 @@ impl BrowserView {
         #[cfg(test)]
         if let Some(page) = &self.test_page {
             page.navigate(&url);
-            // The fake page loads at once.
+            // The fake page loads at once, unless it's told not to.
             self.nav_count += 1;
+            self.loading = page.stalls();
         }
         if let Some(host) = &self.host {
             host.navigate(&url);
@@ -708,6 +727,11 @@ impl BrowserView {
                 }
             }
             HostEvent::NewWindow(request) => {
+                if self.agent.reading {
+                    // Dropping it cancels the window: nothing shows up.
+                    drop(request);
+                    return;
+                }
                 // A window a page opens while an agent works in the tab goes
                 // through the same question as a page load would.
                 if !self
