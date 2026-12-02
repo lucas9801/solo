@@ -1,6 +1,7 @@
 //! A tab of Solo's browser in the editor area.
 
 use std::{
+    borrow::Cow,
     cell::{Cell, RefCell},
     rc::Rc,
     sync::Arc,
@@ -12,19 +13,19 @@ use gpui::{
     Action as _, AnyElement, App, Bounds, ClipboardItem, Context, DismissEvent, Element, ElementId,
     Entity, EventEmitter, FocusHandle, Focusable, GlobalElementId, Hitbox, HitboxBehavior,
     HitboxId, Image, ImageFormat, InspectorElementId, IntoElement, LayoutId, ObjectFit,
-    ParentElement, Pixels, Render, SharedString, Styled, Subscription, Task, WeakEntity, Window,
-    actions, div, img, prelude::*, px,
+    ParentElement, Pixels, Rems, Render, SharedString, Styled, Subscription, Task, TextRun,
+    WeakEntity, Window, actions, div, img, prelude::*, px, rems,
 };
 use project::Project;
 use settings::Settings as _;
 use ui::{
     ButtonSize, ButtonStyle, ContextMenu, Icon, IconButton, IconName, IconSize, Label, LabelSize,
-    PopoverMenu, Tooltip, prelude::*,
+    PopoverMenu, TextSize, Tooltip, prelude::*,
 };
 use util::{ResultExt as _, i18n::tr};
 use workspace::{
     ItemId, OpenOptions, OpenVisible, Workspace, WorkspaceId,
-    item::{Item, ItemEvent, SerializableItem, TabContentParams},
+    item::{Item, ItemEvent, SerializableItem, TabContentParams, TabTooltipContent},
 };
 
 use solo_actions::agent_terminal::{
@@ -2308,6 +2309,65 @@ pub(crate) fn clear_browsing_history(cx: &mut App) {
     });
 }
 
+/// The widest a page's title is drawn in the tab bar. In rems, so that a
+/// larger UI font shows as much of the title.
+const TAB_TITLE_MAX_WIDTH: Rems = rems(12.5);
+
+const TAB_TITLE_SELECTOR: &str = "browser-tab-title";
+const TAB_TITLE_END_SELECTOR: &str = "browser-tab-title-end";
+
+/// What a browser tab's tooltip shows: the address, under the whole title
+/// when the tab cuts it.
+#[derive(Debug, PartialEq)]
+struct TabTooltip {
+    title: Option<SharedString>,
+    url: SharedString,
+}
+
+impl BrowserView {
+    /// What the tooltip shows when it is shown, measured then: `None` for a
+    /// tab without an address, which has no tooltip.
+    fn tab_tooltip(&self, cx: &App) -> Option<impl Fn(&Window, &App) -> TabTooltip + 'static> {
+        let url = self.tab_tooltip_text(cx)?;
+        let title: Option<SharedString> = self.title.clone().map(Into::into);
+        Some(move |window: &Window, cx: &App| TabTooltip {
+            title: cut_tab_title(title.as_ref(), window, cx),
+            url: url.clone(),
+        })
+    }
+}
+
+/// The page's title if the tab bar cuts it, measured with the font and size
+/// its label is drawn with. A tab that shows the address has no title here.
+fn cut_tab_title(title: Option<&SharedString>, window: &Window, cx: &App) -> Option<SharedString> {
+    let title = title?;
+    (tab_title_width(title, window, cx) > TAB_TITLE_MAX_WIDTH.to_pixels(window.rem_size()))
+        .then(|| title.clone())
+}
+
+/// How wide `title` is in a tab's label, which shows line breaks and tabs as
+/// symbols (and text to shape can't have line breaks).
+fn tab_title_width(title: &SharedString, window: &Window, cx: &App) -> Pixels {
+    let title: SharedString = match ui::utils::replace_control_characters(title) {
+        Cow::Owned(shown) => shown.into(),
+        Cow::Borrowed(_) => title.clone(),
+    };
+    let run = TextRun {
+        len: title.len(),
+        font: theme::theme_settings(cx).ui_font(cx).clone(),
+        ..Default::default()
+    };
+    window
+        .text_system()
+        .shape_line(
+            title,
+            TextSize::Default.rems(cx).to_pixels(window.rem_size()),
+            &[run],
+            None,
+        )
+        .width
+}
+
 /// A page's icon at the size of a tab's icon.
 fn favicon_image(image: Arc<Image>) -> AnyElement {
     img(image)
@@ -2751,6 +2811,20 @@ impl Item for BrowserView {
         (!self.url.is_empty()).then(|| self.url.clone().into())
     }
 
+    /// The address, under the whole title when the tab cuts it.
+    fn tab_tooltip_content(&self, cx: &App) -> Option<TabTooltipContent> {
+        let tooltip = self.tab_tooltip(cx)?;
+        Some(TabTooltipContent::Custom(Box::new(
+            move |window, cx| match tooltip(window, cx) {
+                TabTooltip {
+                    title: Some(title),
+                    url,
+                } => Tooltip::with_meta(title, None, url, cx),
+                TabTooltip { title: None, url } => Tooltip::simple(url, cx),
+            },
+        )))
+    }
+
     fn to_item_events(event: &Self::Event, f: &mut dyn FnMut(ItemEvent)) {
         match event {
             BrowserEvent::TitleChanged | BrowserEvent::IconChanged => f(ItemEvent::UpdateTab),
@@ -2760,9 +2834,34 @@ impl Item for BrowserView {
     fn tab_content(&self, params: TabContentParams, _: &Window, cx: &App) -> AnyElement {
         let label = Label::new(self.tab_content_text(0, cx))
             .single_line()
+            // The page's own words: one that is also a word of Solo's
+            // interface ("Settings") is not translated.
+            .untranslated()
             .color(params.text_color());
+        // SOLO: a page's title can be a whole sentence; in the tab bar it is
+        // cut so the other tabs keep their room. The tab switcher asks for
+        // the whole title.
+        let label = if params.max_title_len.is_none() {
+            h_flex()
+                .debug_selector(|| TAB_TITLE_SELECTOR.into())
+                .min_w_0()
+                .max_w(TAB_TITLE_MAX_WIDTH)
+                .child(label.truncate())
+                // Where the label ends, which only tests look at: a label
+                // that isn't cut runs past the title's room.
+                .when(cfg!(test), |this| {
+                    this.child(
+                        div()
+                            .debug_selector(|| TAB_TITLE_END_SELECTOR.into())
+                            .flex_none(),
+                    )
+                })
+                .into_any_element()
+        } else {
+            label.into_any_element()
+        };
         let Some(image) = &self.favicon else {
-            return label.into_any_element();
+            return label;
         };
         let icon = match self.agent_badge() {
             // The pane puts an agent's logo on the tab's vector icon, which a
@@ -2883,7 +2982,7 @@ fn restored_address(saved: Option<String>) -> Option<String> {
 mod tests {
     use super::*;
     use crate::persistence::MAX_HISTORY_ROWS;
-    use gpui::{TestAppContext, VisualTestContext};
+    use gpui::{TestAppContext, UpdateGlobal as _, VisualTestContext};
     use serde_json::json;
     use settings::SettingsStore;
     use solo_actions::{agent_terminal::PageIssue, browser::ClearBrowsingHistory};
@@ -3307,6 +3406,236 @@ mod tests {
         }
         host_event(view, HostEvent::Favicon(Some(PNG.to_vec())), cx);
         view.read_with(cx, |view, _| assert!(view.favicon.is_some()));
+    }
+
+    /// Chinese, English and mixed, like the blog page a user opened.
+    const LONG_TITLES: [&str; 3] = [
+        "一个高效研发的制胜之道：游戏及应用性能优化记录分享与团队协作经验总结",
+        "Getting Started with Performance Profiling for Games and Virtual Reality Applications",
+        "一个高效研发的制胜之道 | UWA GOT Online功能说明 - UWA问答 | 博客 | 游戏及VR应用性能优化记录分享 | 侑虎科技",
+    ];
+
+    const PAGE: &str = "https://blog.example.com/archives/summary.html";
+
+    /// The width of the tab's title as the tab bar draws it.
+    fn drawn_title_width(cx: &mut VisualTestContext) -> Pixels {
+        draw(cx);
+        cx.debug_bounds(TAB_TITLE_SELECTOR)
+            .expect("the tab bar draws the title")
+            .size
+            .width
+    }
+
+    fn text_width(text: &str, cx: &mut VisualTestContext) -> Pixels {
+        cx.update(|window, cx| tab_title_width(&SharedString::from(text.to_string()), window, cx))
+    }
+
+    /// Layout puts edges on whole pixels.
+    fn assert_about(width: Pixels, expected: Pixels, message: &str) {
+        assert!(
+            (width - expected).abs() <= px(1.),
+            "{message}: {width:?}, expected {expected:?}"
+        );
+    }
+
+    fn set_ui_font_size(size: f32, cx: &mut VisualTestContext) {
+        cx.update(|_, cx| {
+            SettingsStore::update_global(cx, |store, cx| {
+                store.update_user_settings(cx, |settings| {
+                    settings.theme.ui_font_size = Some(size.into());
+                })
+            })
+        });
+        cx.run_until_parked();
+    }
+
+    fn max_title_width(cx: &mut VisualTestContext) -> Pixels {
+        cx.update(|window, _| rems(12.5).to_pixels(window.rem_size()))
+    }
+
+    /// What the tab's tooltip shows, `None` for no tooltip; the tooltip
+    /// itself is built too.
+    fn tooltip(view: &Entity<BrowserView>, cx: &mut VisualTestContext) -> Option<TabTooltip> {
+        cx.update(|window, cx| {
+            let content = view.read(cx).tab_tooltip_content(cx);
+            let shown = view
+                .read(cx)
+                .tab_tooltip(cx)
+                .map(|tooltip| tooltip(window, cx));
+            match content {
+                Some(TabTooltipContent::Custom(build)) => {
+                    build(window, cx);
+                    assert!(shown.is_some());
+                }
+                None => assert!(shown.is_none()),
+                Some(_) => panic!("the tooltip measures the title when it is shown"),
+            }
+            shown
+        })
+    }
+
+    fn shows(title: Option<&str>, url: &str) -> Option<TabTooltip> {
+        Some(TabTooltip {
+            title: title.map(|title| SharedString::from(title.to_string())),
+            url: url.to_string().into(),
+        })
+    }
+
+    /// The width of the tab's label, which runs past the title's room unless
+    /// it is cut.
+    fn drawn_label_width(cx: &mut VisualTestContext) -> Pixels {
+        draw(cx);
+        let start = cx
+            .debug_bounds(TAB_TITLE_SELECTOR)
+            .expect("the tab bar draws the title");
+        let end = cx
+            .debug_bounds(TAB_TITLE_END_SELECTOR)
+            .expect("the tab bar draws the title");
+        end.origin.x - start.origin.x
+    }
+
+    #[gpui::test]
+    async fn a_long_title_is_cut_in_the_tab_bar(cx: &mut TestAppContext) {
+        init_test(cx);
+        let (views, cx) = open_tabs(&[PAGE], cx).await;
+        let view = &views[0];
+        let max_width = max_title_width(cx);
+
+        for with_icon in [false, true] {
+            if with_icon {
+                host_event(view, HostEvent::Favicon(Some(PNG.to_vec())), cx);
+            }
+            for title in LONG_TITLES {
+                host_event(view, HostEvent::TitleChanged(title.to_string()), cx);
+                assert!(text_width(title, cx) > max_width, "{title} is long");
+                assert_eq!(
+                    drawn_title_width(cx),
+                    max_width,
+                    "{title} (with the page's icon: {with_icon})"
+                );
+                assert_about(drawn_label_width(cx), max_width, "the label is cut too");
+                assert_eq!(
+                    tooltip(view, cx),
+                    shows(Some(title), PAGE),
+                    "the tooltip has the whole title over the address"
+                );
+            }
+        }
+    }
+
+    #[gpui::test]
+    async fn a_short_title_keeps_the_tab_narrow(cx: &mut TestAppContext) {
+        init_test(cx);
+        let (views, cx) = open_tabs(&[PAGE], cx).await;
+        let view = &views[0];
+        for title in ["示例", "Example", "示例 Example"] {
+            host_event(view, HostEvent::TitleChanged(title.to_string()), cx);
+            assert_about(drawn_title_width(cx), text_width(title, cx), title);
+            assert_about(drawn_label_width(cx), text_width(title, cx), title);
+            assert_eq!(tooltip(view, cx), shows(None, PAGE), "only the address");
+        }
+    }
+
+    #[gpui::test]
+    async fn a_tab_without_a_title_shows_only_the_address(cx: &mut TestAppContext) {
+        init_test(cx);
+        let long_address = format!("{PAGE}?{}", "query=value&".repeat(20));
+        let (views, cx) = open_tabs(&[long_address.as_str()], cx).await;
+        let view = &views[0];
+
+        // The address the tab shows is cut like a title, and the tooltip is
+        // the address alone.
+        assert_eq!(drawn_title_width(cx), max_title_width(cx));
+        assert_about(
+            drawn_label_width(cx),
+            max_title_width(cx),
+            "the label is cut",
+        );
+        assert_eq!(tooltip(view, cx), shows(None, &long_address));
+    }
+
+    #[gpui::test]
+    async fn a_new_tab_has_no_tooltip(cx: &mut TestAppContext) {
+        init_test(cx);
+        let (views, cx) = open_tabs(&[""], cx).await;
+        assert_eq!(tooltip(&views[0], cx), None);
+    }
+
+    /// A title with line breaks and tabs is one line in the tab, measured as
+    /// it is shown.
+    #[gpui::test]
+    async fn a_title_with_line_breaks_is_one_line(cx: &mut TestAppContext) {
+        init_test(cx);
+        let (views, cx) = open_tabs(&[PAGE], cx).await;
+        let view = &views[0];
+        let long = "First line of a long title\n\tand a second line after a tab";
+        host_event(view, HostEvent::TitleChanged(long.to_string()), cx);
+        assert_eq!(drawn_title_width(cx), max_title_width(cx));
+        assert_eq!(tooltip(view, cx), shows(Some(long), PAGE));
+
+        let short = "One\nTwo";
+        host_event(view, HostEvent::TitleChanged(short.to_string()), cx);
+        assert_about(
+            drawn_title_width(cx),
+            text_width("One\u{23ce}Two", cx),
+            short,
+        );
+        assert_eq!(tooltip(view, cx), shows(None, PAGE));
+    }
+
+    #[gpui::test]
+    async fn the_tab_switcher_shows_the_whole_title(cx: &mut TestAppContext) {
+        init_test(cx);
+        let (views, cx) = open_tabs(&[PAGE], cx).await;
+        let view = &views[0];
+        let title = LONG_TITLES[2];
+        host_event(view, HostEvent::TitleChanged(title.to_string()), cx);
+        let (_, hitbox) = cx.draw(
+            gpui::point(px(0.), px(0.)),
+            gpui::size(
+                gpui::AvailableSpace::MaxContent,
+                gpui::AvailableSpace::MaxContent,
+            ),
+            |window, cx| {
+                // What the tab switcher asks for.
+                let params = TabContentParams {
+                    max_title_len: Some(usize::MAX),
+                    truncate_title_middle: true,
+                    ..Default::default()
+                };
+                h_flex()
+                    .occlude()
+                    .child(view.read(cx).tab_content(params, window, cx))
+            },
+        );
+        let width = hitbox
+            .expect("an occluding element has a hitbox")
+            .bounds
+            .size
+            .width;
+        assert_about(width, text_width(title, cx), "the whole title");
+        assert!(width > max_title_width(cx));
+    }
+
+    #[gpui::test]
+    async fn a_larger_ui_font_shows_as_much_of_the_title(cx: &mut TestAppContext) {
+        init_test(cx);
+        let (views, cx) = open_tabs(&[PAGE], cx).await;
+        let view = &views[0];
+        let title = LONG_TITLES[0];
+        host_event(view, HostEvent::TitleChanged(title.to_string()), cx);
+        set_ui_font_size(16., cx);
+        let default_width = drawn_title_width(cx);
+        let default_text = text_width(title, cx);
+
+        set_ui_font_size(20., cx);
+        let larger_width = drawn_title_width(cx);
+        let larger_text = text_width(title, cx);
+
+        assert_eq!(default_width, px(200.));
+        assert_eq!(larger_width, px(250.));
+        // Text and room grow alike: the tab shows as much of the title.
+        assert!((larger_text / default_text - larger_width / default_width).abs() < 1e-4);
     }
 
     #[gpui::test]
