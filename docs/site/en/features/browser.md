@@ -47,7 +47,8 @@ Claude Code and Codex in Solo's terminals can open pages in this browser, read t
 
 - They work in tabs they open (in the editor area, with the agent's logo on the icon and browsing data of their own, so none of your logins) and in tabs you share: `⋯` menu > **Share with Agent**. Your other tabs are invisible to them.
 - A banner under the toolbar says what the agent is doing; **Stop** takes the tab back at once.
-- localhost and local files open without asking. Any other website asks first: **Deny**, **Allow Once** or **Always Allow This Site** (kept for the project).
+- To look things up and read documentation, agents use `web_read`: the page is read without being shown, so no tab appears, and no website is asked about. Files that aren't web pages aren't downloaded.
+- In tabs (`browser_open`), localhost and local files open without asking. Any other website asks first, once: **Deny**, **Allow Once** or **Always Allow This Site** (kept for the project).
 - Settings > Browser: **Agents Can Use the Browser** (on), **Websites Agents Open** (ask for each site), and **Open Debugging Port** (off) for other tools that don't speak MCP: any program on this computer that finds the port controls the whole browser, signed-in pages included, so turn it on only while you need it.
 
 See the [user guide](../../../guide/en.md#the-browser) for details.

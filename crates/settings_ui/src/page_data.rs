@@ -9560,7 +9560,7 @@ fn browser_page() -> SettingsPage {
             }),
             SettingsPageItem::SettingItem(SettingItem {
                 title: "Websites Agents Open",
-                description: "Whether an agent asks before it opens a website outside this computer. localhost and local files never ask.",
+                description: "Whether an agent asks before it opens a website outside this computer in a tab (browser_open). localhost and local files never ask, and reading a page with web_read never asks.",
                 field: Box::new(SettingField {
                     organization_override: None,
                     json_path: Some("browser.agent_external_sites"),

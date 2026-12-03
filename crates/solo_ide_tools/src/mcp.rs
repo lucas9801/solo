@@ -266,6 +266,7 @@ mod tests {
         };
         let without = list(false);
         assert!(without.iter().all(|name| !name.starts_with("browser_")));
+        assert!(!without.contains(&"web_read".to_string()));
         let with = list(true);
         assert_eq!(with[..without.len()], without[..]);
         assert_eq!(
@@ -285,6 +286,24 @@ mod tests {
             ),
             Incoming::CallTool { .. }
         ));
+    }
+
+    /// What Codex runs without asking is what the tools say only looks.
+    #[test]
+    fn codex_approves_the_read_only_browser_tools() {
+        let read_only: Vec<&str> = browser::agent_browser::definitions()
+            .iter()
+            .filter(|tool| tool["annotations"]["readOnlyHint"] == true)
+            .map(|tool| tool["name"].as_str().unwrap())
+            .map(|name| {
+                *browser::agent_browser::TOOL_NAMES
+                    .iter()
+                    .find(|known| **known == name)
+                    .unwrap()
+            })
+            .collect();
+        assert_eq!(read_only, browser::agent_browser::READ_ONLY_TOOLS);
+        assert_eq!(read_only, terminal::ide_tools::CODEX_APPROVED_TOOLS);
     }
 
     #[test]

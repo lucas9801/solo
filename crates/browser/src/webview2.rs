@@ -30,6 +30,7 @@ use webview2_com::{
     ClearBrowsingDataCompletedHandler, ContentLoadingEventHandler, CoreWebView2EnvironmentOptions,
     CreateCoreWebView2ControllerCompletedHandler, CreateCoreWebView2EnvironmentCompletedHandler,
     DevToolsProtocolEventReceivedEventHandler, DocumentTitleChangedEventHandler,
+    DownloadStartingEventHandler,
     ExecuteScriptCompletedHandler, FaviconChangedEventHandler, FocusChangedEventHandler,
     GetFaviconCompletedHandler, HistoryChangedEventHandler,
     Microsoft::Web::WebView2::Win32::*, NavigationCompletedEventHandler,
@@ -481,6 +482,14 @@ struct Inner {
     placement: Option<Placement>,
     closed: bool,
     events_subscribed: HashSet<String>,
+    /// Downloads are cancelled instead of saved (`web_read`'s pages). Apart
+    /// from the rest, as the download callback reads them.
+    refuse_downloads: Rc<std::cell::Cell<bool>>,
+    /// The address of the last download cancelled for that.
+    refused_download: Rc<RefCell<Option<String>>>,
+    /// The download event is listened to: without it (an old runtime, or
+    /// listening failed) downloads can't be cancelled.
+    downloads_watched: bool,
 }
 
 pub struct WebViewHost {
@@ -780,6 +789,22 @@ impl WebViewHost {
                 .ExecuteScript(&HSTRING::from(script), &handler)
                 .log_failure("ExecuteScript");
         }
+    }
+
+    /// From now on, a download the page starts is cancelled (and nothing is
+    /// saved) instead of going to the Downloads folder.
+    pub fn refuse_downloads(&self) {
+        self.inner.borrow().refuse_downloads.set(true);
+    }
+
+    /// The address of the download last cancelled by [`Self::refuse_downloads`].
+    pub fn refused_download(&self) -> Option<String> {
+        self.inner.borrow().refused_download.borrow().clone()
+    }
+
+    /// Whether a download can be cancelled in this page.
+    pub fn can_refuse_downloads(&self) -> bool {
+        self.inner.borrow().downloads_watched
     }
 
     /// Moves the web view to `placement`, or hides it when `None`.
@@ -1199,6 +1224,47 @@ fn setup_controller(
             })),
             &mut token,
         )?;
+
+        // Needs a newer runtime: without it downloads go on as before, and
+        // a page that has to refuse them says it can't
+        // (`can_refuse_downloads`). Not being able to listen is no reason
+        // for the tab to fail.
+        let mut downloads_watched = false;
+        if let Ok(webview4) = webview.cast::<ICoreWebView2_4>() {
+            let (refuse, refused) = {
+                let inner = inner.borrow();
+                (inner.refuse_downloads.clone(), inner.refused_download.clone())
+            };
+            match webview4.add_DownloadStarting(
+                &DownloadStartingEventHandler::create(Box::new(move |_, args| {
+                    let Some(args) = args else {
+                        return Ok(());
+                    };
+                    if !refuse.get() {
+                        return Ok(());
+                    }
+                    args.SetCancel(true)?;
+                    let mut uri = PWSTR::null();
+                    let address = match args.DownloadOperation().and_then(|operation| {
+                        operation.Uri(&mut uri)?;
+                        Ok(take_pwstr(uri))
+                    }) {
+                        Ok(address) => address,
+                        Err(error) => {
+                            log::warn!("WebView2 download address: {error}");
+                            String::new()
+                        }
+                    };
+                    *refused.borrow_mut() = Some(address);
+                    Ok(())
+                })),
+                &mut token,
+            ) {
+                Ok(()) => downloads_watched = true,
+                Err(error) => log::warn!("WebView2 download event: {error}"),
+            }
+        }
+        inner.borrow_mut().downloads_watched = downloads_watched;
 
         let tx = events.clone();
         controller.add_GotFocus(
