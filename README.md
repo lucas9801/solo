@@ -6,7 +6,7 @@ English | [简体中文](README.zh-CN.md)
 
 Solo is an editor for AI coding agents, built on [Zed](https://github.com/zed-industries/zed). The terminal fills the window, and agents like Claude Code and Codex run in a real terminal, with the command-line tools and subscriptions you already have. When you need to look at code, a full code editor opens on the right, so you can see what the agent changed at any time.
 
-<img src="docs/media/en/hero.png" alt="The Solo window: the agent board with tasks and their pull requests on the left, four terminals running Claude Code, Codex and a shell in the middle, and the editor with node.cpp open at the changed line on the right." width="100%">
+<img src="docs/media/en/hero.png" alt="The Solo window: the agent board with four agents' states and the tasks' pull requests on the left; terminals in the middle with Claude Code and Codex at work and a docs preview server with its Preview button; on the right, the editor at the changed line of node.cpp above a browser tab that Claude is working in, showing the local docs page." width="100%">
 
 **Download:** [Windows x64 installer](https://github.com/lucas9801/solo/releases/latest/download/Solo-Setup.exe) ([all releases](https://github.com/lucas9801/solo/releases)). The installer is unsigned: when SmartScreen warns, click "More info", then "Run anyway". You can also install from the [Microsoft Store](https://get.microsoft.com/installer/download/9NBW452JVWN6) ([Store page](https://apps.microsoft.com/detail/9NBW452JVWN6)): signed by Microsoft, updated through the Store, and possibly a version behind GitHub.
 
