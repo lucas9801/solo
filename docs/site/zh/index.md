@@ -8,7 +8,7 @@ Solo 是一个给 AI agent 用的编辑器，基于 [Zed](https://github.com/zed
 
 <img src="../../media/zh/hero.png" alt="Solo 窗口：左边是 Agent 看板，列着四个 agent 的状态和任务的 PR；中间的终端里 Claude Code 和 Codex 在干活，还有一个跑着文档预览服务器，带“预览”按钮；右边上方的编辑器停在 node.cpp 改动的那一行，下方是 Claude 正在操作的浏览器标签，打开着本地文档页。" width="100%">
 
-[下载 Windows x64 安装程序](https://github.com/lucas9801/solo/releases/latest/download/Solo-Setup.exe)（[所有版本](https://github.com/lucas9801/solo/releases)；未签名，SmartScreen 提示时点"更多信息"，再点"仍要运行"） · [Microsoft Store](https://get.microsoft.com/installer/download/9NBW452JVWN6)（[商店页面](https://apps.microsoft.com/detail/9NBW452JVWN6)；由微软签名，通过商店更新，版本可能比 GitHub 晚一个） · [用户指南](../../guide/zh-CN.md) · [和其他工具比较](compare/index.md) · [English](../en/index.md) · QQ 群 1102848163
+QQ 群 1102848163 · [下载 Windows x64 安装程序](https://github.com/lucas9801/solo/releases/latest/download/Solo-Setup.exe)（[所有版本](https://github.com/lucas9801/solo/releases)；未签名，SmartScreen 提示时点"更多信息"，再点"仍要运行"） · [Microsoft Store](https://get.microsoft.com/installer/download/9NBW452JVWN6)（[商店页面](https://apps.microsoft.com/detail/9NBW452JVWN6)；由微软签名，通过商店更新，版本可能比 GitHub 晚一个） · [用户指南](../../guide/zh-CN.md) · [和其他工具比较](compare/index.md) · [English](../en/index.md)
 
 ---
 
