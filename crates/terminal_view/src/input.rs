@@ -375,8 +375,12 @@ impl TerminalInput {
                 self.history.borrow_mut().reset_navigation();
             }
             // SOLO: a menu opened on purpose stays so while it shows; the
-            // next one opens as you type.
-            if !self.editor.read(cx).has_visible_completions_menu() {
+            // next one opens as you type. A history search's menu stays
+            // while nothing matches, to show again when something does.
+            let editor = self.editor.read(cx);
+            let menu_stays =
+                editor.has_visible_completions_menu() || editor.completions_menu_kept_open();
+            if !menu_stays {
                 self.menu_requested.set(false);
                 self.dismiss_auto_menu_hint(cx);
             }
@@ -451,6 +455,7 @@ impl TerminalInput {
         self.filling_workflow = false;
         self.replaced_text = Some(text.to_string());
         self.editor.update(cx, |editor, cx| {
+            dismiss_completions(editor, false, window, cx);
             editor.set_text(text, window, cx);
             editor.move_to_end(&MoveToEnd, window, cx);
         });
@@ -584,11 +589,8 @@ impl TerminalInput {
             return;
         }
         // SOLO: Enter in a menu that opened as you type runs the command.
-        self.editor.update(cx, |editor, cx| {
-            if editor.has_visible_completions_menu() {
-                editor.dismiss_menus_and_popups(true, window, cx);
-            }
-        });
+        self.editor
+            .update(cx, |editor, cx| dismiss_completions(editor, true, window, cx));
         self.dismiss_auto_menu_hint(cx);
         self.history.borrow_mut().push(text.clone());
         self.history.borrow_mut().reset_navigation();
@@ -869,6 +871,10 @@ impl TerminalInput {
             }
             self.filling_workflow = false;
         }
+        // SOLO: Tab asks the shell, ending a history search that shows
+        // nothing.
+        self.editor
+            .update(cx, |editor, cx| dismiss_completions(editor, false, window, cx));
         let integration = self.terminal.read(cx).shell_integration();
         let shell = integration.shell().map(str::to_string);
         let cwd = integration.working_directory().cloned();
@@ -1777,7 +1783,10 @@ struct CachedCompletions {
 }
 
 /// Entries offered when searching the history; the menu filters them further.
-const MAX_HISTORY_COMPLETIONS: usize = 2000;
+/// SOLO: no more than the menu keeps of its matches (1000), which it picks
+/// before `sort_matches` runs and, among equal ones, oldest first: more would
+/// drop the newest entries that match a short query.
+const MAX_HISTORY_COMPLETIONS: usize = 1000;
 /// Marks the entries of a history search, for ordering its matches. The group
 /// has no header, so nothing shows of it.
 const HISTORY_GROUP: &str = "history";
@@ -2118,6 +2127,24 @@ impl CompletionProvider for ShellCompletionProvider {
         // (as in `cargo build`) is part of what is searched for, not the
         // start of a new word to complete.
         !completions.is_empty() && completions.iter().all(is_history_completion)
+    }
+}
+
+/// Closes the completions menu, also one that shows nothing: a history
+/// search's stays while nothing matches and would come back on the next text
+/// (SOLO).
+fn dismiss_completions(
+    editor: &mut Editor,
+    is_user_requested: bool,
+    window: &mut Window,
+    cx: &mut Context<Editor>,
+) {
+    let has_menu = matches!(
+        editor.context_menu().borrow().as_ref(),
+        Some(editor::code_context_menus::CodeContextMenu::Completions(_))
+    );
+    if has_menu {
+        editor.dismiss_menus_and_popups(is_user_requested, window, cx);
     }
 }
 
@@ -3008,7 +3035,134 @@ mod tests {
         cx.simulate_input("cargo ");
         cx.run_until_parked();
         assert!(!menu_visible(&view, cx));
+        cx.executor()
+            .advance_clock(AS_YOU_TYPE_DELAY + FULL_COMPLETIONS_WAIT);
+        cx.run_until_parked();
+        assert!(menu_visible(&view, cx));
+        assert_eq!(menu_entries(&view, cx), ["build", "bench"]);
         assert!(take_input_log(&terminal, cx).is_empty());
+    }
+
+    /// The shell shows its prompt again after a command.
+    const NEXT_PROMPT: &[u8] = b"\r\n\x1b]133;D;0\x07\x1b]133;A\x07$ \x1b]133;B\x07";
+
+    // SOLO: Enter after a history search that matches nothing runs what was
+    // typed; the search ends with it, and what is typed next completes as
+    // usual, after the history keys too.
+    #[gpui::test]
+    async fn test_history_search_ends_when_command_runs(cx: &mut TestAppContext) {
+        let (terminal, view, cx) = terminal_with_view(cx).await;
+        write(&terminal, SHELL_PROMPT, cx);
+        set_completer(&view, &["build", "bench"], false, cx);
+        push_history(&view, &["cargo build"], cx);
+        take_input_log(&terminal, cx);
+
+        cx.simulate_keystrokes("ctrl-r");
+        cx.run_until_parked();
+        cx.simulate_input("foo bar");
+        cx.run_until_parked();
+        assert!(!menu_visible(&view, cx));
+        cx.simulate_keystrokes("enter");
+        cx.run_until_parked();
+        assert_eq!(take_input_log(&terminal, cx), ["foo bar\r"]);
+        assert_eq!(input_text(&view, cx), "");
+        assert!(!menu_visible(&view, cx));
+
+        write(&terminal, NEXT_PROMPT, cx);
+        assert!(!menu_visible(&view, cx));
+        cx.simulate_input("cargo ");
+        cx.executor()
+            .advance_clock(AS_YOU_TYPE_DELAY + FULL_COMPLETIONS_WAIT);
+        cx.run_until_parked();
+        assert_eq!(menu_entries(&view, cx), ["build", "bench"]);
+        cx.simulate_keystrokes("escape ctrl-a backspace");
+        cx.run_until_parked();
+
+        // The up key brings the command back, without the history menu.
+        cx.simulate_keystrokes("up");
+        cx.run_until_parked();
+        assert_eq!(input_text(&view, cx), "foo bar");
+        assert!(!menu_visible(&view, cx));
+        cx.simulate_input(" ");
+        cx.executor()
+            .advance_clock(AS_YOU_TYPE_DELAY + FULL_COMPLETIONS_WAIT);
+        cx.run_until_parked();
+        assert_eq!(menu_entries(&view, cx), ["build", "bench"]);
+        assert!(take_input_log(&terminal, cx).is_empty());
+    }
+
+    // SOLO: Tab in a history search that matches nothing completes from the
+    // shell.
+    #[gpui::test]
+    async fn test_tab_after_history_search_without_match(cx: &mut TestAppContext) {
+        let (terminal, view, cx) = terminal_with_view(cx).await;
+        write(&terminal, SHELL_PROMPT, cx);
+        set_completer(&view, &["build", "bench"], false, cx);
+        push_history(&view, &["cargo build"], cx);
+        cx.simulate_keystrokes("ctrl-r");
+        cx.run_until_parked();
+        cx.simulate_input("foo b");
+        cx.run_until_parked();
+        assert!(!menu_visible(&view, cx));
+        cx.simulate_keystrokes("tab");
+        cx.run_until_parked();
+        let mut entries = menu_entries(&view, cx);
+        entries.sort();
+        assert_eq!(entries, ["bench", "build"]);
+    }
+
+    // SOLO: when the history search matches again after matching nothing,
+    // Enter takes the entry, as before.
+    #[gpui::test]
+    async fn test_history_search_enter_takes_entry_after_no_match(cx: &mut TestAppContext) {
+        let (terminal, view, cx) = terminal_with_view(cx).await;
+        write(&terminal, SHELL_PROMPT, cx);
+        push_history(&view, &["cargo build"], cx);
+        take_input_log(&terminal, cx);
+
+        cx.simulate_keystrokes("ctrl-r");
+        cx.run_until_parked();
+        cx.simulate_input("cargo bx");
+        cx.run_until_parked();
+        assert!(!menu_visible(&view, cx));
+        cx.simulate_keystrokes("backspace");
+        cx.run_until_parked();
+        assert_eq!(menu_entries(&view, cx), ["cargo build"]);
+        cx.simulate_keystrokes("enter");
+        cx.run_until_parked();
+        assert_eq!(input_text(&view, cx), "cargo build");
+        assert!(take_input_log(&terminal, cx).is_empty());
+    }
+
+    // SOLO: moving the cursor away from where the query is typed ends the
+    // history search.
+    #[gpui::test]
+    async fn test_history_search_closes_when_cursor_moves_left(cx: &mut TestAppContext) {
+        let (terminal, view, cx) = terminal_with_view(cx).await;
+        write(&terminal, SHELL_PROMPT, cx);
+        push_history(&view, &["cargo build"], cx);
+        cx.simulate_keystrokes("ctrl-r");
+        cx.run_until_parked();
+        cx.simulate_input("cargo");
+        cx.run_until_parked();
+        assert!(menu_visible(&view, cx));
+        cx.simulate_keystrokes("left");
+        cx.run_until_parked();
+        assert!(!menu_visible(&view, cx));
+    }
+
+    // SOLO: with more matching entries than the menu keeps, the newest are
+    // the ones listed.
+    #[gpui::test]
+    async fn test_history_search_with_long_history_lists_newest_first(cx: &mut TestAppContext) {
+        let (terminal, view, cx) = terminal_with_view(cx).await;
+        write(&terminal, SHELL_PROMPT, cx);
+        let entries: Vec<String> = (0..1500).map(|ix| format!("git log -{ix}")).collect();
+        let entries: Vec<&str> = entries.iter().map(String::as_str).collect();
+        push_history(&view, &entries, cx);
+        let listed = search_history_for(&view, "", "git", cx);
+        assert_eq!(listed.first().map(String::as_str), Some("git log -1499"));
+        assert_eq!(listed.len(), MAX_HISTORY_COMPLETIONS);
     }
 
     // SOLO: other menus close on a space as before.
@@ -3032,7 +3186,14 @@ mod tests {
     async fn test_command_completions_keep_their_order(cx: &mut TestAppContext) {
         let (terminal, view, cx) = terminal_with_view(cx).await;
         write(&terminal, SHELL_PROMPT, cx);
-        push_history(&view, &["git checkout main", "git checkout main"], cx);
+        // Were they ordered as history entries, the most used would come
+        // first. The last entry gives a ghost suggestion from the history, so
+        // Tab lists completions rather than taking the spec's suggestion.
+        push_history(
+            &view,
+            &["checkout", "checkout", "checkout", "git checkout main"],
+            cx,
+        );
         set_completer(&view, &["checkout", "cherry-pick", "cherry"], false, cx);
         cx.simulate_input("git ch");
         cx.run_until_parked();

@@ -853,7 +853,7 @@ impl Editor {
     /// SOLO: whether the provider keeps the open completions menu showing
     /// whatever is typed, filtering what it has (see
     /// `CompletionProvider::keep_menu_open`).
-    pub(super) fn completions_menu_kept_open(&self) -> bool {
+    pub fn completions_menu_kept_open(&self) -> bool {
         let Some(provider) = self.completion_provider.as_ref() else {
             return false;
         };
