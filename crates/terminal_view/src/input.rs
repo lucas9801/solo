@@ -15,6 +15,7 @@ mod syntax;
 pub(crate) mod workflows;
 
 use std::cell::{Cell, RefCell};
+use std::cmp::Reverse;
 use std::path::{Path, PathBuf};
 use std::rc::Rc;
 use std::sync::Arc;
@@ -29,6 +30,7 @@ use editor::{
     actions::{Cancel, MoveRight, MoveToEnd, ShowCompletions},
 };
 use futures::future::Either;
+use fuzzy::StringMatch;
 use gpui::{
     App, ClipboardItem, Context, Entity, EventEmitter, FocusHandle, Focusable, IntoElement,
     ParentElement, Render, Styled, Subscription, Task, TextStyle, WeakEntity, Window, actions, div,
@@ -1776,6 +1778,9 @@ struct CachedCompletions {
 
 /// Entries offered when searching the history; the menu filters them further.
 const MAX_HISTORY_COMPLETIONS: usize = 2000;
+/// Marks the entries of a history search, for ordering its matches. The group
+/// has no header, so nothing shows of it.
+const HISTORY_GROUP: &str = "history";
 
 impl ShellCompletionProvider {
     /// The whole history as completions replacing the whole input, so the menu
@@ -1801,7 +1806,10 @@ impl ShellCompletionProvider {
                 snippet_deduplication_key: None,
                 insert_text_mode: None,
                 confirm: None,
-                group: None,
+                group: Some(project::CompletionGroup {
+                    key: HISTORY_GROUP.into(),
+                    label: None,
+                }),
             })
             .collect();
         CompletionResponse {
@@ -2087,6 +2095,47 @@ impl CompletionProvider for ShellCompletionProvider {
         // Keep the shell's order: directories first, closest matches first.
         false
     }
+
+    fn sort_matches(&self, matches: &mut [StringMatch], completions: &[project::Completion]) {
+        let is_history = |candidate_id: usize| {
+            completions
+                .get(candidate_id)
+                .is_some_and(is_history_completion)
+        };
+        if !matches.iter().all(|mat| is_history(mat.candidate_id)) {
+            return;
+        }
+        let history = self.history.borrow();
+        sort_history_matches(matches, |candidate_id| {
+            completions
+                .get(candidate_id)
+                .map_or(0, |completion| history.uses(&completion.new_text))
+        });
+    }
+
+    fn keep_menu_open(&self, completions: &[project::Completion]) -> bool {
+        // SOLO: the history search goes on while its menu is open: a space
+        // (as in `cargo build`) is part of what is searched for, not the
+        // start of a new word to complete.
+        !completions.is_empty() && completions.iter().all(is_history_completion)
+    }
+}
+
+/// Whether `completion` is an entry of a history search.
+fn is_history_completion(completion: &project::Completion) -> bool {
+    completion
+        .group
+        .as_ref()
+        .is_some_and(|group| group.key.as_ref() == HISTORY_GROUP)
+}
+
+/// SOLO: a history search lists the best matches first; among equally good
+/// ones the most used, then the newest (history entries are listed newest
+/// first, so the lowest candidate id).
+fn sort_history_matches(matches: &mut [StringMatch], uses: impl Fn(usize) -> u32) {
+    matches.sort_by_cached_key(|mat| (Reverse(uses(mat.candidate_id)), mat.candidate_id));
+    // A stable sort keeps that order among equal scores.
+    matches.sort_by(|a, b| b.score.total_cmp(&a.score));
 }
 
 /// The only item that the typed token is a prefix of, if there is exactly one.
@@ -2771,6 +2820,228 @@ mod tests {
         });
         let input = input(view, cx);
         input.update(cx, |input, _| *input.completer.borrow_mut() = completer);
+    }
+
+    /// The entries of the open completions menu, as it lists them.
+    fn menu_entries(view: &Entity<TerminalView>, cx: &mut VisualTestContext) -> Vec<String> {
+        let input = input(view, cx);
+        input.read_with(cx, |input, cx| {
+            match input.editor.read(cx).context_menu().borrow().as_ref() {
+                Some(editor::code_context_menus::CodeContextMenu::Completions(menu)) => menu
+                    .entries
+                    .borrow()
+                    .iter()
+                    .filter_map(|entry| entry.as_match().map(|mat| mat.string.clone()))
+                    .collect(),
+                _ => Vec::new(),
+            }
+        })
+    }
+
+    /// Types `before`, opens the history search with ctrl-r and types
+    /// `after`, as the user does.
+    fn search_history_for(
+        view: &Entity<TerminalView>,
+        before: &str,
+        after: &str,
+        cx: &mut VisualTestContext,
+    ) -> Vec<String> {
+        if !before.is_empty() {
+            cx.simulate_input(before);
+            cx.run_until_parked();
+        }
+        cx.simulate_keystrokes("ctrl-r");
+        cx.run_until_parked();
+        if !after.is_empty() {
+            cx.simulate_input(after);
+            cx.run_until_parked();
+        }
+        menu_entries(view, cx)
+    }
+
+    fn clear_input(cx: &mut VisualTestContext) {
+        cx.simulate_keystrokes("escape ctrl-a backspace");
+        cx.run_until_parked();
+    }
+
+    // SOLO: among history entries matching equally well, ctrl-r lists the
+    // newest first.
+    #[gpui::test]
+    async fn test_history_search_lists_equal_matches_newest_first(cx: &mut TestAppContext) {
+        let (terminal, view, cx) = terminal_with_view(cx).await;
+        write(&terminal, SHELL_PROMPT, cx);
+        push_history(&view, &["echo aaa-1", "echo aaa-2"], cx);
+        assert_eq!(
+            search_history_for(&view, "", "aaa", cx),
+            ["echo aaa-2", "echo aaa-1"]
+        );
+        clear_input(cx);
+
+        push_history(&view, &["cargo build --release", "cargo build"], cx);
+        assert_eq!(
+            search_history_for(&view, "", "cargo build", cx),
+            ["cargo build", "cargo build --release"]
+        );
+        clear_input(cx);
+
+        // Chinese text too.
+        push_history(&view, &["echo 你好 一", "echo 你好 二"], cx);
+        assert_eq!(
+            search_history_for(&view, "", "你好", cx),
+            ["echo 你好 二", "echo 你好 一"]
+        );
+    }
+
+    // SOLO: among history entries matching equally well, ctrl-r lists the
+    // most used first, multi-line ones too; a better match still comes first.
+    #[gpui::test]
+    async fn test_history_search_lists_equal_matches_most_used_first(cx: &mut TestAppContext) {
+        let (terminal, view, cx) = terminal_with_view(cx).await;
+        write(&terminal, SHELL_PROMPT, cx);
+        push_history(
+            &view,
+            &["git stage", "git status", "git status", "git status", "git stash"],
+            cx,
+        );
+        assert_eq!(
+            search_history_for(&view, "git st", "", cx),
+            ["git status", "git stash", "git stage"]
+        );
+        clear_input(cx);
+
+        push_history(&view, &["cd srt", "cd src\nls", "cd src\nls", "cd srv"], cx);
+        assert_eq!(
+            search_history_for(&view, "cd sr", "", cx),
+            ["cd src ⏎ ls", "cd srv", "cd srt"]
+        );
+        clear_input(cx);
+
+        // Newer and used more, but a worse match.
+        push_history(
+            &view,
+            &[
+                "cargo test",
+                "cat garbage oops",
+                "cat garbage oops",
+                "cat garbage oops",
+            ],
+            cx,
+        );
+        assert_eq!(
+            search_history_for(&view, "", "cargo", cx),
+            ["cargo test", "cat garbage oops"]
+        );
+    }
+
+    // SOLO: with nothing typed, ctrl-r lists the history newest first; what
+    // is typed then orders it.
+    #[gpui::test]
+    async fn test_history_search_without_query_lists_newest_first(cx: &mut TestAppContext) {
+        let (terminal, view, cx) = terminal_with_view(cx).await;
+        write(&terminal, SHELL_PROMPT, cx);
+        push_history(
+            &view,
+            &["make-stage", "make-status", "make-status", "make-stash"],
+            cx,
+        );
+        assert_eq!(
+            search_history_for(&view, "", "", cx),
+            ["make-stash", "make-status", "make-stage"]
+        );
+        cx.simulate_input("make");
+        cx.run_until_parked();
+        assert_eq!(
+            menu_entries(&view, cx),
+            ["make-status", "make-stash", "make-stage"]
+        );
+    }
+
+    // SOLO: a space typed in the history search is part of the query: the
+    // menu stays open, lists what matches and doesn't turn into the
+    // completions of the next argument.
+    #[gpui::test]
+    async fn test_history_search_keeps_menu_open_when_typing_a_space(cx: &mut TestAppContext) {
+        let (terminal, view, cx) = terminal_with_view(cx).await;
+        write(&terminal, SHELL_PROMPT, cx);
+        set_completer(&view, &["build", "bench"], false, cx);
+        push_history(
+            &view,
+            &["cargo build --release", "cargo build", "cargo test"],
+            cx,
+        );
+        cx.simulate_keystrokes("ctrl-r");
+        cx.run_until_parked();
+        cx.simulate_input("cargo");
+        cx.run_until_parked();
+        cx.simulate_input(" ");
+        cx.run_until_parked();
+        assert!(menu_visible(&view, cx));
+        assert_eq!(
+            menu_entries(&view, cx),
+            ["cargo test", "cargo build", "cargo build --release"]
+        );
+        cx.simulate_input("build");
+        cx.executor().advance_clock(AS_YOU_TYPE_DELAY + FULL_COMPLETIONS_WAIT);
+        cx.run_until_parked();
+        assert!(menu_visible(&view, cx));
+        assert_eq!(
+            menu_entries(&view, cx),
+            ["cargo build", "cargo build --release"]
+        );
+        assert_eq!(input_text(&view, cx), "cargo build");
+
+        // Deleting everything lists the whole history again, newest first.
+        for _ in 0.."cargo build".len() {
+            cx.simulate_keystrokes("backspace");
+        }
+        cx.run_until_parked();
+        assert_eq!(
+            menu_entries(&view, cx),
+            ["cargo test", "cargo build", "cargo build --release"]
+        );
+
+        take_input_log(&terminal, cx);
+        cx.simulate_keystrokes("escape");
+        cx.run_until_parked();
+        assert!(!menu_visible(&view, cx));
+        // Once closed, a space is a space again: the shell's completions.
+        cx.simulate_input("cargo ");
+        cx.run_until_parked();
+        assert!(!menu_visible(&view, cx));
+        assert!(take_input_log(&terminal, cx).is_empty());
+    }
+
+    // SOLO: other menus close on a space as before.
+    #[gpui::test]
+    async fn test_shell_completions_close_on_a_space(cx: &mut TestAppContext) {
+        let (terminal, view, cx) = terminal_with_view(cx).await;
+        write(&terminal, SHELL_PROMPT, cx);
+        set_completer(&view, &["status", "stash"], false, cx);
+        cx.simulate_input("foo st");
+        cx.run_until_parked();
+        cx.simulate_keystrokes("tab");
+        cx.run_until_parked();
+        assert!(menu_visible(&view, cx));
+        cx.simulate_input(" ");
+        cx.run_until_parked();
+        assert!(!menu_visible(&view, cx));
+    }
+
+    // SOLO: the history order leaves the shell's completions as they were.
+    #[gpui::test]
+    async fn test_command_completions_keep_their_order(cx: &mut TestAppContext) {
+        let (terminal, view, cx) = terminal_with_view(cx).await;
+        write(&terminal, SHELL_PROMPT, cx);
+        push_history(&view, &["git checkout main", "git checkout main"], cx);
+        set_completer(&view, &["checkout", "cherry-pick", "cherry"], false, cx);
+        cx.simulate_input("git ch");
+        cx.run_until_parked();
+        cx.simulate_keystrokes("tab");
+        cx.run_until_parked();
+        assert_eq!(
+            menu_entries(&view, cx),
+            ["cherry", "cherry-pick", "checkout"]
+        );
     }
 
     fn menu_visible(view: &Entity<TerminalView>, cx: &mut VisualTestContext) -> bool {

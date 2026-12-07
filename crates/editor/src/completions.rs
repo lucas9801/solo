@@ -405,9 +405,14 @@ impl Editor {
 
         drop(multibuffer_snapshot);
 
+        let menu_kept_open = matches!(
+            requested_source,
+            Some(CompletionsMenuSource::Normal) | None
+        ) && self.completions_menu_kept_open();
+
         // Hide the current completions menu when query is empty. Without this, cached
         // completions from before the trigger char may be reused (#32774).
-        if query.is_none() && menu_is_open && !is_showing_snippet_choices {
+        if query.is_none() && menu_is_open && !is_showing_snippet_choices && !menu_kept_open {
             self.hide_context_menu(window, cx);
         }
 
@@ -448,6 +453,9 @@ impl Editor {
                     window,
                     cx,
                 );
+            }
+            if menu_kept_open {
+                return;
             }
             // When `is_incomplete` is false, no need to re-query completions when the current query
             // is a suffix of the initial query.
@@ -744,6 +752,7 @@ impl Editor {
                         query.unwrap_or_default(),
                         buffer_position,
                         &buffer,
+                        provider.clone(),
                         cx,
                     );
                     (menu, matches_task)
@@ -839,6 +848,22 @@ impl Editor {
             return f(None);
         }
         f(Some(completions_menu))
+    }
+
+    /// SOLO: whether the provider keeps the open completions menu showing
+    /// whatever is typed, filtering what it has (see
+    /// `CompletionProvider::keep_menu_open`).
+    pub(super) fn completions_menu_kept_open(&self) -> bool {
+        let Some(provider) = self.completion_provider.as_ref() else {
+            return false;
+        };
+        match self.context_menu.borrow().as_ref() {
+            Some(CodeContextMenu::Completions(menu)) => {
+                menu.source == CompletionsMenuSource::Normal
+                    && provider.keep_menu_open(&menu.completions.borrow())
+            }
+            _ => false,
+        }
     }
 
     fn completion_query(buffer: &MultiBufferSnapshot, position: impl ToOffset) -> Option<String> {
@@ -1196,6 +1221,18 @@ pub trait CompletionProvider {
 
     fn sort_completions(&self) -> bool {
         true
+    }
+
+    /// SOLO: reorders the matches of a menu that isn't sorted
+    /// (`sort_completions` is false) after a typed query filtered them. They
+    /// come best match first and, by default, stay so.
+    fn sort_matches(&self, _matches: &mut [StringMatch], _completions: &[Completion]) {}
+
+    /// SOLO: whether an open menu of these completions keeps showing whatever
+    /// is typed (spaces too) while the cursor stays where it was typing,
+    /// filtering them, instead of closing or asking for new completions.
+    fn keep_menu_open(&self, _completions: &[Completion]) -> bool {
+        false
     }
 
     fn filter_completions(&self) -> bool {

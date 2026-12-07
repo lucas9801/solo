@@ -15903,6 +15903,7 @@ dependencies = [
  "editor",
  "file_content",
  "futures 0.3.34",
+ "fuzzy",
  "gpui",
  "itertools 0.14.0",
  "language",
