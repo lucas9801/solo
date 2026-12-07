@@ -727,6 +727,10 @@ where you were typing. It never presses Enter for you.
   Code, then Pi, oh-my-pi, Kilo Code CLI, Kimi Code CLI and MastraCode; "No
   agents found" when none is), **Install Agents…** and the file finder. With the column hidden (Ctrl+`) and no
   files open, the editor area shows the same shortcuts.
+- **Split Pane** in the terminal column (Split Right, Left, Up or Down, or
+  Ctrl+Shift+5) moves the current terminal to the new pane; what runs in it
+  keeps running. When it's the only terminal in its pane, a new terminal in
+  the same directory opens on the other side.
 - The button at the right end of the terminal column's tab bar hides the
   column (Ctrl+J); its terminals and agents keep running. The terminal icon
   at the top of the activity bar on the left shows it again (or Ctrl+J), and

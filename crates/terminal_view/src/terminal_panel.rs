@@ -607,6 +607,12 @@ impl TerminalPanel {
             }
             &pane::Event::Split { direction, mode } => {
                 match mode {
+                    // SOLO: splitting a terminal pane (the split button's menu,
+                    // pane::SplitRight and the rest) moves its terminal to the
+                    // new pane rather than starting another one.
+                    SplitMode::ClonePane if pane.read(cx).items_len() > 0 => {
+                        self.split_moving_active_terminal(pane, direction, window, cx);
+                    }
                     SplitMode::ClonePane | SplitMode::EmptyPane => {
                         let clone = matches!(mode, SplitMode::ClonePane);
                         let new_pane = self.new_pane_with_active_terminal(clone, window, cx);
@@ -655,6 +661,124 @@ impl TerminalPanel {
 
             _ => {}
         }
+    }
+
+    /// SOLO: what splitting a terminal pane does. The pane's active terminal
+    /// goes to a new pane on the `direction` side, focused, with its pin and
+    /// the pane's zoom. A pane with no other terminal keeps it and gets a new
+    /// one, in its directory, on the other side.
+    fn split_moving_active_terminal(
+        &mut self,
+        pane: &Entity<Pane>,
+        direction: SplitDirection,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let (items_len, is_zoomed, was_pinned) = {
+            let pane = pane.read(cx);
+            (
+                pane.items_len(),
+                pane.is_zoomed(),
+                pane.active_item_index() < pane.pinned_count(),
+            )
+        };
+        if items_len <= 1 {
+            let new_pane = self.new_pane_beside_active_terminal(pane, window, cx);
+            let pane = pane.clone();
+            cx.spawn_in(window, async move |panel, cx| {
+                let Some(new_pane) = new_pane.await else {
+                    return;
+                };
+                panel
+                    .update_in(cx, |panel, window, cx| {
+                        panel
+                            .center
+                            .split(&pane, &new_pane, direction.opposite(), cx);
+                        pane.update(cx, |pane, cx| pane.focus_active_item(window, cx));
+                        panel.serialize(cx);
+                    })
+                    .ok();
+            })
+            .detach();
+            return;
+        }
+        let Ok(project) = self
+            .workspace
+            .read_with(cx, |workspace, _| workspace.project().clone())
+        else {
+            return;
+        };
+        let Some(item) = pane.update(cx, |pane, cx| pane.take_active_item(window, cx)) else {
+            return;
+        };
+        let new_pane = new_terminal_pane(self.workspace.clone(), project, is_zoomed, window, cx);
+        new_pane.update(cx, |new_pane, cx| {
+            new_pane.add_item(item, true, true, None, window, cx);
+            if was_pinned {
+                new_pane.set_pinned_count(1);
+            }
+        });
+        self.center.split(pane, &new_pane, direction, cx);
+        window.focus(&new_pane.focus_handle(cx), cx);
+        self.serialize(cx);
+    }
+
+    /// SOLO: a pane with a new terminal in the directory of `pane`'s active
+    /// terminal (the default one when it has none), zoomed as `pane` is. A
+    /// new shell rather than a clone of the terminal: a clone would share
+    /// its terminal id (`SOLO_TERMINAL_ID`).
+    fn new_pane_beside_active_terminal(
+        &mut self,
+        pane: &Entity<Pane>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> Task<Option<Entity<Pane>>> {
+        let Some(workspace) = self.workspace.upgrade() else {
+            return Task::ready(None);
+        };
+        let workspace = workspace.read(cx);
+        let database_id = workspace.database_id();
+        let weak_workspace = self.workspace.clone();
+        let project = workspace.project().clone();
+        let pane = pane.read(cx);
+        let working_directory = pane
+            .active_item()
+            .and_then(|item| item.downcast::<TerminalView>())
+            .and_then(|terminal_view| {
+                terminal_view
+                    .read(cx)
+                    .terminal()
+                    .read(cx)
+                    .working_directory()
+            })
+            .or_else(|| default_working_directory(workspace, cx));
+        let is_zoomed = pane.is_zoomed();
+        let terminal = project.update(cx, |project, cx| {
+            project.create_terminal_shell(working_directory, cx)
+        });
+        cx.spawn_in(window, async move |panel, cx| {
+            let terminal = terminal.await.log_err()?;
+            panel
+                .update_in(cx, move |_, window, cx| {
+                    let terminal_view = Box::new(cx.new(|cx| {
+                        TerminalView::new(
+                            terminal,
+                            weak_workspace.clone(),
+                            database_id,
+                            project.downgrade(),
+                            window,
+                            cx,
+                        )
+                    }));
+                    let pane = new_terminal_pane(weak_workspace, project, is_zoomed, window, cx);
+                    pane.update(cx, |pane, cx| {
+                        pane.add_item(terminal_view, true, true, None, window, cx);
+                    });
+                    Some(pane)
+                })
+                .ok()
+                .flatten()
+        })
     }
 
     fn new_pane_with_active_terminal(
@@ -2041,7 +2165,7 @@ mod tests {
     use pretty_assertions::assert_eq;
     use project::FakeFs;
     use settings::SettingsStore;
-    use workspace::{MultiWorkspace, WorkspaceId};
+    use workspace::{Member, MultiWorkspace, WorkspaceId};
 
     #[test]
     fn test_prepare_empty_task() {
@@ -2816,6 +2940,517 @@ mod tests {
         assert_eq!(
             terminal_panel.read_with(cx, |panel, _| panel.center.panes().len()),
             2
+        );
+        assert_terminal_menus(&terminal_panel, false, cx);
+    }
+
+    /// SOLO: how splitting a terminal pane is asked for.
+    #[derive(Clone, Copy, Debug)]
+    enum SplitTrigger {
+        /// The tab bar's split button, and one of its menu's entries.
+        Menu,
+        /// The pane's split action, from the focused terminal.
+        Action,
+    }
+
+    const MENU_DIRECTIONS: [SplitDirection; 4] = [
+        SplitDirection::Right,
+        SplitDirection::Left,
+        SplitDirection::Up,
+        SplitDirection::Down,
+    ];
+
+    /// SOLO: a panel with `count` terminals in one pane, the last active and
+    /// focused, started in `cwd`.
+    async fn panel_with_terminals(
+        count: usize,
+        cwd: Option<PathBuf>,
+        cx: &mut TestAppContext,
+    ) -> (gpui::WindowHandle<MultiWorkspace>, Entity<TerminalPanel>) {
+        let (window_handle, terminal_panel) = init_workspace_with_panel(cx).await;
+        for _ in 0..count {
+            window_handle
+                .update(cx, |_, window, cx| {
+                    terminal_panel.update(cx, |panel, cx| {
+                        panel.add_terminal_shell(
+                            false,
+                            cwd.clone(),
+                            RevealStrategy::Always,
+                            window,
+                            cx,
+                        )
+                    })
+                })
+                .unwrap()
+                .await
+                .unwrap();
+            cx.run_until_parked();
+        }
+        (window_handle, terminal_panel)
+    }
+
+    fn pane_terminals(pane: &Entity<Pane>, cx: &VisualTestContext) -> Vec<Entity<TerminalView>> {
+        pane.read_with(cx, |pane, _| {
+            pane.items()
+                .filter_map(|item| item.downcast::<TerminalView>())
+                .collect()
+        })
+    }
+
+    fn all_panel_terminals(
+        terminal_panel: &Entity<TerminalPanel>,
+        cx: &VisualTestContext,
+    ) -> Vec<Entity<TerminalView>> {
+        let panes: Vec<_> = terminal_panel.read_with(cx, |panel, _| {
+            panel.center.panes().into_iter().cloned().collect()
+        });
+        panes
+            .iter()
+            .flat_map(|pane| pane_terminals(pane, cx))
+            .collect()
+    }
+
+    /// SOLO: the panel's two panes, in the order they're laid out along
+    /// `axis`, when it has been split once.
+    fn split_layout(
+        terminal_panel: &Entity<TerminalPanel>,
+        cx: &VisualTestContext,
+    ) -> (gpui::Axis, Entity<Pane>, Entity<Pane>) {
+        terminal_panel.read_with(cx, |panel, _| match &panel.center.root {
+            Member::Axis(axis) => match axis.members.as_slice() {
+                [Member::Pane(first), Member::Pane(second)] => {
+                    (axis.axis, first.clone(), second.clone())
+                }
+                _ => panic!("expected two panes side by side"),
+            },
+            Member::Pane(_) => panic!("the panel wasn't split"),
+        })
+    }
+
+    /// SOLO: splits the panel's active pane towards `direction`, as `trigger`
+    /// does it.
+    fn split_terminal_pane(
+        terminal_panel: &Entity<TerminalPanel>,
+        direction: SplitDirection,
+        trigger: SplitTrigger,
+        cx: &mut VisualTestContext,
+    ) {
+        let pane = terminal_panel.read_with(cx, |panel, _| panel.active_pane.clone());
+        pane.update_in(cx, |pane, window, cx| pane.focus_active_item(window, cx));
+        cx.run_until_parked();
+        match trigger {
+            SplitTrigger::Menu => {
+                let handle =
+                    pane.read_with(cx, |pane, _| pane.split_item_context_menu_handle.clone());
+                cx.update(|window, cx| handle.show(window, cx));
+                cx.run_until_parked();
+                let menu = handle.menu().expect("the split menu didn't open");
+                let index = MENU_DIRECTIONS
+                    .iter()
+                    .position(|menu_direction| *menu_direction == direction)
+                    .unwrap();
+                menu.update_in(cx, |menu, window, cx| {
+                    let labels: Vec<String> = menu
+                        .entry_labels()
+                        .iter()
+                        .map(|label| label.to_string())
+                        .collect();
+                    assert_eq!(labels, ["Split Right", "Split Left", "Split Up", "Split Down"]);
+                    menu.select_first(&menu::SelectFirst, window, cx);
+                    for _ in 0..index {
+                        menu.select_next(&menu::SelectNext, window, cx);
+                    }
+                    menu.confirm(&menu::Confirm, window, cx);
+                });
+            }
+            SplitTrigger::Action => {
+                let action = match direction {
+                    SplitDirection::Right => SplitRight::default().boxed_clone(),
+                    SplitDirection::Left => SplitLeft::default().boxed_clone(),
+                    SplitDirection::Up => SplitUp::default().boxed_clone(),
+                    SplitDirection::Down => SplitDown::default().boxed_clone(),
+                };
+                cx.update(|window, cx| window.dispatch_action(action, cx));
+            }
+        }
+        cx.run_until_parked();
+    }
+
+    /// SOLO: what a split with two terminals in the pane must leave: the
+    /// active one alone in a new pane on the `direction` side, focused, the
+    /// other where it was, no terminal more or less.
+    fn assert_moved(
+        terminal_panel: &Entity<TerminalPanel>,
+        direction: SplitDirection,
+        kept: &Entity<TerminalView>,
+        moved: &Entity<TerminalView>,
+        cx: &mut VisualTestContext,
+    ) {
+        let context = format!("split {direction:?}");
+        let (axis, first, second) = split_layout(terminal_panel, cx);
+        assert_eq!(axis, direction.axis(), "{context}");
+        let (new_pane, old_pane) = if direction.increasing() {
+            (second, first)
+        } else {
+            (first, second)
+        };
+        assert_eq!(pane_terminals(&new_pane, cx), [moved.clone()], "{context}");
+        assert_eq!(pane_terminals(&old_pane, cx), [kept.clone()], "{context}");
+        assert_eq!(all_panel_terminals(terminal_panel, cx).len(), 2, "{context}");
+        let moved_focused =
+            cx.update(|window, cx| moved.focus_handle(cx).contains_focused(window, cx));
+        assert!(moved_focused, "{context}: the moved terminal has the focus");
+        assert_eq!(
+            terminal_panel.read_with(cx, |panel, _| panel.active_pane.clone()),
+            new_pane,
+            "{context}"
+        );
+    }
+
+    /// SOLO: splitting a pane of two terminals moves the active one to the
+    /// new pane, the same terminal, whichever direction and whether the menu
+    /// or the action does it.
+    #[gpui::test]
+    async fn test_split_moves_active_terminal_to_new_pane(cx: &mut TestAppContext) {
+        cx.executor().allow_parking();
+        init_test(cx);
+        for trigger in [SplitTrigger::Menu, SplitTrigger::Action] {
+            for direction in MENU_DIRECTIONS {
+                let (window_handle, terminal_panel) = panel_with_terminals(2, None, cx).await;
+                let cx = &mut VisualTestContext::from_window(window_handle.into(), cx);
+                let pane = terminal_panel.read_with(cx, |panel, _| panel.active_pane.clone());
+                let terminals = pane_terminals(&pane, cx);
+                assert_eq!(terminals.len(), 2);
+                let active = pane
+                    .read_with(cx, |pane, _| pane.active_item())
+                    .and_then(|item| item.downcast::<TerminalView>())
+                    .unwrap();
+                let kept = terminals
+                    .iter()
+                    .find(|terminal| **terminal != active)
+                    .unwrap()
+                    .clone();
+                let shell = active.read_with(cx, |view, _| view.terminal().clone());
+                let pid = shell.read_with(cx, |terminal, _| terminal.pid());
+
+                split_terminal_pane(&terminal_panel, direction, trigger, cx);
+
+                assert_moved(&terminal_panel, direction, &kept, &active, cx);
+                assert_eq!(
+                    active.read_with(cx, |view, _| view.terminal().clone()),
+                    shell,
+                    "the same shell"
+                );
+                assert_eq!(
+                    shell.read_with(cx, |terminal, _| terminal.pid()),
+                    pid,
+                    "the same process"
+                );
+                cx.update(|window, _| window.remove_window());
+                cx.run_until_parked();
+            }
+        }
+    }
+
+    /// SOLO: the keys bound to splitting (ctrl-shift-5 in a terminal, ctrl-k
+    /// and an arrow in a pane) do what the menu does.
+    #[cfg(not(target_os = "macos"))]
+    #[gpui::test]
+    async fn test_split_keys_move_active_terminal(cx: &mut TestAppContext) {
+        cx.executor().allow_parking();
+        init_test(cx);
+        cx.update(|cx| {
+            cx.bind_keys(
+                settings::KeymapFile::load_asset_allow_partial_failure(
+                    settings::DEFAULT_KEYMAP_PATH,
+                    cx,
+                )
+                .unwrap(),
+            )
+        });
+        for (keys, direction) in [
+            ("ctrl-shift-5", SplitDirection::Right),
+            ("ctrl-k right", SplitDirection::Right),
+            ("ctrl-k left", SplitDirection::Left),
+            ("ctrl-k up", SplitDirection::Up),
+            ("ctrl-k down", SplitDirection::Down),
+        ] {
+            let (window_handle, terminal_panel) = panel_with_terminals(2, None, cx).await;
+            let cx = &mut VisualTestContext::from_window(window_handle.into(), cx);
+            let pane = terminal_panel.read_with(cx, |panel, _| panel.active_pane.clone());
+            let terminals = pane_terminals(&pane, cx);
+            let active = pane
+                .read_with(cx, |pane, _| pane.active_item())
+                .and_then(|item| item.downcast::<TerminalView>())
+                .unwrap();
+            let kept = terminals
+                .iter()
+                .find(|terminal| **terminal != active)
+                .unwrap()
+                .clone();
+            pane.update_in(cx, |pane, window, cx| pane.focus_active_item(window, cx));
+            cx.run_until_parked();
+
+            cx.simulate_keystrokes(keys);
+            cx.run_until_parked();
+
+            assert_moved(&terminal_panel, direction, &kept, &active, cx);
+            cx.update(|window, _| window.remove_window());
+            cx.run_until_parked();
+        }
+    }
+
+    /// SOLO: what the terminal reports as its directory, once it does.
+    fn reported_directory(
+        terminal: &Entity<Terminal>,
+        cx: &mut VisualTestContext,
+    ) -> Option<PathBuf> {
+        for _ in 0..200 {
+            if let Some(directory) =
+                terminal.read_with(cx, |terminal, _| terminal.working_directory())
+            {
+                return Some(directory);
+            }
+            // Real time: the shell runs on its own.
+            std::thread::sleep(Duration::from_millis(50));
+            cx.run_until_parked();
+        }
+        None
+    }
+
+    /// SOLO: a pane with one terminal keeps it, on the side split towards,
+    /// and gets a new one, in its directory, on the other side.
+    #[gpui::test]
+    async fn test_split_of_lone_terminal_opens_one_beside_it(cx: &mut TestAppContext) {
+        cx.executor().allow_parking();
+        init_test(cx);
+        let directory = tempfile::tempdir().unwrap();
+        let directory_path = std::fs::canonicalize(directory.path()).unwrap();
+        for trigger in [SplitTrigger::Menu, SplitTrigger::Action] {
+            for direction in MENU_DIRECTIONS {
+                let context = format!("split {direction:?} by {trigger:?}");
+                let (window_handle, terminal_panel) =
+                    panel_with_terminals(1, Some(directory.path().to_path_buf()), cx).await;
+                let cx = &mut VisualTestContext::from_window(window_handle.into(), cx);
+                let pane = terminal_panel.read_with(cx, |panel, _| panel.active_pane.clone());
+                let [original] = pane_terminals(&pane, cx).try_into().unwrap();
+                // Where the shell says it is, as Solo's shell integration does.
+                let uri = format!(
+                    "\x1b]7;file:///{}\x07",
+                    directory.path().to_string_lossy().replace('\\', "/")
+                );
+                original.update(cx, |view, cx| {
+                    view.terminal()
+                        .update(cx, |terminal, cx| terminal.write_raw_output(uri.as_bytes(), cx))
+                });
+                let original_terminal = original.read_with(cx, |view, _| view.terminal().clone());
+                assert!(reported_directory(&original_terminal, cx).is_some());
+
+                split_terminal_pane(&terminal_panel, direction, trigger, cx);
+
+                let (axis, first, second) = split_layout(&terminal_panel, cx);
+                assert_eq!(axis, direction.axis(), "{context}");
+                let (original_pane, other_pane) = if direction.increasing() {
+                    (second, first)
+                } else {
+                    (first, second)
+                };
+                assert_eq!(original_pane, pane, "{context}: the pane stays");
+                assert_eq!(
+                    pane_terminals(&original_pane, cx),
+                    [original.clone()],
+                    "{context}"
+                );
+                let [new_terminal] = pane_terminals(&other_pane, cx).try_into().unwrap();
+                assert_ne!(new_terminal, original, "{context}");
+                assert_eq!(all_panel_terminals(&terminal_panel, cx).len(), 2, "{context}");
+                let original_focused = cx.update(|window, cx| {
+                    original.focus_handle(cx).contains_focused(window, cx)
+                });
+                assert!(original_focused, "{context}: the terminal keeps the focus");
+
+                let new_terminal = new_terminal.read_with(cx, |view, _| view.terminal().clone());
+                let new_directory = reported_directory(&new_terminal, cx)
+                    .and_then(|directory| std::fs::canonicalize(directory).ok());
+                assert_eq!(new_directory, Some(directory_path.clone()), "{context}");
+                let terminal_id = |terminal: &Entity<Terminal>, cx: &VisualTestContext| {
+                    terminal.read_with(cx, |terminal, _| {
+                        terminal
+                            .shell_integration()
+                            .terminal_id()
+                            .map(str::to_string)
+                    })
+                };
+                if let Some(original_id) = terminal_id(&original_terminal, cx) {
+                    assert_ne!(
+                        terminal_id(&new_terminal, cx),
+                        Some(original_id),
+                        "{context}: a terminal of its own, not a clone sharing the id"
+                    );
+                }
+                cx.update(|window, _| window.remove_window());
+                cx.run_until_parked();
+            }
+        }
+    }
+
+    /// SOLO: an agent's terminal moves with what it runs: the same terminal
+    /// and process, its status, its pin, the pane's zoom.
+    #[gpui::test]
+    async fn test_split_keeps_agent_running_in_moved_terminal(cx: &mut TestAppContext) {
+        use crate::agent_status::AgentStatus;
+
+        cx.executor().allow_parking();
+        init_test(cx);
+        let (window_handle, terminal_panel) = panel_with_terminals(1, None, cx).await;
+        let cx = &mut VisualTestContext::from_window(window_handle.into(), cx);
+        let pane = terminal_panel.read_with(cx, |panel, _| panel.active_pane.clone());
+        // The agent's terminal shows what the test writes, not a shell whose
+        // prompt would tell its status apart.
+        let agent = pane.update_in(cx, |pane, window, cx| {
+            let workspace = terminal_panel.read(cx).workspace.clone();
+            let project = workspace
+                .read_with(cx, |workspace, _| workspace.project().downgrade())
+                .unwrap();
+            let terminal = cx.new(|cx| {
+                terminal::TerminalBuilder::new_display_only(
+                    terminal::terminal_settings::CursorShape::default(),
+                    terminal::terminal_settings::AlternateScroll::On,
+                    None,
+                    0,
+                    cx.background_executor(),
+                    util::paths::PathStyle::local(),
+                )
+                .subscribe(cx)
+            });
+            let agent = cx.new(|cx| TerminalView::new(terminal, workspace, None, project, window, cx));
+            pane.add_item(Box::new(agent.clone()), true, true, None, window, cx);
+            agent
+        });
+        cx.run_until_parked();
+        // An agent at work, as its shell and its screen show it.
+        let write = |bytes: &[u8], cx: &mut VisualTestContext| {
+            agent.update(cx, |view, cx| {
+                view.terminal()
+                    .update(cx, |terminal, cx| terminal.write_raw_output(bytes, cx))
+            });
+            cx.run_until_parked();
+        };
+        write(b"]133;A$ ]133;B", cx);
+        // Output right after input or a resize is the program answering it.
+        std::thread::sleep(Duration::from_millis(500));
+        write(b"aider
+]633;E;aider]133;Cspinner", cx);
+        pane.update_in(cx, |pane, window, cx| {
+            pane.focus_active_item(window, cx);
+            window.dispatch_action(workspace::TogglePinTab.boxed_clone(), cx);
+        });
+        cx.run_until_parked();
+        assert_eq!(pane.read_with(cx, |pane, _| pane.pinned_count()), 1);
+        pane.update(cx, |pane, cx| pane.set_zoomed(true, cx));
+        let terminal = agent.read_with(cx, |view, _| view.terminal().clone());
+        let pid = terminal.read_with(cx, |terminal, _| terminal.pid());
+        let status = |cx: &mut VisualTestContext| {
+            agent.read_with(cx, |view, _| {
+                view.agent_status()
+                    .map(|(name, status)| (name.to_string(), status))
+            })
+        };
+        assert_eq!(
+            status(cx),
+            Some(("aider".to_string(), AgentStatus::Working)),
+            "before the split"
+        );
+        let terminal_id = terminal.read_with(cx, |terminal, _| {
+            terminal.shell_integration().terminal_id().map(str::to_string)
+        });
+
+        split_terminal_pane(&terminal_panel, SplitDirection::Right, SplitTrigger::Menu, cx);
+
+        let (_, left, right) = split_layout(&terminal_panel, cx);
+        assert_eq!(pane_terminals(&right, cx), [agent.clone()]);
+        assert_eq!(left, pane);
+        assert_eq!(
+            agent.read_with(cx, |view, _| view.terminal().clone()),
+            terminal,
+            "the same terminal"
+        );
+        assert_eq!(terminal.read_with(cx, |terminal, _| terminal.pid()), pid);
+        assert_eq!(
+            terminal.read_with(cx, |terminal, _| {
+                terminal.shell_integration().terminal_id().map(str::to_string)
+            }),
+            terminal_id
+        );
+        assert_eq!(
+            status(cx),
+            Some(("aider".to_string(), AgentStatus::Working)),
+            "after the split"
+        );
+        assert_eq!(right.read_with(cx, |pane, _| pane.pinned_count()), 1, "pinned");
+        assert_eq!(left.read_with(cx, |pane, _| pane.pinned_count()), 0);
+        assert!(right.read_with(cx, |pane, _| pane.is_zoomed()), "zoomed");
+    }
+
+    /// SOLO: the split is saved as the panel lays it out, and comes back so
+    /// after a restart.
+    #[gpui::test]
+    async fn test_split_terminal_layout_is_restored(cx: &mut TestAppContext) {
+        cx.executor().allow_parking();
+        init_test(cx);
+        let (window_handle, terminal_panel) = panel_with_terminals(2, None, cx).await;
+        let serialized = {
+            let cx = &mut VisualTestContext::from_window(window_handle.into(), cx);
+            let pane = terminal_panel.read_with(cx, |panel, _| panel.active_pane.clone());
+            let moved = pane
+                .read_with(cx, |pane, _| pane.active_item())
+                .and_then(|item| item.downcast::<TerminalView>())
+                .unwrap();
+            let kept = pane_terminals(&pane, cx)
+                .into_iter()
+                .find(|terminal| *terminal != moved)
+                .unwrap();
+            split_terminal_pane(&terminal_panel, SplitDirection::Right, SplitTrigger::Action, cx);
+            let serialized = terminal_panel.update(cx, |panel, cx| {
+                serialize_pane_group(&panel.center, &panel.active_pane, cx)
+            });
+            let SerializedPaneGroup::Group { axis, children, .. } = &serialized else {
+                panic!("not saved as split: {serialized:?}");
+            };
+            assert_eq!(axis.0, gpui::Axis::Horizontal);
+            let item_ids: Vec<_> = children
+                .iter()
+                .map(|child| match child {
+                    SerializedPaneGroup::Pane(pane) => (pane.children.clone(), pane.active),
+                    SerializedPaneGroup::Group { .. } => panic!("nested group"),
+                })
+                .collect();
+            assert_eq!(
+                item_ids,
+                [
+                    (vec![kept.entity_id().as_u64()], false),
+                    (vec![moved.entity_id().as_u64()], true),
+                ]
+            );
+            cx.update(|window, _| window.remove_window());
+            cx.run_until_parked();
+            serialized
+        };
+
+        let (window_handle, terminal_panel) = restore_panel(
+            SerializedItems::WithSplits(serialized),
+            Assistant::NeverSet,
+            cx,
+        )
+        .await;
+        let cx = &mut VisualTestContext::from_window(window_handle.into(), cx);
+        let (axis, left, right) = split_layout(&terminal_panel, cx);
+        assert_eq!(axis, gpui::Axis::Horizontal);
+        assert_eq!(pane_terminals(&left, cx).len(), 1);
+        assert_eq!(pane_terminals(&right, cx).len(), 1);
+        assert_eq!(
+            terminal_panel.read_with(cx, |panel, _| panel.active_pane.clone()),
+            right
         );
         assert_terminal_menus(&terminal_panel, false, cx);
     }
