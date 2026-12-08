@@ -3094,8 +3094,8 @@ mod tests {
         } else {
             (first, second)
         };
-        assert_eq!(pane_terminals(&new_pane, cx), [moved.clone()], "{context}");
-        assert_eq!(pane_terminals(&old_pane, cx), [kept.clone()], "{context}");
+        assert_eq!(pane_terminals(&new_pane, cx), std::slice::from_ref(moved), "{context}");
+        assert_eq!(pane_terminals(&old_pane, cx), std::slice::from_ref(kept), "{context}");
         assert_eq!(all_panel_terminals(terminal_panel, cx).len(), 2, "{context}");
         let moved_focused =
             cx.update(|window, cx| moved.focus_handle(cx).contains_focused(window, cx));
@@ -3258,7 +3258,7 @@ mod tests {
                 assert_eq!(original_pane, pane, "{context}: the pane stays");
                 assert_eq!(
                     pane_terminals(&original_pane, cx),
-                    [original.clone()],
+                    std::slice::from_ref(&original),
                     "{context}"
                 );
                 let [new_terminal] = pane_terminals(&other_pane, cx).try_into().unwrap();
@@ -3368,7 +3368,7 @@ mod tests {
         split_terminal_pane(&terminal_panel, SplitDirection::Right, SplitTrigger::Menu, cx);
 
         let (_, left, right) = split_layout(&terminal_panel, cx);
-        assert_eq!(pane_terminals(&right, cx), [agent.clone()]);
+        assert_eq!(pane_terminals(&right, cx), std::slice::from_ref(&agent));
         assert_eq!(left, pane);
         assert_eq!(
             agent.read_with(cx, |view, _| view.terminal().clone()),
