@@ -745,7 +745,7 @@ impl TerminalPanel {
         let weak_workspace = self.workspace.clone();
         let project = workspace.project().clone();
         let pane = pane.read(cx);
-        let working_directory = pane
+        let reported_directory = pane
             .active_item()
             .and_then(|item| item.downcast::<TerminalView>())
             .and_then(|terminal_view| {
@@ -754,11 +754,23 @@ impl TerminalPanel {
                     .terminal()
                     .read(cx)
                     .working_directory()
-            })
-            .or_else(|| default_working_directory(workspace, cx));
+            });
+        // SOLO: a terminal on the remote host reports no directory (see
+        // `Terminal::working_directory`), so one of a remote project that
+        // reports one runs on this computer: the new one does too, as a
+        // local terminal does (in Solo's own directory, not a path of the
+        // remote host's).
+        let local_in_remote_project =
+            reported_directory.is_some() && project.read(cx).is_via_remote_server();
+        let working_directory =
+            reported_directory.or_else(|| default_working_directory(workspace, cx));
         let is_zoomed = pane.is_zoomed();
         let terminal = project.update(cx, |project, cx| {
-            project.create_terminal_shell(working_directory, cx)
+            if local_in_remote_project {
+                project.create_local_terminal(cx)
+            } else {
+                project.create_terminal_shell(working_directory, cx)
+            }
         });
         cx.spawn_in(window, async move |panel, cx| {
             let terminal = terminal.await.log_err()?;
@@ -3182,6 +3194,7 @@ mod tests {
                     .clone();
                 let shell = active.read_with(cx, |view, _| view.terminal().clone());
                 let pid = shell.read_with(cx, |terminal, _| terminal.pid());
+                assert!(pid.is_some(), "the shell runs as a process");
 
                 split_terminal_pane(&terminal_panel, direction, trigger, cx);
 
@@ -3332,21 +3345,93 @@ mod tests {
                             .map(str::to_string)
                     })
                 };
-                if let Some(original_id) = terminal_id(&original_terminal, cx) {
-                    assert_ne!(
-                        terminal_id(&new_terminal, cx),
-                        Some(original_id),
-                        "{context}: a terminal of its own, not a clone sharing the id"
-                    );
-                }
+                let original_id = terminal_id(&original_terminal, cx);
+                let new_id = terminal_id(&new_terminal, cx);
+                assert!(original_id.is_some(), "{context}: the terminal has an id");
+                assert!(new_id.is_some(), "{context}: the new terminal has an id");
+                assert_ne!(
+                    new_id, original_id,
+                    "{context}: a terminal of its own, not a clone sharing the id"
+                );
                 cx.update(|window, _| window.remove_window());
                 cx.run_until_parked();
             }
         }
     }
 
-    /// SOLO: an agent's terminal moves with what it runs: the same terminal
-    /// and process, its status, its pin, the pane's zoom.
+    /// SOLO: in a remote project, splitting a pane whose only terminal runs
+    /// on this computer (a local terminal) opens another local terminal, not
+    /// a shell on the remote host given a path of this computer.
+    #[gpui::test]
+    async fn test_split_of_lone_local_terminal_in_remote_project(
+        cx: &mut TestAppContext,
+        server_cx: &mut TestAppContext,
+    ) {
+        cx.executor().allow_parking();
+        init_test(cx);
+        let (project, _workspace, window_handle) =
+            crate::tests::init_remote_test_with_window(cx, server_cx).await;
+        assert!(project.read_with(cx, |project, _| project.is_via_remote_server()));
+        let terminal_panel = window_handle
+            .update(cx, |multi_workspace, window, cx| {
+                multi_workspace.workspace().update(cx, |workspace, cx| {
+                    let panel = cx.new(|cx| TerminalPanel::new(workspace, window, cx));
+                    workspace.add_panel(panel.clone(), window, cx);
+                    panel
+                })
+            })
+            .unwrap();
+        window_handle
+            .update(cx, |_, window, cx| {
+                terminal_panel.update(cx, |panel, cx| {
+                    panel.add_terminal_shell(true, None, RevealStrategy::Always, window, cx)
+                })
+            })
+            .unwrap()
+            .await
+            .unwrap();
+        window_handle
+            .update(cx, |multi_workspace, window, cx| {
+                multi_workspace.workspace().update(cx, |workspace, cx| {
+                    workspace.open_panel::<TerminalPanel>(window, cx)
+                })
+            })
+            .unwrap();
+        cx.run_until_parked();
+        let cx = &mut VisualTestContext::from_window(window_handle.into(), cx);
+        let pane = terminal_panel.read_with(cx, |panel, _| panel.active_pane.clone());
+        let [original] = pane_terminals(&pane, cx).try_into().unwrap();
+        let original_terminal = original.read_with(cx, |view, _| view.terminal().clone());
+        // Where the shell says it is, as Solo's shell integration does.
+        let directory = tempfile::tempdir().unwrap();
+        let uri = format!(
+            "\x1b]7;file:///{}\x07",
+            directory.path().to_string_lossy().replace('\\', "/")
+        );
+        original_terminal.update(cx, |terminal, cx| {
+            terminal.write_raw_output(uri.as_bytes(), cx)
+        });
+        assert!(
+            reported_directory(&original_terminal, cx).is_some(),
+            "a local terminal reports its directory"
+        );
+
+        split_terminal_pane(&terminal_panel, SplitDirection::Right, SplitTrigger::Menu, cx);
+
+        let (_, left, right) = split_layout(&terminal_panel, cx);
+        assert_eq!(pane_terminals(&right, cx), std::slice::from_ref(&original));
+        let [new_terminal] = pane_terminals(&left, cx).try_into().unwrap();
+        let new_terminal = new_terminal.read_with(cx, |view, _| view.terminal().clone());
+        // A terminal on the remote host reports none.
+        assert!(
+            reported_directory(&new_terminal, cx).is_some(),
+            "the new terminal runs on this computer"
+        );
+    }
+
+    /// SOLO: an agent's terminal moves with what it runs: the same terminal,
+    /// its status, its pin, the pane's zoom. (That its process goes on is
+    /// tested with a shell in `test_split_moves_active_terminal_to_new_pane`.)
     #[gpui::test]
     async fn test_split_keeps_agent_running_in_moved_terminal(cx: &mut TestAppContext) {
         use crate::agent_status::AgentStatus;
@@ -3374,7 +3459,8 @@ mod tests {
                 )
                 .subscribe(cx)
             });
-            let agent = cx.new(|cx| TerminalView::new(terminal, workspace, None, project, window, cx));
+            let agent =
+                cx.new(|cx| TerminalView::new(terminal, workspace, None, project, window, cx));
             pane.add_item(Box::new(agent.clone()), true, true, None, window, cx);
             agent
         });
@@ -3387,11 +3473,10 @@ mod tests {
             });
             cx.run_until_parked();
         };
-        write(b"]133;A$ ]133;B", cx);
+        write(b"\x1b]133;A\x07$ \x1b]133;B\x07", cx);
         // Output right after input or a resize is the program answering it.
         std::thread::sleep(Duration::from_millis(500));
-        write(b"aider
-]633;E;aider]133;Cspinner", cx);
+        write(b"aider\r\n\x1b]633;E;aider\x07\x1b]133;C\x07spinner", cx);
         pane.update_in(cx, |pane, window, cx| {
             pane.focus_active_item(window, cx);
             window.dispatch_action(workspace::TogglePinTab.boxed_clone(), cx);
@@ -3400,7 +3485,6 @@ mod tests {
         assert_eq!(pane.read_with(cx, |pane, _| pane.pinned_count()), 1);
         pane.update(cx, |pane, cx| pane.set_zoomed(true, cx));
         let terminal = agent.read_with(cx, |view, _| view.terminal().clone());
-        let pid = terminal.read_with(cx, |terminal, _| terminal.pid());
         let status = |cx: &mut VisualTestContext| {
             agent.read_with(cx, |view, _| {
                 view.agent_status()
@@ -3412,10 +3496,6 @@ mod tests {
             Some(("aider".to_string(), AgentStatus::Working)),
             "before the split"
         );
-        let terminal_id = terminal.read_with(cx, |terminal, _| {
-            terminal.shell_integration().terminal_id().map(str::to_string)
-        });
-
         split_terminal_pane(&terminal_panel, SplitDirection::Right, SplitTrigger::Menu, cx);
 
         let (_, left, right) = split_layout(&terminal_panel, cx);
@@ -3425,13 +3505,6 @@ mod tests {
             agent.read_with(cx, |view, _| view.terminal().clone()),
             terminal,
             "the same terminal"
-        );
-        assert_eq!(terminal.read_with(cx, |terminal, _| terminal.pid()), pid);
-        assert_eq!(
-            terminal.read_with(cx, |terminal, _| {
-                terminal.shell_integration().terminal_id().map(str::to_string)
-            }),
-            terminal_id
         );
         assert_eq!(
             status(cx),

@@ -3912,6 +3912,19 @@ mod tests {
         cx: &mut TestAppContext,
         server_cx: &mut TestAppContext,
     ) -> (Entity<Project>, Entity<Workspace>) {
+        let (project, workspace, _) = init_remote_test_with_window(cx, server_cx).await;
+        (project, workspace)
+    }
+
+    /// SOLO: a remote project (on a fake server) in a window.
+    pub(super) async fn init_remote_test_with_window(
+        cx: &mut TestAppContext,
+        server_cx: &mut TestAppContext,
+    ) -> (
+        Entity<Project>,
+        Entity<Workspace>,
+        gpui::WindowHandle<MultiWorkspace>,
+    ) {
         cx.update(|cx| {
             release_channel::init(semver::Version::new(0, 0, 0), cx);
         });
@@ -3963,7 +3976,7 @@ mod tests {
             .read_with(cx, |mw, _| mw.workspace().clone())
             .unwrap();
 
-        (project, workspace)
+        (project, workspace, window_handle)
     }
 
     /// Creates a file in the given worktree and returns its entry.
