@@ -719,6 +719,10 @@ impl TerminalPanel {
             }
         });
         self.center.split(pane, &new_pane, direction, cx);
+        // SOLO: the panel's pane before the focus gets there (on the next
+        // frame): the terminal-first layout focuses the panel's pane when a
+        // terminal is added, which would be the pane the terminal left.
+        self.active_pane = new_pane.clone();
         window.focus(&new_pane.focus_handle(cx), cx);
         self.serialize(cx);
     }
@@ -2986,6 +2990,16 @@ mod tests {
                 .unwrap();
             cx.run_until_parked();
         }
+        // Shown, as Solo shows it: what's focused when a terminal is added
+        // depends on it.
+        window_handle
+            .update(cx, |multi_workspace, window, cx| {
+                multi_workspace.workspace().update(cx, |workspace, cx| {
+                    workspace.open_panel::<TerminalPanel>(window, cx)
+                })
+            })
+            .unwrap();
+        cx.run_until_parked();
         (window_handle, terminal_panel)
     }
 
@@ -3045,6 +3059,21 @@ mod tests {
                 cx.update(|window, cx| handle.show(window, cx));
                 cx.run_until_parked();
                 let menu = handle.menu().expect("the split menu didn't open");
+                // The menu takes the focus two frames after it opens (see
+                // PopoverMenu), as when it's clicked. Tests have no frame
+                // loop: each frame is drawn and delivered by hand.
+                for _ in 0..3 {
+                    cx.update(|window, cx| {
+                        window.draw(cx).clear(cx);
+                        window.simulate_next_frame(cx);
+                    });
+                    cx.run_until_parked();
+                }
+                let menu_focused = menu.read_with(cx, |menu, cx| menu.focus_handle(cx));
+                assert!(
+                    cx.update(|window, _| menu_focused.is_focused(window)),
+                    "the split menu has the focus"
+                );
                 let index = MENU_DIRECTIONS
                     .iter()
                     .position(|menu_direction| *menu_direction == direction)
@@ -3084,9 +3113,10 @@ mod tests {
         direction: SplitDirection,
         kept: &Entity<TerminalView>,
         moved: &Entity<TerminalView>,
+        how: &str,
         cx: &mut VisualTestContext,
     ) {
-        let context = format!("split {direction:?}");
+        let context = format!("split {direction:?} {how}");
         let (axis, first, second) = split_layout(terminal_panel, cx);
         assert_eq!(axis, direction.axis(), "{context}");
         let (new_pane, old_pane) = if direction.increasing() {
@@ -3097,6 +3127,12 @@ mod tests {
         assert_eq!(pane_terminals(&new_pane, cx), std::slice::from_ref(moved), "{context}");
         assert_eq!(pane_terminals(&old_pane, cx), std::slice::from_ref(kept), "{context}");
         assert_eq!(all_panel_terminals(terminal_panel, cx).len(), 2, "{context}");
+        let left_focused =
+            cx.update(|window, cx| old_pane.focus_handle(cx).contains_focused(window, cx));
+        assert!(
+            !left_focused,
+            "{context}: the focus went back to the pane the terminal left"
+        );
         let moved_focused =
             cx.update(|window, cx| moved.focus_handle(cx).contains_focused(window, cx));
         assert!(moved_focused, "{context}: the moved terminal has the focus");
@@ -3114,8 +3150,22 @@ mod tests {
     async fn test_split_moves_active_terminal_to_new_pane(cx: &mut TestAppContext) {
         cx.executor().allow_parking();
         init_test(cx);
-        for trigger in [SplitTrigger::Menu, SplitTrigger::Action] {
-            for direction in MENU_DIRECTIONS {
+        for (layout, trigger, direction) in [
+            settings::BottomDockLayout::TerminalFirst,
+            settings::BottomDockLayout::Contained,
+        ]
+        .into_iter()
+        .flat_map(|layout| {
+            [SplitTrigger::Menu, SplitTrigger::Action]
+                .into_iter()
+                .flat_map(move |trigger| {
+                    MENU_DIRECTIONS
+                        .into_iter()
+                        .map(move |direction| (layout, trigger, direction))
+                })
+        }) {
+            set_bottom_dock_layout(cx, layout);
+            {
                 let (window_handle, terminal_panel) = panel_with_terminals(2, None, cx).await;
                 let cx = &mut VisualTestContext::from_window(window_handle.into(), cx);
                 let pane = terminal_panel.read_with(cx, |panel, _| panel.active_pane.clone());
@@ -3135,7 +3185,8 @@ mod tests {
 
                 split_terminal_pane(&terminal_panel, direction, trigger, cx);
 
-                assert_moved(&terminal_panel, direction, &kept, &active, cx);
+                let how = format!("by {trigger:?} in the {layout:?} layout");
+                assert_moved(&terminal_panel, direction, &kept, &active, &how, cx);
                 assert_eq!(
                     active.read_with(cx, |view, _| view.terminal().clone()),
                     shell,
@@ -3194,7 +3245,7 @@ mod tests {
             cx.simulate_keystrokes(keys);
             cx.run_until_parked();
 
-            assert_moved(&terminal_panel, direction, &kept, &active, cx);
+            assert_moved(&terminal_panel, direction, &kept, &active, keys, cx);
             cx.update(|window, _| window.remove_window());
             cx.run_until_parked();
         }
