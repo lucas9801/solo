@@ -203,6 +203,7 @@ shell 在提示符处等待输入时（需要 shell 集成），命令在终端�
 
 - **边输边弹补全**：停顿一小会儿就出现。约 500 个常用命令有子命令、选项和参数值（git 分支、npm 脚本、docker 容器等），另外还有 PowerShell 自己的补全、PATH 里的命令和路径。空行、引号中间、`#` 请求里不弹。自动弹出的菜单里 **Tab 接受**、**Enter 直接运行**输入的命令；按 Tab（或 `ctrl-r`）打开的菜单里 Enter 接受。**Esc** 关闭。慢的来源（PowerShell、分支列表）随后补上，不影响打字。只想按 Tab 才出现：`"terminal": {"completions_as_you_type": false}`。
 - **灰色提示**：光标后面的灰字先来自跑过的命令（这个目录里跑过的优先），没有的话来自命令规格（输入 `git ch` 提示 `eckout`）；按 `→` 或 Tab 接受。
+- **搜历史命令**：按 `ctrl-r` 列出跑过的命令，最新的在最上面；接着输入文字筛选（可以带空格，比如 `cargo build`），匹配最好的排前面，匹配一样时用得多的在前，再一样时新的在前。
 - **`# 想做的事`** 加 Enter：让 AI 生成命令，填进输入框给你确认，再按一次 Enter 才运行。用的是你自己的 Claude Code（`claude -p`，默认模型 `haiku`）或 Codex（`codex exec`），装了哪个用哪个（都装了优先 Claude Code；用 `terminal.ai_command_agent` 指定）。生成时关掉了它们的工具：Claude Code 不给任何工具，Codex 用只读沙箱且没有 shell 工具，所以生成过程不会执行命令或改文件。它们在 Solo 的一个空目录里运行，不会加载项目的 hooks、MCP 服务器和 CLAUDE.md/AGENTS.md。生成中显示已用时间，**Esc** 取消。
 - **会发送什么**：请求本身、shell、系统和当前目录，再加上最近一条失败的命令和它输出的最后一部分（最多 4000 字符；`terminal.ai_command_include_last_failure`），所以 `# 修好刚才的错误` 能用。选中一个命令块按 `ctrl-i`（或右键菜单“带上这个命令块让 AI 生成命令”）也可以把它带上。要发送的命令块以小标签显示在输入框上方，点 × 可以去掉。这些内容会以你的账号发给你自己的 Claude Code 或 Codex，和你直接在里面输入一样。
 - Solo 不自动判断输入的是命令还是自然语言（Warp 的 Agent Mode 会这样做），请求要以 `#` 开头：Solo 的终端主要用来跑 agent，把命令误当成自然语言发给 AI 的代价比多打一个 `#` 大。

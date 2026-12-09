@@ -658,6 +658,9 @@ typed in an editor at the bottom of the terminal.
 - **Grey suggestions** after the cursor come from commands you ran (here
   first), else from the command's spec (`git ch` suggests `eckout`); `right`
   or Tab takes one.
+- **Search history** with `ctrl-r`: it lists the commands you ran, newest
+  first. Type to filter (spaces are fine, as in `cargo build`); the best
+  matches come first, then the ones you run most, then the newest.
 - **`# what you want`** and Enter asks AI for a command, which fills the input
   for you to check; nothing runs until you press Enter again. It uses your own
   Claude Code (`claude -p`, model `haiku` by default) or Codex (`codex exec`),

@@ -306,6 +306,8 @@ pub struct CompletionMatchResults {
     filter_matches: Vec<StringMatch>,
     /// Fuzzy match result against the displayed label
     label_matches: Box<[Option<StringMatch>]>,
+    /// Whether a non-empty query ranked any of the matches.
+    ranked_by_query: bool,
 }
 
 /// The state for a second fuzzy match against the displayed label, used to
@@ -1345,7 +1347,7 @@ impl CompletionsMenu {
     ) {
         self.cancel_filter.store(true, Ordering::Relaxed);
         self.cancel_filter = Arc::new(AtomicBool::new(false));
-        let matches = self.do_async_filtering(query, query_end, buffer, cx);
+        let matches = self.do_async_filtering(query, query_end, buffer, provider.clone(), cx);
         let id = self.id;
         self.filter_task = cx.spawn_in(window, async move |editor, cx| {
             let matches = matches.await;
@@ -1366,6 +1368,7 @@ impl CompletionsMenu {
         query: Arc<String>,
         query_end: text::Anchor,
         buffer: &Entity<Buffer>,
+        provider: Option<Rc<dyn CompletionProvider>>,
         cx: &Context<Editor>,
     ) -> Task<CompletionMatchResults> {
         let buffer_snapshot = buffer.read(cx).snapshot();
@@ -1390,6 +1393,7 @@ impl CompletionsMenu {
                 .collect_vec();
 
             let mut filter_match_results = vec![];
+            let mut ranked_by_query = false;
             let mut label_match_results =
                 std::iter::repeat_n(None, label_match_candidates.len()).collect::<Box<[_]>>();
             for (query, match_candidates) in queries_and_candidates {
@@ -1408,6 +1412,7 @@ impl CompletionsMenu {
                     filter_match_results.extend(filter_matches);
                     continue;
                 }
+                ranked_by_query = true;
 
                 // The filter text may differ from the displayed label, so the
                 // main match positions don't map onto the label; match the
@@ -1445,6 +1450,7 @@ impl CompletionsMenu {
             CompletionMatchResults {
                 filter_matches: filter_match_results,
                 label_matches: label_match_results,
+                ranked_by_query,
             }
         });
 
@@ -1461,6 +1467,12 @@ impl CompletionsMenu {
                     results.filter_matches,
                     Some(&query), // used for non-snippets only
                     snippet_sort_order,
+                    &completions_ref,
+                );
+            } else if let Some(provider) = &provider {
+                provider.sort_matches(
+                    results.ranked_by_query,
+                    &mut results.filter_matches,
                     &completions_ref,
                 );
             }
@@ -1489,6 +1501,7 @@ impl CompletionsMenu {
         let CompletionMatchResults {
             filter_matches,
             label_matches,
+            ranked_by_query: _,
         } = match_results;
         let completions = self.completions.borrow();
         let mut entries: Vec<CompletionMenuEntry> = Vec::with_capacity(filter_matches.len());

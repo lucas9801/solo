@@ -85,6 +85,16 @@ impl CommandHistory {
         self.entries.iter().rev().map(String::as_str)
     }
 
+    /// All entries, oldest first.
+    pub fn oldest_first(&self) -> impl Iterator<Item = &str> {
+        self.entries.iter().map(String::as_str)
+    }
+
+    /// SOLO: how many times `entry` ran, as far as the history knows.
+    pub fn uses(&self, entry: &str) -> u32 {
+        self.uses.get(entry).copied().unwrap_or(0)
+    }
+
     pub fn into_entries(self) -> Vec<String> {
         self.entries
     }
