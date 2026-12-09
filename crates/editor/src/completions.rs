@@ -1224,9 +1224,16 @@ pub trait CompletionProvider {
     }
 
     /// SOLO: reorders the matches of a menu that isn't sorted
-    /// (`sort_completions` is false) after a typed query filtered them. They
-    /// come best match first and, by default, stay so.
-    fn sort_matches(&self, _matches: &mut [StringMatch], _completions: &[Completion]) {}
+    /// (`sort_completions` is false). When a typed query `ranked` them, they
+    /// come best match first; otherwise in the order of the completions. By
+    /// default they stay so.
+    fn sort_matches(
+        &self,
+        _ranked: bool,
+        _matches: &mut [StringMatch],
+        _completions: &[Completion],
+    ) {
+    }
 
     /// SOLO: whether an open menu of these completions keeps showing whatever
     /// is typed (spaces too) while the cursor stays where it was typing,

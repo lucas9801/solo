@@ -1015,6 +1015,10 @@ impl TerminalInput {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        // SOLO: a history search showing nothing would otherwise only filter
+        // again, leaving the request for the next completions.
+        self.editor
+            .update(cx, |editor, cx| dismiss_completions(editor, false, window, cx));
         self.searching_workflows.set(true);
         self.request_menu(cx);
         self.editor.update(cx, |editor, cx| {
@@ -1039,6 +1043,8 @@ impl TerminalInput {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        self.editor
+            .update(cx, |editor, cx| dismiss_completions(editor, false, window, cx));
         self.searching_history.set(true);
         self.request_menu(cx);
         self.editor.update(cx, |editor, cx| {
@@ -1782,18 +1788,15 @@ struct CachedCompletions {
     set: completion::CompletionSet,
 }
 
-/// Entries offered when searching the history; the menu filters them further.
-/// SOLO: no more than the menu keeps of its matches (1000), which it picks
-/// before `sort_matches` runs and, among equal ones, oldest first: more would
-/// drop the newest entries that match a short query.
-const MAX_HISTORY_COMPLETIONS: usize = 1000;
 /// Marks the entries of a history search, for ordering its matches. The group
 /// has no header, so nothing shows of it.
 const HISTORY_GROUP: &str = "history";
 
 impl ShellCompletionProvider {
     /// The whole history as completions replacing the whole input, so the menu
-    /// fuzzy-filters it by what was typed.
+    /// fuzzy-filters it by what was typed. SOLO: oldest first: the menu keeps
+    /// 1000 of the matches, picking the later ones of equally good matches,
+    /// which are then the newest; `sort_matches` puts them in order.
     fn history_completions(&self, buffer: &Entity<Buffer>, cx: &App) -> CompletionResponse {
         let snapshot = buffer.read(cx).snapshot();
         let start = snapshot.anchor_before(0);
@@ -1801,8 +1804,7 @@ impl ShellCompletionProvider {
         let completions = self
             .history
             .borrow()
-            .newest_first()
-            .take(MAX_HISTORY_COMPLETIONS)
+            .oldest_first()
             .map(|entry| project::Completion {
                 replace_range: start..end,
                 new_text: entry.to_string(),
@@ -2105,13 +2107,23 @@ impl CompletionProvider for ShellCompletionProvider {
         false
     }
 
-    fn sort_matches(&self, matches: &mut [StringMatch], completions: &[project::Completion]) {
+    fn sort_matches(
+        &self,
+        ranked: bool,
+        matches: &mut [StringMatch],
+        completions: &[project::Completion],
+    ) {
         let is_history = |candidate_id: usize| {
             completions
                 .get(candidate_id)
                 .is_some_and(is_history_completion)
         };
         if !matches.iter().all(|mat| is_history(mat.candidate_id)) {
+            return;
+        }
+        if !ranked {
+            // Nothing typed: newest first.
+            matches.sort_by_key(|mat| Reverse(mat.candidate_id));
             return;
         }
         let history = self.history.borrow();
@@ -2157,10 +2169,15 @@ fn is_history_completion(completion: &project::Completion) -> bool {
 }
 
 /// SOLO: a history search lists the best matches first; among equally good
-/// ones the most used, then the newest (history entries are listed newest
-/// first, so the lowest candidate id).
+/// ones the most used, then the newest (history entries are listed oldest
+/// first, so the highest candidate id).
 fn sort_history_matches(matches: &mut [StringMatch], uses: impl Fn(usize) -> u32) {
-    matches.sort_by_cached_key(|mat| (Reverse(uses(mat.candidate_id)), mat.candidate_id));
+    matches.sort_by_cached_key(|mat| {
+        (
+            Reverse(uses(mat.candidate_id)),
+            Reverse(mat.candidate_id),
+        )
+    });
     // A stable sort keeps that order among equal scores.
     matches.sort_by(|a, b| b.score.total_cmp(&a.score));
 }
@@ -3162,7 +3179,99 @@ mod tests {
         push_history(&view, &entries, cx);
         let listed = search_history_for(&view, "", "git", cx);
         assert_eq!(listed.first().map(String::as_str), Some("git log -1499"));
-        assert_eq!(listed.len(), MAX_HISTORY_COMPLETIONS);
+        // The menu keeps 1000 matches.
+        assert_eq!(listed.len(), 1000);
+    }
+
+    // SOLO: the whole history is searched, also entries older than the
+    // newest 1000 or 2000.
+    #[gpui::test]
+    async fn test_history_search_finds_old_entries(cx: &mut TestAppContext) {
+        let (terminal, view, cx) = terminal_with_view(cx).await;
+        write(&terminal, SHELL_PROMPT, cx);
+        let mut entries: Vec<String> = (0..2500).map(|ix| format!("git log -{ix}")).collect();
+        entries.insert(10, "kubectl rollout restart foo".to_string());
+        let entries: Vec<&str> = entries.iter().map(String::as_str).collect();
+        push_history(&view, &entries, cx);
+        assert_eq!(
+            search_history_for(&view, "", "rollout", cx),
+            ["kubectl rollout restart foo"]
+        );
+        clear_input(cx);
+        // Nothing typed: the newest first, the oldest last.
+        let listed = search_history_for(&view, "", "", cx);
+        assert_eq!(listed.first().map(String::as_str), Some("git log -2499"));
+        assert_eq!(listed.last().map(String::as_str), Some("git log -0"));
+        assert_eq!(listed.len(), 2501);
+    }
+
+    // SOLO: ctrl-r while a history search shows nothing starts it again; the
+    // completions after it are the usual ones.
+    #[gpui::test]
+    async fn test_search_again_after_history_search_without_match(cx: &mut TestAppContext) {
+        let (terminal, view, cx) = terminal_with_view(cx).await;
+        write(&terminal, SHELL_PROMPT, cx);
+        set_completer(&view, &["build", "bench"], false, cx);
+        push_history(&view, &["git status", "zzz-old"], cx);
+
+        cx.simulate_keystrokes("ctrl-r");
+        cx.run_until_parked();
+        cx.simulate_input("zzzq");
+        cx.run_until_parked();
+        assert!(!menu_visible(&view, cx));
+        cx.simulate_keystrokes("ctrl-r");
+        cx.run_until_parked();
+        assert!(!menu_visible(&view, cx));
+        let input_entity = input(&view, cx);
+        // The search asked for its completions (a new menu matching nothing
+        // isn't shown).
+        assert!(!input_entity.read_with(cx, |input, _| input.searching_history.get()));
+        cx.simulate_keystrokes("escape ctrl-a backspace");
+        cx.run_until_parked();
+        cx.simulate_input("git ");
+        cx.executor()
+            .advance_clock(AS_YOU_TYPE_DELAY + FULL_COMPLETIONS_WAIT);
+        cx.run_until_parked();
+        assert_eq!(menu_entries(&view, cx), ["build", "bench"]);
+    }
+
+    // SOLO: ctrl-shift-r while a history search shows nothing shows the
+    // workflows, filtered by what was typed; the completions after them are
+    // the usual ones.
+    #[gpui::test]
+    async fn test_search_again_workflows_after_history_search_without_match(
+        cx: &mut TestAppContext,
+    ) {
+        let (terminal, view, cx) = terminal_with_view(cx).await;
+        write(&terminal, SHELL_PROMPT, cx);
+        set_completer(&view, &["build", "bench"], false, cx);
+        push_history(&view, &["git status", "zzz-old"], cx);
+        let input_entity = input(&view, cx);
+
+        cx.simulate_keystrokes("ctrl-r");
+        cx.run_until_parked();
+        cx.simulate_input("Edit");
+        cx.run_until_parked();
+        assert!(!menu_visible(&view, cx));
+        cx.simulate_keystrokes("ctrl-shift-r");
+        cx.run_until_parked();
+        assert!(!input_entity.read_with(cx, |input, _| input.searching_workflows.get()));
+        assert!(menu_visible(&view, cx));
+        // Ordered by how well they match, so not in the menu's usual order.
+        let entries = menu_entries(&view, cx);
+        assert!(
+            entries
+                .iter()
+                .any(|label| label.starts_with("Edit Workflows")),
+            "{entries:?}"
+        );
+        cx.simulate_keystrokes("escape ctrl-a backspace");
+        cx.run_until_parked();
+        cx.simulate_input("git ");
+        cx.executor()
+            .advance_clock(AS_YOU_TYPE_DELAY + FULL_COMPLETIONS_WAIT);
+        cx.run_until_parked();
+        assert_eq!(menu_entries(&view, cx), ["build", "bench"]);
     }
 
     // SOLO: other menus close on a space as before.

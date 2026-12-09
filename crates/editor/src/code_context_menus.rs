@@ -1469,10 +1469,12 @@ impl CompletionsMenu {
                     snippet_sort_order,
                     &completions_ref,
                 );
-            } else if results.ranked_by_query
-                && let Some(provider) = &provider
-            {
-                provider.sort_matches(&mut results.filter_matches, &completions_ref);
+            } else if let Some(provider) = &provider {
+                provider.sort_matches(
+                    results.ranked_by_query,
+                    &mut results.filter_matches,
+                    &completions_ref,
+                );
             }
 
             // Remove duplicate snippet prefixes (e.g., "cool code" will match
