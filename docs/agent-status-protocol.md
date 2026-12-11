@@ -76,7 +76,9 @@ ESC ] 6973 ; agent ; nonce=<nonce> ; <kind> ; <order> ; <session id> ; <agent> ;
 - `<nonce>`: the value of `SOLO_AGENT_TOKEN`. Reports without it, or with
   another terminal's, are ignored.
 - `<kind>`: `prompt` (or `working`), `input` (or `blocked`), `stop`,
-  `idle` (still waiting after a stop), `start`.
+  `idle` (still waiting after a stop), `start`, `wait` (the agent answered,
+  but work it runs in the background goes on and will start it again: still
+  working, and an `idle` after it doesn't end the turn).
 - `<order>`: the `--seq` above, decimal; may be empty.
 - `<session id>`: a UUID such as `0f6ed4b2-755b-4e18-8bd1-f60252548036`, or
   another id of up to 128 letters, digits, `-` or `_`; may be empty.
@@ -114,7 +116,10 @@ tool that writes files: the file in its arguments (`file_path`, `path`,
 
 Solo's own hook for Claude Code, Codex and Copilot CLI sends
 `ESC ] 6973 ; agent ; nonce=<nonce> ; <kind> ; <ms since the epoch> ; <session id> ; <agent> ; <directory> BEL`,
-with the directory from the hook's `cwd`, which is the same format.
+with the directory from the hook's `cwd`, which is the same format. For
+Claude Code's `Stop` with a non-empty `background_tasks` list (background
+commands, subagents, monitors), it sends `wait` instead of `stop`; scheduled
+prompts (`session_crons`) don't count.
 
 ## How fast the model answers
 

@@ -336,7 +336,7 @@ fn supersedes(last_sent_at_ms: Option<u64>, sent_at_ms: Option<u64>) -> bool {
 fn answer_to_hook(kind: AgentHookKind, user_input: UserInput) -> Option<Instant> {
     match kind {
         AgentHookKind::NeedsInput => user_input.typed_at,
-        AgentHookKind::PromptSubmitted => user_input.interrupted_at,
+        AgentHookKind::PromptSubmitted | AgentHookKind::BackgroundWait => user_input.interrupted_at,
         AgentHookKind::SessionStarted | AgentHookKind::Stopped | AgentHookKind::Idle => None,
     }
 }
@@ -358,7 +358,8 @@ fn status_from_hook(
         answer_to_hook(kind, user_input).filter(|input_at| *input_at > reported_at)
     else {
         return match kind {
-            AgentHookKind::PromptSubmitted => AgentStatus::Working,
+            // SOLO: waiting for its work in the background is still the turn.
+            AgentHookKind::PromptSubmitted | AgentHookKind::BackgroundWait => AgentStatus::Working,
             AgentHookKind::NeedsInput => AgentStatus::NeedsInput,
             AgentHookKind::SessionStarted | AgentHookKind::Stopped | AgentHookKind::Idle => {
                 AgentStatus::Idle
@@ -373,7 +374,9 @@ fn status_from_hook(
         }
         // Still choosing, or turned it down and asked what to do instead.
         AgentHookKind::NeedsInput if output_since_input.is_none() => AgentStatus::NeedsInput,
-        AgentHookKind::PromptSubmitted | AgentHookKind::NeedsInput => {
+        AgentHookKind::PromptSubmitted
+        | AgentHookKind::BackgroundWait
+        | AgentHookKind::NeedsInput => {
             if quiet(output_since_input.unwrap_or(input_at)) {
                 AgentStatus::Idle
             } else {
@@ -627,6 +630,17 @@ impl TerminalView {
             log::debug!("agent hook {hook:?} arrived after a later one");
             return;
         }
+        // SOLO: Claude Code says it waits for a prompt a minute after its
+        // answer, also while its work in the background goes on, which starts
+        // it again: still the turn.
+        if hook.kind == AgentHookKind::Idle
+            && activity
+                .hook
+                .is_some_and(|last| last.kind == AgentHookKind::BackgroundWait)
+        {
+            log::debug!("agent hook {hook:?} while it waits for background tasks");
+            return;
+        }
         if hook.agent.is_some() {
             activity.reported_agent = hook.agent.clone();
         }
@@ -647,7 +661,11 @@ impl TerminalView {
             received_at: Instant::now(),
             sent_at_ms: hook.sent_at_ms,
         });
-        if hook.kind == AgentHookKind::PromptSubmitted && !activity.in_turn {
+        if matches!(
+            hook.kind,
+            AgentHookKind::PromptSubmitted | AgentHookKind::BackgroundWait
+        ) && !activity.in_turn
+        {
             activity.in_turn = true;
             cx.emit(AgentTurnEvent::Started);
         }
@@ -1193,6 +1211,8 @@ fn hook_kind_text(kind: AgentHookKind, chinese: bool) -> &'static str {
         (AgentHookKind::Stopped, true) => "停止（本轮结束）",
         (AgentHookKind::Idle, false) => "idle",
         (AgentHookKind::Idle, true) => "空闲",
+        (AgentHookKind::BackgroundWait, false) => "waiting for background tasks (turn goes on)",
+        (AgentHookKind::BackgroundWait, true) => "等后台任务（本轮未结束）",
     }
 }
 
@@ -1696,6 +1716,44 @@ mod tests {
                 at(24)
             ),
             AgentStatus::Idle
+        );
+        // Waiting for its work in the background: working, however quiet,
+        // and typing doesn't end it; Esc or Ctrl+C does, once it's quiet.
+        assert_eq!(
+            status_from_hook(BackgroundWait, at(10), None, UserInput::default(), at(100)),
+            AgentStatus::Working
+        );
+        assert_eq!(
+            status_from_hook(BackgroundWait, at(10), Some(at(19)), typed(at(20)), at(100)),
+            AgentStatus::Working
+        );
+        assert_eq!(
+            status_from_hook(
+                BackgroundWait,
+                at(10),
+                Some(at(19)),
+                interrupted(at(20)),
+                at(22)
+            ),
+            AgentStatus::Working
+        );
+        assert_eq!(
+            status_from_hook(
+                BackgroundWait,
+                at(10),
+                Some(at(19)),
+                interrupted(at(20)),
+                at(24)
+            ),
+            AgentStatus::Idle
+        );
+        assert_eq!(
+            quiet_deadline(Some((BackgroundWait, at(10))), None, typed(at(20))),
+            None
+        );
+        assert_eq!(
+            quiet_deadline(Some((BackgroundWait, at(10))), None, interrupted(at(20))),
+            Some(at(23))
         );
     }
 
@@ -2264,6 +2322,136 @@ mod tests {
             assert_eq!(status(&view, cx), Some(AgentStatus::Working));
             assert_eq!(idle_since(&view, cx), None);
             assert_eq!(ends.get(), 0);
+        }
+
+        #[gpui::test]
+        async fn test_waiting_for_background_tasks_goes_on_with_the_turn(cx: &mut TestAppContext) {
+            let Turn {
+                terminal,
+                view,
+                ends,
+                mut cx,
+            } = turn_under_way(RUN_CLAUDE, cx).await;
+            let cx = &mut cx;
+            let working_since = |view: &Entity<TerminalView>, cx: &mut VisualTestContext| {
+                view.read_with(cx, |view, _| view.agent_activity.working_since)
+            };
+            assert_eq!(status(&view, cx), Some(AgentStatus::Working));
+            let turn_started = working_since(&view, cx);
+            assert!(turn_started.is_some());
+
+            // Claude Code answered and waits at its prompt for a command it
+            // runs in the background, quiet, in a terminal nobody looks at.
+            write(&terminal, IDLE_TITLE, cx);
+            write(
+                &terminal,
+                &screen_of(include_str!(
+                    "../../agent_detection/test_screens/claude/idle--prompt.txt"
+                )),
+                cx,
+            );
+            hook(&view, AgentHookKind::BackgroundWait, 2, cx);
+            assert_eq!(status(&view, cx), Some(AgentStatus::Working));
+            cx.executor().advance_clock(QUIET_AFTER * 10);
+            cx.run_until_parked();
+            assert_eq!(status(&view, cx), Some(AgentStatus::Working));
+            // A minute on, it says it waits for a prompt: still the turn.
+            hook(&view, AgentHookKind::Idle, 3, cx);
+            assert_eq!(status(&view, cx), Some(AgentStatus::Working));
+            assert_eq!(ends.get(), 0);
+            assert_eq!(notifications(&view, cx), 0);
+            assert!(!view.read_with(cx, |view, _| view.has_unseen_finish()));
+            // The wait is part of the turn's time.
+            assert_eq!(working_since(&view, cx), turn_started);
+
+            // The command finished, which started Claude again; it answered
+            // and stopped with nothing left in the background.
+            hook(&view, AgentHookKind::Stopped, 4, cx);
+            assert_eq!(status(&view, cx), Some(AgentStatus::Finished));
+            assert_eq!(ends.get(), 1);
+            assert_eq!(notifications(&view, cx), 1);
+            hook(&view, AgentHookKind::Stopped, 5, cx);
+            hook(&view, AgentHookKind::Idle, 6, cx);
+            assert_eq!(status(&view, cx), Some(AgentStatus::Finished));
+            assert_eq!(ends.get(), 1);
+            assert_eq!(notifications(&view, cx), 1);
+        }
+
+        #[gpui::test]
+        async fn test_esc_while_waiting_for_background_tasks_ends_it_once_quiet(
+            cx: &mut TestAppContext,
+        ) {
+            let Turn {
+                terminal: _terminal,
+                view,
+                ends,
+                mut cx,
+            } = turn_under_way(RUN_CLAUDE, cx).await;
+            let cx = &mut cx;
+            hook(&view, AgentHookKind::BackgroundWait, 2, cx);
+            assert_eq!(status(&view, cx), Some(AgentStatus::Working));
+            // Esc at Claude's prompt, which prints nothing after it: the
+            // status is looked at again once it's been quiet.
+            view.update_in(cx, |view, window, cx| {
+                let escape = gpui::Keystroke::parse("escape").expect("a keystroke");
+                view.process_keystroke(&escape, window, cx)
+            });
+            assert!(
+                view.read_with(cx, |view, _| view.agent_activity.recheck.is_some()),
+                "no recheck after Esc"
+            );
+            std::thread::sleep(QUIET_AFTER + Duration::from_millis(200));
+            cx.executor().advance_clock(QUIET_AFTER * 2);
+            cx.run_until_parked();
+            assert_ne!(shown(&view, cx), Some(AgentStatus::Working));
+            assert_eq!(ends.get(), 1);
+            // Only a reported stop is notified.
+            assert_eq!(notifications(&view, cx), 0);
+        }
+
+        #[gpui::test]
+        async fn test_a_new_prompt_while_waiting_for_background_tasks(cx: &mut TestAppContext) {
+            let Turn {
+                terminal: _terminal,
+                view,
+                ends,
+                mut cx,
+            } = turn_under_way(RUN_CLAUDE, cx).await;
+            let cx = &mut cx;
+            hook(&view, AgentHookKind::BackgroundWait, 2, cx);
+            hook(&view, AgentHookKind::PromptSubmitted, 3, cx);
+            assert_eq!(status(&view, cx), Some(AgentStatus::Working));
+            hook(&view, AgentHookKind::BackgroundWait, 4, cx);
+            assert_eq!(status(&view, cx), Some(AgentStatus::Working));
+            assert_eq!(ends.get(), 0);
+            assert_eq!(notifications(&view, cx), 0);
+            hook(&view, AgentHookKind::Stopped, 5, cx);
+            assert_eq!(status(&view, cx), Some(AgentStatus::Finished));
+            assert_eq!(ends.get(), 1);
+            assert_eq!(notifications(&view, cx), 1);
+        }
+
+        #[gpui::test]
+        async fn test_commands_that_run_no_session_have_no_agent_status(cx: &mut TestAppContext) {
+            let (project, _workspace, window) = init_test_with_window(cx).await;
+            for command in ["codex login", "claude doctor", "claude --version"] {
+                let (_, terminal, view) =
+                    add_display_only_terminal(&project, window, false, false, cx);
+                let cx = &mut VisualTestContext::from_window(window.into(), cx);
+                write(&terminal, PROMPT, cx);
+                write(
+                    &terminal,
+                    format!("{command}\r\n\x1b]633;E;{command}\x07\x1b]133;C\x07Signing in\r\n")
+                        .as_bytes(),
+                    cx,
+                );
+                printed(&view, cx);
+                assert_eq!(status(&view, cx), None, "{command}");
+                assert!(
+                    !view.read_with(cx, |view, cx| view.runs_agent(cx)),
+                    "{command}"
+                );
+            }
         }
     }
 }

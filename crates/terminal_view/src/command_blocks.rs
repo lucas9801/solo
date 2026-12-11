@@ -4,7 +4,7 @@ use std::{path::PathBuf, time::Duration};
 
 use gpui::{App, ClipboardItem, Context, Entity, Window, actions};
 use settings::Settings as _;
-use terminal::shell_integration::CommandBlock;
+use terminal::shell_integration::{CommandBlock, agent_runs_without_session};
 use terminal::terminal_settings::TerminalSettings;
 use workspace::{MultiWorkspace, Toast, Workspace, notifications::NotificationId};
 
@@ -88,8 +88,11 @@ const AGENT_COMMANDS: &[&str] = &[
 
 /// Whether `command` runs an AI agent (by its program name), one of the
 /// built-in ones or of `extra` (from the `terminal.agent_commands` setting).
+/// SOLO: not when it only signs in, updates the agent or prints its version
+/// (`codex login`, `claude doctor`, `claude --version`): no session runs.
 pub(crate) fn is_agent_command(command: &str, extra: &[String]) -> bool {
-    let Some(program) = command.split_whitespace().next() else {
+    let mut words = command.split_whitespace();
+    let Some(program) = words.next() else {
         return false;
     };
     let program = program.trim_matches(['"', '\'']);
@@ -97,8 +100,12 @@ pub(crate) fn is_agent_command(command: &str, extra: &[String]) -> bool {
         .file_stem()
         .map(|stem| stem.to_string_lossy().to_lowercase())
         .unwrap_or_default();
-    AGENT_COMMANDS.contains(&name.as_str())
-        || extra.iter().any(|agent| agent.to_lowercase() == name)
+    let is_agent = AGENT_COMMANDS.contains(&name.as_str())
+        || extra.iter().any(|agent| agent.to_lowercase() == name);
+    is_agent
+        && !words.next().is_some_and(|argument| {
+            agent_runs_without_session(&name, argument.trim_matches(['"', '\'']))
+        })
 }
 
 /// Formats a command block for pasting into an AI prompt.
@@ -642,6 +649,35 @@ mod tests {
         assert!(!is_agent_command("cargo build", &[]));
         assert!(!is_agent_command("", &[]));
         assert!(is_agent_command("my-agent run", &["My-Agent".to_string()]));
+        // Commands that don't run a session with the agent.
+        for command in [
+            "claude doctor",
+            "claude update",
+            "claude mcp list",
+            "claude --version",
+            "claude -v",
+            "codex login",
+            "codex --version",
+            "codex --help",
+            r"C:\tools\codex.exe logout",
+            "copilot login",
+            "my-agent --help",
+        ] {
+            assert!(
+                !is_agent_command(command, &["my-agent".to_string()]),
+                "{command}"
+            );
+        }
+        for command in [
+            "claude",
+            "claude -p \"x\"",
+            "claude \"doctor, look at this\"",
+            "claude attach 3",
+            "codex exec \"x\"",
+            "codex resume --last",
+        ] {
+            assert!(is_agent_command(command, &[]), "{command}");
+        }
     }
 
     #[test]
