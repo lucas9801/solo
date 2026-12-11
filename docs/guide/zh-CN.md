@@ -222,6 +222,7 @@ shell 在提示符处等待输入时（需要 shell 集成），命令在终端�
 - 关闭正在运行 agent 的终端或窗口前会先确认（`terminal.confirm_close`，默认 `"agents"`）。
 - 重启后，跑着 agent、但没能保留下来的终端会提示是否继续上次的会话（例如 `claude --continue`）。
 - 关掉最后一个终端后终端栏不收起，显示"新建终端"（Ctrl+Shift+`）、装了的前四个 agent 各一个"新建 X 终端"按钮（顺序：Claude Code、Codex、Gemini CLI、Copilot CLI、OpenCode、Qwen Code，之后是 Pi、oh-my-pi、Kilo Code CLI、Kimi Code CLI、MastraCode；一个都没装时写"没找到 agent"）、"安装 agent…"和"查找文件"按钮。终端栏被收起（Ctrl+`）又没有打开文件时，编辑区显示同样的快捷入口。
+- 终端栏的“拆分窗格”（向右、向左、向上、向下拆分，或 Ctrl+Shift+5）把当前终端移到新窗格，里面跑的 agent 不受影响；窗格里只有它一个时，另一边新开一个终端，目录相同。
 - 终端栏标签条最右边的按钮隐藏终端栏（Ctrl+J），里面的终端和 agent 照常运行。点左边活动栏最上面的终端图标（或 Ctrl+J）显示回来；隐藏期间这个图标右下角显示需要你看一眼的 agent 数：红色失败、黄色等你回复、绿色完成待看。
 
 ### 大仓库里的语言服务
