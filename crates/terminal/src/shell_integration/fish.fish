@@ -131,7 +131,7 @@ end
 if set -q SOLO_CODEX_ARGS; and not functions -q codex
     function codex
         # Commands that don't run a session run as typed.
-        if contains -- "$argv[1]" login logout mcp mcp-server plugin completion update doctor sandbox debug apply app app-server remote-control exec-server cloud features help agents archive delete unarchive migrate-rollouts queue
+        if contains -- "$argv[1]" login logout mcp mcp-server plugin completion update doctor sandbox debug apply app app-server remote-control exec-server cloud features help agents archive delete unarchive migrate-rollouts queue -V
             command codex $argv
         else
             command codex (string split \n -- $SOLO_CODEX_ARGS) $argv

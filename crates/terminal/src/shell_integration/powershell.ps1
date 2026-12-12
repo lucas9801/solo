@@ -170,7 +170,7 @@ if ($env:SOLO_CODEX_ARGS -and -not (Get-Command -Name codex -CommandType Functio
         $program = $programs | Where-Object { $_.Extension -notin @('.cmd', '.bat') -and (Split-Path -Parent $_.Source) -eq $folder } | Select-Object -First 1
         # Commands that don't run a session run as typed too.
         $hooks = @()
-        if ($program -and -not ($args.Count -gt 0 -and "$($args[0])" -in @('login', 'logout', 'mcp', 'mcp-server', 'plugin', 'completion', 'update', 'doctor', 'sandbox', 'debug', 'apply', 'app', 'app-server', 'remote-control', 'exec-server', 'cloud', 'features', 'help', 'agents', 'archive', 'delete', 'unarchive', 'migrate-rollouts', 'queue'))) {
+        if ($program -and -not ($args.Count -gt 0 -and "$($args[0])" -in @('login', 'logout', 'mcp', 'mcp-server', 'plugin', 'completion', 'update', 'doctor', 'sandbox', 'debug', 'apply', 'app', 'app-server', 'remote-control', 'exec-server', 'cloud', 'features', 'help', 'agents', 'archive', 'delete', 'unarchive', 'migrate-rollouts', 'queue', '-V'))) {
             $hooks = @($env:SOLO_CODEX_ARGS -split "`n")
         }
         if (-not $program) {

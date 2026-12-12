@@ -168,7 +168,14 @@ output speed of the latest request and their session averages. While Solo is
 in the background, you get a desktop notification when an agent needs your
 input. When Codex fails a request (say, an exceeded quota) it doesn't report the
 end of the turn: if the screen shows its empty input box for 3 seconds, with no
-work or question on it, Solo counts the turn as ended, as if it had stopped. A
+work or question on it, Solo counts the turn as ended, as if it had stopped.
+When Claude Code answers while work it started in the background (a
+background command, a subagent) goes on, the turn isn't over: the tab keeps
+showing working until that work is done and Claude has answered again.
+If the terminal stays quiet for 10 minutes meanwhile (a dev server left
+running never ends), the turn counts as ended, without a notification.
+Commands that don't run a session, such as `codex login`, `claude doctor` or
+`claude --version`, get no agent status. A
 notification when an agent stops after working for a while is off by
 default; turn it on in Settings > Terminal > Notifications
 (`agent_stopped_notifications`).

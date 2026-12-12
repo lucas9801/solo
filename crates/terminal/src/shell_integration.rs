@@ -31,6 +31,125 @@ const ZSH_STARTUP_FILES: [(&str, &str); 3] = [
     (".zshrc", include_str!("shell_integration/zsh/zshrc.zsh")),
 ];
 
+const PI_SUBCOMMANDS_WITHOUT_SESSION: &[&str] = &[
+    "install",
+    "remove",
+    "uninstall",
+    "update",
+    "list",
+    "config",
+    "plugin",
+    "plugins",
+    "help",
+];
+
+/// SOLO: The subcommands of the agents the integration scripts wrap that
+/// don't run a session with the agent here (signing in, settings, updates,
+/// background sessions): the scripts run them as typed, without Solo's
+/// hooks, and Solo doesn't take them for an agent at work. The scripts list
+/// the same ones; a test checks they agree.
+pub const AGENT_SUBCOMMANDS_WITHOUT_SESSION: &[(&str, &[&str])] = &[
+    (
+        "claude",
+        &[
+            "agents",
+            "auth",
+            "auto-mode",
+            "doctor",
+            "gateway",
+            "import",
+            "install",
+            "logs",
+            "mcp",
+            "plugin",
+            "plugins",
+            "purge",
+            "respawn",
+            "rm",
+            "setup-token",
+            "stop",
+            "kill",
+            "ultrareview",
+            "update",
+            "upgrade",
+        ],
+    ),
+    (
+        "codex",
+        &[
+            "login",
+            "logout",
+            "mcp",
+            "mcp-server",
+            "plugin",
+            "completion",
+            "update",
+            "doctor",
+            "sandbox",
+            "debug",
+            "apply",
+            "app",
+            "app-server",
+            "remote-control",
+            "exec-server",
+            "cloud",
+            "features",
+            "help",
+            "agents",
+            "archive",
+            "delete",
+            "unarchive",
+            "migrate-rollouts",
+            "queue",
+            // Its version (clap's short flag for it).
+            "-V",
+        ],
+    ),
+    (
+        "copilot",
+        &[
+            "app",
+            "login",
+            "help",
+            "init",
+            "config",
+            "update",
+            "version",
+            "sessions",
+            "memories",
+            "plugin",
+            "mcp",
+            "skill",
+            "instruction",
+            "lsp",
+            "sandbox",
+            "completion",
+        ],
+    ),
+    ("pi", PI_SUBCOMMANDS_WITHOUT_SESSION),
+    ("omp", PI_SUBCOMMANDS_WITHOUT_SESSION),
+];
+
+/// SOLO: Subcommands the scripts run as typed that still run a session with
+/// the agent in the terminal: `claude attach` shows a background session.
+#[cfg(test)]
+const AGENT_SESSIONS_RUN_AS_TYPED: &[(&str, &[&str])] = &[("claude", &["attach"])];
+
+/// SOLO: Arguments that only ask an agent for its version or its usage.
+/// Not `-v`, which is aider's `--verbose`.
+const AGENT_INFO_ARGUMENTS: &[&str] = &["--version", "--help", "-h"];
+
+/// SOLO: Whether the agent `program` (its name, lowercased), run with
+/// `first_argument`, only prints something or manages the agent, without
+/// running a session with it (`codex login`, `claude --version`).
+/// Subcommands match as typed: the agents take `claude Doctor` for a prompt.
+pub fn agent_runs_without_session(program: &str, first_argument: &str) -> bool {
+    AGENT_INFO_ARGUMENTS.contains(&first_argument)
+        || AGENT_SUBCOMMANDS_WITHOUT_SESSION
+            .iter()
+            .any(|(agent, subcommands)| *agent == program && subcommands.contains(&first_argument))
+}
+
 /// The environment variable that gives an integrated shell its terminal's
 /// nonce, which it adds to `OSC 633` sequences. Anything else the terminal
 /// shows (`cat`ed files, web pages, remote output) can print those sequences
@@ -1497,15 +1616,20 @@ pub enum AgentHookKind {
     Stopped,
     /// The agent finished a while ago and is still waiting for a prompt.
     Idle,
+    /// SOLO: The agent ended its turn's answer, but work it started in the
+    /// background (Claude Code's background commands and subagents) goes on
+    /// and starts the agent again when it finishes: the turn isn't over.
+    BackgroundWait,
 }
 
 impl AgentHookKind {
-    const ALL: [AgentHookKind; 5] = [
+    const ALL: [AgentHookKind; 6] = [
         AgentHookKind::SessionStarted,
         AgentHookKind::PromptSubmitted,
         AgentHookKind::NeedsInput,
         AgentHookKind::Stopped,
         AgentHookKind::Idle,
+        AgentHookKind::BackgroundWait,
     ];
 
     pub fn as_str(self) -> &'static str {
@@ -1515,6 +1639,7 @@ impl AgentHookKind {
             AgentHookKind::NeedsInput => "input",
             AgentHookKind::Stopped => "stop",
             AgentHookKind::Idle => "idle",
+            AgentHookKind::BackgroundWait => "wait",
         }
     }
 
@@ -1992,6 +2117,177 @@ fn path_from_file_uri(uri: &str) -> Option<PathBuf> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// The lists of subcommands each script runs as typed, in the order the
+    /// scripts wrap the agents: claude, codex, copilot, pi (and omp).
+    fn scripts_subcommand_lists(script: &str) -> Vec<Vec<String>> {
+        let words = |text: &str, separator: char| -> Vec<String> {
+            text.split(separator)
+                .map(|word| word.trim().trim_matches('\'').to_string())
+                .filter(|word| !word.is_empty())
+                .collect()
+        };
+        let mut lists = Vec::new();
+        let mut lines = script.lines().peekable();
+        while let Some(line) = lines.next() {
+            let line = line.trim();
+            if let Some((_, rest)) = line.split_once("[0])\" -in @(") {
+                if let Some((list, _)) = rest.split_once(')') {
+                    lists.push(words(list, ','));
+                }
+            } else if let Some((_, rest)) = line.split_once("contains -- \"$argv[1]\" ") {
+                lists.push(words(rest, ' '));
+            } else if (line == "case \"${1-}\" in" || line == "case ${1-} in")
+                && let Some(next) = lines.peek()
+            {
+                lists.push(words(next.trim().trim_end_matches(')'), '|'));
+            }
+        }
+        lists
+    }
+
+    #[test]
+    fn scripts_run_the_same_subcommands_as_typed() {
+        let expected = |agent: &str| -> Vec<String> {
+            let mut list: Vec<String> = AGENT_SUBCOMMANDS_WITHOUT_SESSION
+                .iter()
+                .chain(AGENT_SESSIONS_RUN_AS_TYPED)
+                .filter(|(name, _)| *name == agent)
+                .flat_map(|(_, subcommands)| subcommands.iter().map(|s| s.to_string()))
+                .collect();
+            list.sort();
+            list
+        };
+        assert_eq!(expected("pi"), expected("omp"));
+        for (name, script) in [
+            ("powershell.ps1", POWERSHELL_SCRIPT),
+            ("bash.sh", BASH_SCRIPT),
+            ("integration.zsh", ZSH_SCRIPT),
+            ("fish.fish", FISH_SCRIPT),
+        ] {
+            let lists = scripts_subcommand_lists(script);
+            assert_eq!(lists.len(), 4, "{name}: {lists:?}");
+            for (agent, list) in ["claude", "codex", "copilot", "pi"].iter().zip(lists) {
+                let mut list = list;
+                list.sort();
+                assert_eq!(list, expected(agent), "{name}, {agent}");
+            }
+        }
+    }
+
+    #[test]
+    fn agents_run_without_a_session() {
+        assert!(agent_runs_without_session("claude", "doctor"));
+        assert!(agent_runs_without_session("claude", "--version"));
+        assert!(agent_runs_without_session("codex", "login"));
+        assert!(agent_runs_without_session("omp", "install"));
+        assert!(agent_runs_without_session("gemini", "-h"));
+        assert!(agent_runs_without_session("codex", "-V"));
+        assert!(!agent_runs_without_session("aider", "-v"));
+        assert!(!agent_runs_without_session("claude", "-v"));
+        assert!(!agent_runs_without_session("claude", "attach"));
+        assert!(!agent_runs_without_session("claude", "-p"));
+        assert!(!agent_runs_without_session("codex", "exec"));
+        assert!(!agent_runs_without_session("codex", "resume"));
+        // A prompt that happens to start with one: the agents match as typed.
+        assert!(!agent_runs_without_session("claude", "Doctor"));
+        assert!(!agent_runs_without_session("gemini", "login"));
+    }
+
+    /// A POSIX sh to run the sh hook with: on Windows, Git's when it isn't on
+    /// PATH (found from `git --exec-path`, `<Git>/mingw64/libexec/git-core`).
+    #[allow(clippy::disallowed_methods, reason = "a test looking for a shell")]
+    fn posix_sh() -> Option<PathBuf> {
+        let works = |sh: &Path| {
+            std::process::Command::new(sh)
+                .args(["-c", "exit 0"])
+                .output()
+                .is_ok_and(|output| output.status.success())
+        };
+        let mut candidates = vec![PathBuf::from("sh")];
+        if cfg!(windows)
+            && let Ok(output) = std::process::Command::new("git").arg("--exec-path").output()
+            && let Some(git) = PathBuf::from(String::from_utf8_lossy(&output.stdout).trim())
+                .ancestors()
+                .nth(3)
+                .map(Path::to_path_buf)
+        {
+            candidates.push(git.join("bin").join("sh.exe"));
+            candidates.push(git.join("usr").join("bin").join("sh.exe"));
+        }
+        candidates.into_iter().find(|sh| works(sh))
+    }
+
+    /// The sh hook (used when Solo's hook program is missing) tells a stop
+    /// with work in the background from one without, as the program does.
+    #[test]
+    #[allow(clippy::disallowed_methods, reason = "a test running a short script")]
+    fn sh_claude_hook_reports_a_wait_for_background_tasks() {
+        use std::io::Write as _;
+        let Some(sh) = posix_sh() else {
+            eprintln!("no POSIX sh: the sh hook isn't checked");
+            return;
+        };
+        let dir = tempfile::tempdir().expect("no temporary folder");
+        let forward = |path: &Path| path.to_string_lossy().replace('\\', "/");
+        let script = dir.path().join("claude_hook.sh");
+        std::fs::write(&script, CLAUDE_HOOK_SH).expect("failed to write the hook");
+        let tty = dir.path().join("tty");
+        let report = |argument: &str, input: &str| -> String {
+            let mut child = std::process::Command::new(&sh)
+                .arg(forward(&script))
+                .arg(argument)
+                .env("SOLO_AGENT_TOKEN", "abc123")
+                .env("SOLO_AGENT_TTY", forward(&tty))
+                .stdin(std::process::Stdio::piped())
+                .spawn()
+                .expect("failed to run the hook");
+            child
+                .stdin
+                .take()
+                .expect("no stdin")
+                .write_all(input.as_bytes())
+                .expect("failed to write the input");
+            assert!(child.wait().expect("the hook didn't end").success());
+            let written = std::fs::read_to_string(&tty).expect("nothing written");
+            written
+                .strip_prefix("\x1b]6973;agent;nonce=abc123;")
+                .and_then(|rest| rest.split(';').next())
+                .unwrap_or_default()
+                .to_string()
+        };
+        for (argument, input, expected) in [
+            (
+                "stop",
+                r#"{"hook_event_name":"Stop","background_tasks":[{"id":"t1","type":"shell","status":"running"}],"session_crons":[]}"#,
+                "wait",
+            ),
+            (
+                "stop",
+                r#"{"hook_event_name": "Stop", "background_tasks": [ {"id": "t1"} ]}"#,
+                "wait",
+            ),
+            (
+                "stop",
+                r#"{"hook_event_name":"Stop","background_tasks":[],"session_crons":[{"id":"c1"}]}"#,
+                "stop",
+            ),
+            ("stop", r#"{"hook_event_name":"Stop"}"#, "stop"),
+            ("stop", "not JSON", "stop"),
+            (
+                "stop",
+                r#"{"hook_event_name":"StopFailure","background_tasks":[{"id":"t1"}]}"#,
+                "stop",
+            ),
+            (
+                "prompt",
+                r#"{"hook_event_name":"UserPromptSubmit","background_tasks":[{"id":"t1"}]}"#,
+                "prompt",
+            ),
+        ] {
+            assert_eq!(report(argument, input), expected, "{argument} {input}");
+        }
+    }
 
     // One test, as the port is process-wide.
     #[test]

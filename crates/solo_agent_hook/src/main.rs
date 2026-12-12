@@ -341,6 +341,10 @@ fn kind_of(input: &str, argument: Option<&str>) -> Option<&'static str> {
             "idle_prompt" => Some("idle"),
             _ => None,
         },
+        // SOLO: Claude Code stops after each answer, also while work it
+        // started in the background goes on, which starts it again when it
+        // finishes: the turn goes on. Its scheduled prompts don't count.
+        "Stop" if has_background_tasks(event.as_ref()) => Some("wait"),
         // Codex's Interrupt: the user stopped the turn.
         "Stop" | "StopFailure" | "Interrupt" => Some("stop"),
         // SOLO: the agent edited a file (R3 M5): Claude Code's tools, and
@@ -363,6 +367,16 @@ fn kind_of(input: &str, argument: Option<&str>) -> Option<&'static str> {
             | "Notification"
     );
     kind.or_else(|| if known { None } else { from_argument() })
+}
+
+/// SOLO: Whether Claude Code's Stop input lists work still going on in the
+/// background (`background_tasks`: background commands, subagents,
+/// monitors). Without the list, or with one that isn't a list, there's none.
+fn has_background_tasks(event: Option<&serde_json::Value>) -> bool {
+    event
+        .and_then(|event| event.get("background_tasks"))
+        .and_then(|tasks| tasks.as_array())
+        .is_some_and(|tasks| !tasks.is_empty())
 }
 
 /// The session id from the hook's JSON input, if it looks like one: it goes
@@ -1246,6 +1260,50 @@ mod tests {
         );
         assert_eq!(kind(r#"{"hook_event_name":"Stop"}"#), Some("stop"));
         assert_eq!(kind(r#"{"hook_event_name":"StopFailure"}"#), Some("stop"));
+        // Work going on in the background: the turn goes on.
+        assert_eq!(
+            kind(
+                r#"{"session_id":"s1","hook_event_name":"Stop","background_tasks":[{"id":"t1","type":"shell","status":"running"},{"id":"t2","type":"subagent","status":"running"}],"session_crons":[{"id":"c1","schedule":"* * * * *"}]}"#
+            ),
+            Some("wait")
+        );
+        assert_eq!(
+            kind(
+                r#"{"hook_event_name":"Stop","background_tasks":[{"id":"t1","type":"shell","status":"running","command":"Start-Sleep 90"}],"session_crons":[]}"#
+            ),
+            Some("wait")
+        );
+        // Only scheduled prompts, none, no list or no JSON: it stopped.
+        assert_eq!(
+            kind(
+                r#"{"hook_event_name":"Stop","background_tasks":[],"session_crons":[{"id":"c1","schedule":"* * * * *"}]}"#
+            ),
+            Some("stop")
+        );
+        assert_eq!(
+            kind(r#"{"hook_event_name":"Stop","background_tasks":[],"session_crons":[]}"#),
+            Some("stop")
+        );
+        assert_eq!(
+            kind(r#"{"hook_event_name":"Stop","background_tasks":null}"#),
+            Some("stop")
+        );
+        assert_eq!(
+            kind(r#"{"hook_event_name":"Stop","background_tasks":"t1"}"#),
+            Some("stop")
+        );
+        assert_eq!(
+            kind_of(
+                r#"{"hook_event_name":"Stop","background_tasks":[{"#,
+                Some("stop")
+            ),
+            Some("stop")
+        );
+        // A failed request ends the turn, whatever goes on.
+        assert_eq!(
+            kind(r#"{"hook_event_name":"StopFailure","background_tasks":[{"id":"t1"}]}"#),
+            Some("stop")
+        );
         assert_eq!(kind(r#"{"hook_event_name":"PostToolUse"}"#), None);
     }
 
