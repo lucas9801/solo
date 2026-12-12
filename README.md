@@ -164,7 +164,7 @@ A newer version shows an update button at the right of the title bar, with no no
 **Editor**
 
 - Zed's editor: language servers, go to definition, find references, project-wide search, multiple cursors, the git panel, diffs and blame.
-- Language servers use fewer resources on large repositories by default; the status bar shows how much memory they take, and each project can choose full analysis, open files only, or off. Solo warns when they take a lot of memory, and says why when one fails to start.
+- Language servers use fewer resources on large repositories by default; the status bar shows how much memory they take, and each project can choose full analysis, open files only, or off. Solo warns when they take a lot of memory, and says why when one fails to start; its error can go to an agent in one click.
 
 ![The editor: the git panel with the changes on the left, command blocks in the terminal in the middle, and "Find All References" for add() on the right](docs/media/en/editor.png)
 

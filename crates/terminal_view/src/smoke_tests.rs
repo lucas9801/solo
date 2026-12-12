@@ -411,6 +411,19 @@ async fn test_dispatch_every_solo_action(cx: &mut TestAppContext) {
         dispatch_from(target, &comments, &workspace, cx);
     }
 
+    // Also `no_register`: the language server menu builds it from a failed
+    // server's error.
+    let language_server_error = solo_actions::agent_terminal::SendLanguageServerErrorToAgent {
+        server_name: "gdscript".into(),
+        message: "nc or ncat must be installed and available on your PATH".into(),
+        program: None,
+        version: None,
+        log_lines: vec!["starting".into()],
+    };
+    for target in &targets {
+        dispatch_from(target, &language_server_error, &workspace, cx);
+    }
+
     // Everything this crate adds was reached, so the baseline file was read
     // and nothing fell out of the registry.
     let own: Vec<&str> = names

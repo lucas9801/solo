@@ -784,6 +784,13 @@ the background; on a large repository that can take several GB of memory.
 - **When a server fails to start**, the status bar says why when Solo
   recognizes the cause (for example a missing .NET runtime for roslyn, or a
   download that failed); click it for the fix and a download link.
+- **Handing an error to an agent.** When a server failed (a red dot in the ⚡
+  menu) with a message, its submenu has "Send to Agent" below "View Message":
+  Solo pastes the server's name, program, version, error and the last 30 lines
+  of its log in this project into the prompt of the agent you used last
+  (without pressing Enter, so you can read it first) and switches to that
+  terminal. With no terminal running an agent, the text is copied to the
+  clipboard.
 
 ### IDE tools for agents
 Agents started in a Solo terminal can ask Solo's language servers about that
