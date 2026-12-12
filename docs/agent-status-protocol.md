@@ -78,7 +78,9 @@ ESC ] 6973 ; agent ; nonce=<nonce> ; <kind> ; <order> ; <session id> ; <agent> ;
 - `<kind>`: `prompt` (or `working`), `input` (or `blocked`), `stop`,
   `idle` (still waiting after a stop), `start`, `wait` (the agent answered,
   but work it runs in the background goes on and will start it again: still
-  working, and an `idle` after it doesn't end the turn).
+  working, and an `idle` after it doesn't end the turn; after 10 minutes
+  without output it counts as stopped, without a notification, in case that
+  work never ends, such as a dev server).
 - `<order>`: the `--seq` above, decimal; may be empty.
 - `<session id>`: a UUID such as `0f6ed4b2-755b-4e18-8bd1-f60252548036`, or
   another id of up to 128 letters, digits, `-` or `_`; may be empty.

@@ -6,7 +6,18 @@
 # controlling one.
 
 exec 2>/dev/null
-cat >/dev/null
+kind=$1
+# A stop while work goes on in the background (a non-empty background_tasks
+# list), which starts Claude again when it finishes: the turn goes on.
+if [ "$kind" = stop ]; then
+    input=$(cat)
+    if printf '%s' "$input" | grep -q '"hook_event_name"[[:space:]]*:[[:space:]]*"Stop"' &&
+        printf '%s' "$input" | grep -q '"background_tasks"[[:space:]]*:[[:space:]]*\[[[:space:]]*{'; then
+        kind=wait
+    fi
+else
+    cat >/dev/null
+fi
 # Hooks run in the background and may finish out of order; the terminal orders
 # them by this. Not every date has %N.
 sent_at=$(date +%s%3N)
@@ -17,5 +28,5 @@ nonce=${SOLO_AGENT_TOKEN:-}
 case $nonce in
     *[!0-9A-Za-z]*) nonce= ;;
 esac
-printf '\033]6973;agent;nonce=%s;%s;%s\007' "$nonce" "$1" "$sent_at" >"${SOLO_AGENT_TTY:-/dev/tty}"
+printf '\033]6973;agent;nonce=%s;%s;%s\007' "$nonce" "$kind" "$sent_at" >"${SOLO_AGENT_TTY:-/dev/tty}"
 exit 0

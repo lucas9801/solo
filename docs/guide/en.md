@@ -172,6 +172,8 @@ work or question on it, Solo counts the turn as ended, as if it had stopped.
 When Claude Code answers while work it started in the background (a
 background command, a subagent) goes on, the turn isn't over: the tab keeps
 showing working until that work is done and Claude has answered again.
+If the terminal stays quiet for 10 minutes meanwhile (a dev server left
+running never ends), the turn counts as ended, without a notification.
 Commands that don't run a session, such as `codex login`, `claude doctor` or
 `claude --version`, get no agent status. A
 notification when an agent stops after working for a while is off by

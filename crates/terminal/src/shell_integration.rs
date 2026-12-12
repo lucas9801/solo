@@ -101,6 +101,8 @@ pub const AGENT_SUBCOMMANDS_WITHOUT_SESSION: &[(&str, &[&str])] = &[
             "unarchive",
             "migrate-rollouts",
             "queue",
+            // Its version (clap's short flag for it).
+            "-V",
         ],
     ),
     (
@@ -134,7 +136,8 @@ pub const AGENT_SUBCOMMANDS_WITHOUT_SESSION: &[(&str, &[&str])] = &[
 const AGENT_SESSIONS_RUN_AS_TYPED: &[(&str, &[&str])] = &[("claude", &["attach"])];
 
 /// SOLO: Arguments that only ask an agent for its version or its usage.
-const AGENT_INFO_ARGUMENTS: &[&str] = &["--version", "-v", "--help", "-h"];
+/// Not `-v`, which is aider's `--verbose`.
+const AGENT_INFO_ARGUMENTS: &[&str] = &["--version", "--help", "-h"];
 
 /// SOLO: Whether the agent `program` (its name, lowercased), run with
 /// `first_argument`, only prints something or manages the agent, without
@@ -2179,6 +2182,9 @@ mod tests {
         assert!(agent_runs_without_session("codex", "login"));
         assert!(agent_runs_without_session("omp", "install"));
         assert!(agent_runs_without_session("gemini", "-h"));
+        assert!(agent_runs_without_session("codex", "-V"));
+        assert!(!agent_runs_without_session("aider", "-v"));
+        assert!(!agent_runs_without_session("claude", "-v"));
         assert!(!agent_runs_without_session("claude", "attach"));
         assert!(!agent_runs_without_session("claude", "-p"));
         assert!(!agent_runs_without_session("codex", "exec"));
@@ -2186,6 +2192,101 @@ mod tests {
         // A prompt that happens to start with one: the agents match as typed.
         assert!(!agent_runs_without_session("claude", "Doctor"));
         assert!(!agent_runs_without_session("gemini", "login"));
+    }
+
+    /// A POSIX sh to run the sh hook with: on Windows, Git's when it isn't on
+    /// PATH (found from `git --exec-path`, `<Git>/mingw64/libexec/git-core`).
+    #[allow(clippy::disallowed_methods, reason = "a test looking for a shell")]
+    fn posix_sh() -> Option<PathBuf> {
+        let works = |sh: &Path| {
+            std::process::Command::new(sh)
+                .args(["-c", "exit 0"])
+                .output()
+                .is_ok_and(|output| output.status.success())
+        };
+        let mut candidates = vec![PathBuf::from("sh")];
+        if cfg!(windows)
+            && let Ok(output) = std::process::Command::new("git").arg("--exec-path").output()
+            && let Some(git) = PathBuf::from(String::from_utf8_lossy(&output.stdout).trim())
+                .ancestors()
+                .nth(3)
+                .map(Path::to_path_buf)
+        {
+            candidates.push(git.join("bin").join("sh.exe"));
+            candidates.push(git.join("usr").join("bin").join("sh.exe"));
+        }
+        candidates.into_iter().find(|sh| works(sh))
+    }
+
+    /// The sh hook (used when Solo's hook program is missing) tells a stop
+    /// with work in the background from one without, as the program does.
+    #[test]
+    #[allow(clippy::disallowed_methods, reason = "a test running a short script")]
+    fn sh_claude_hook_reports_a_wait_for_background_tasks() {
+        use std::io::Write as _;
+        let Some(sh) = posix_sh() else {
+            eprintln!("no POSIX sh: the sh hook isn't checked");
+            return;
+        };
+        let dir = tempfile::tempdir().expect("no temporary folder");
+        let forward = |path: &Path| path.to_string_lossy().replace('\\', "/");
+        let script = dir.path().join("claude_hook.sh");
+        std::fs::write(&script, CLAUDE_HOOK_SH).expect("failed to write the hook");
+        let tty = dir.path().join("tty");
+        let report = |argument: &str, input: &str| -> String {
+            let mut child = std::process::Command::new(&sh)
+                .arg(forward(&script))
+                .arg(argument)
+                .env("SOLO_AGENT_TOKEN", "abc123")
+                .env("SOLO_AGENT_TTY", forward(&tty))
+                .stdin(std::process::Stdio::piped())
+                .spawn()
+                .expect("failed to run the hook");
+            child
+                .stdin
+                .take()
+                .expect("no stdin")
+                .write_all(input.as_bytes())
+                .expect("failed to write the input");
+            assert!(child.wait().expect("the hook didn't end").success());
+            let written = std::fs::read_to_string(&tty).expect("nothing written");
+            written
+                .strip_prefix("\x1b]6973;agent;nonce=abc123;")
+                .and_then(|rest| rest.split(';').next())
+                .unwrap_or_default()
+                .to_string()
+        };
+        for (argument, input, expected) in [
+            (
+                "stop",
+                r#"{"hook_event_name":"Stop","background_tasks":[{"id":"t1","type":"shell","status":"running"}],"session_crons":[]}"#,
+                "wait",
+            ),
+            (
+                "stop",
+                r#"{"hook_event_name": "Stop", "background_tasks": [ {"id": "t1"} ]}"#,
+                "wait",
+            ),
+            (
+                "stop",
+                r#"{"hook_event_name":"Stop","background_tasks":[],"session_crons":[{"id":"c1"}]}"#,
+                "stop",
+            ),
+            ("stop", r#"{"hook_event_name":"Stop"}"#, "stop"),
+            ("stop", "not JSON", "stop"),
+            (
+                "stop",
+                r#"{"hook_event_name":"StopFailure","background_tasks":[{"id":"t1"}]}"#,
+                "stop",
+            ),
+            (
+                "prompt",
+                r#"{"hook_event_name":"UserPromptSubmit","background_tasks":[{"id":"t1"}]}"#,
+                "prompt",
+            ),
+        ] {
+            assert_eq!(report(argument, input), expected, "{argument} {input}");
+        }
     }
 
     // One test, as the port is process-wide.

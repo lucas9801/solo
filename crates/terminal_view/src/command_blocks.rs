@@ -655,9 +655,9 @@ mod tests {
             "claude update",
             "claude mcp list",
             "claude --version",
-            "claude -v",
             "codex login",
             "codex --version",
+            "codex -V",
             "codex --help",
             r"C:\tools\codex.exe logout",
             "copilot login",
@@ -675,6 +675,8 @@ mod tests {
             "claude attach 3",
             "codex exec \"x\"",
             "codex resume --last",
+            // aider's --verbose.
+            "aider -v",
         ] {
             assert!(is_agent_command(command, &[]), "{command}");
         }
