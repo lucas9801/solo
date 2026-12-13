@@ -926,8 +926,10 @@ struct ServerLogSource {
     lsp_store: WeakEntity<LspStore>,
 }
 
-/// How many of a server's last log lines go to an agent with its error.
-const ERROR_REPORT_LOG_LINES: usize = 30;
+/// How many of a server's last log lines go with its error. The text for the
+/// agent keeps the last 30 that are left once escape sequences and other
+/// control characters are gone, so more are sent than it keeps.
+const ERROR_REPORT_LOG_LINES: usize = 100;
 
 impl ErrorReport {
     /// What "Send to Agent" sends for `server`, when it's shown as failed
@@ -2387,7 +2389,7 @@ mod tests {
                 None,
                 cx,
             );
-            for n in 1..=34 {
+            for n in 1..=104 {
                 store.add_language_server_log(
                     &key,
                     lsp::MessageType::LOG,
@@ -2395,7 +2397,7 @@ mod tests {
                     cx,
                 );
             }
-            store.add_language_server_log(&key, lsp::MessageType::ERROR, "line 35\nline 36", cx);
+            store.add_language_server_log(&key, lsp::MessageType::ERROR, "line 105\nline 106", cx);
         });
 
         let sent = Rc::new(RefCell::new(Vec::<SendLanguageServerErrorToAgent>::new()));
@@ -2429,7 +2431,7 @@ mod tests {
         let (menu, labels) = submenu_labels(&server, report.as_ref(), cx);
         assert_eq!(labels, vec![view_message.clone(), send.clone()]);
 
-        // Choosing it sends the error with the last 30 lines of the log.
+        // Choosing it sends the error with the end of the log.
         cx.update(|window, cx| {
             menu.update(cx, |menu, cx| {
                 menu.select_first(&menu::SelectFirst, window, cx);
@@ -2438,7 +2440,7 @@ mod tests {
             })
         });
         cx.run_until_parked();
-        let expected_lines = (7..=36).map(|n| format!("line {n}")).collect::<Vec<_>>();
+        let expected_lines = (7..=106).map(|n| format!("line {n}")).collect::<Vec<_>>();
         assert_eq!(
             sent.borrow().as_slice(),
             &[SendLanguageServerErrorToAgent {

@@ -409,26 +409,36 @@ const MAX_LANGUAGE_SERVER_LOG_LINES: usize = 30;
 const MAX_LANGUAGE_SERVER_ERROR_CHARS: usize = 2000;
 
 /// `text` without terminal escape sequences or other control characters but
-/// line breaks: a server's output can color its text. Cut to `max_chars`.
-fn clean_server_text(text: &str, max_chars: usize) -> String {
-    let plain = terminal::strip_ansi_text(text.replace("\r\n", "\n").as_bytes());
+/// line breaks: a server's output can color its text. A lone carriage return
+/// counts as a line break (a terminal would go back over the line). Tabs
+/// become four spaces. Leading whitespace is kept when `keep_indent` (a log
+/// line's indent, as in a stack trace).
+fn clean_server_text(text: &str, keep_indent: bool) -> String {
+    let text = text.replace("\r\n", "\n").replace('\r', "\n");
+    let plain = terminal::strip_ansi_text(text.as_bytes());
+    let plain = if keep_indent {
+        plain.trim_end()
+    } else {
+        plain.trim()
+    };
     let mut clean = String::new();
-    let mut count = 0;
-    for character in plain.trim().chars() {
-        let character = match character {
-            '\n' => '\n',
-            '\t' => ' ',
-            character if character.is_control() => continue,
-            character => character,
-        };
-        if count == max_chars {
-            clean.push('…');
-            break;
+    for character in plain.chars() {
+        match character {
+            '\n' => clean.push('\n'),
+            '\t' => clean.push_str("    "),
+            character if character.is_control() => {}
+            character => clean.push(character),
         }
-        clean.push(character);
-        count += 1;
     }
     clean
+}
+
+/// `text` cut to `max_chars`, with "…" when it was longer.
+fn cut_to(text: &str, max_chars: usize) -> String {
+    match text.char_indices().nth(max_chars) {
+        Some((end, _)) => format!("{}…", &text[..end]),
+        None => text.to_string(),
+    }
 }
 
 /// The text of a language server's error sent to an agent: what failed, its
@@ -457,21 +467,34 @@ fn language_server_error_message(
     if let Some(version) = version.map(one_line).filter(|version| !version.is_empty()) {
         text.push_str(&format!("{}{version}\n", label("Version: ", "版本：")));
     }
-    let message = clean_server_text(message, MAX_LANGUAGE_SERVER_ERROR_CHARS);
-    if !message.is_empty() {
-        // Continuation lines are indented to keep the error one item.
-        let message = message.replace('\n', "\n  ");
+    let mut cleaned = cut_to(
+        &clean_server_text(message, false),
+        MAX_LANGUAGE_SERVER_ERROR_CHARS,
+    );
+    if cleaned.is_empty() {
+        // Nothing but control characters is left: say what there was.
+        cleaned = one_line(message);
+    }
+    if !cleaned.is_empty() {
+        // Continuation lines are indented to keep the error one item; an
+        // empty line stays empty.
+        let message = cleaned
+            .replace('\n', "\n  ")
+            .lines()
+            .map(str::trim_end)
+            .collect::<Vec<_>>()
+            .join("\n");
         text.push_str(&format!("{}{message}\n", label("Error: ", "错误：")));
     }
     let log_lines = log_lines
         .iter()
         .flat_map(|line| {
-            clean_server_text(line, usize::MAX)
+            clean_server_text(line, true)
                 .lines()
                 .map(|line| line.trim_end().to_string())
                 .collect::<Vec<_>>()
         })
-        .filter(|line| !line.is_empty())
+        .filter(|line| !line.trim().is_empty())
         .collect::<Vec<_>>();
     let log_lines = &log_lines[log_lines
         .len()
@@ -479,7 +502,7 @@ fn language_server_error_message(
     if !log_lines.is_empty() {
         let log = log_lines
             .iter()
-            .map(|line| clean_server_text(line, MAX_ISSUE_CHARS))
+            .map(|line| cut_to(line, MAX_ISSUE_CHARS))
             .collect::<Vec<_>>()
             .join("\n");
         let fence = code_fence(&log);
@@ -1962,13 +1985,68 @@ mod tests {
                 "Log (last 2 lines):\n",
                 "```text\n",
                 "warning: slow\n",
-                "plain line\n",
+                "plain    line\n",
                 "```\n",
             )
         );
         assert!(
             !message.chars().any(|c| c.is_control() && c != '\n'),
             "{message:?}"
+        );
+    }
+
+    /// A lone carriage return is a line break, not a return to the start of
+    /// the line that would wipe what came before.
+    #[test]
+    fn test_language_server_error_with_carriage_returns() {
+        assert_eq!(
+            language_server_error_message(
+                "gdscript",
+                &format!("{NCAT_ERROR}\r"),
+                None,
+                None,
+                &[],
+                true
+            ),
+            format!(
+                "Solo 的语言服务器 gdscript 出错了，请帮我找出原因并修好。\n错误：{NCAT_ERROR}\n"
+            )
+        );
+        assert_eq!(
+            language_server_error_message("pyright", "a\rb", None, None, &["c\rd".into()], false),
+            concat!(
+                "Solo's language server pyright failed. Please find the cause and fix it.\n",
+                "Error: a\n  b\n",
+                "Log (last 2 lines):\n",
+                "```text\n",
+                "c\n",
+                "d\n",
+                "```\n",
+            )
+        );
+    }
+
+    /// Log lines keep their indent (a stack trace's frames); an error's empty
+    /// line stays empty.
+    #[test]
+    fn test_language_server_log_keeps_indents() {
+        let log = [
+            "Traceback (most recent call last):".to_string(),
+            "  File \"server.py\", line 3, in <module>".to_string(),
+            "\tat Server.main(Server.java:12)".to_string(),
+        ];
+        assert_eq!(
+            language_server_error_message("pylsp", "first\n\nthird", None, None, &log, false),
+            concat!(
+                "Solo's language server pylsp failed. Please find the cause and fix it.\n",
+                "Error: first\n\n  third\n",
+                "Log (last 3 lines):\n",
+                "```text\n",
+                "Traceback (most recent call last):\n",
+                "  File \"server.py\", line 3, in <module>\n",
+                "    at Server.main(Server.java:12)\n",
+                "```\n",
+            )
         );
     }
 
