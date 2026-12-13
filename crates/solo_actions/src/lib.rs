@@ -1102,6 +1102,20 @@ pub mod agent_terminal {
         pub choose_terminal: bool,
     }
 
+    /// Pastes a language server's error, with its program, version and the
+    /// end of its log, into the prompt of the agent used last.
+    #[derive(PartialEq, Clone, Debug, Action)]
+    #[action(namespace = terminal, no_json, no_register)]
+    pub struct SendLanguageServerErrorToAgent {
+        pub server_name: String,
+        pub message: String,
+        /// The server's program, as the language server menu shows it.
+        pub program: Option<String>,
+        pub version: Option<String>,
+        /// The last lines of the server's log, oldest first.
+        pub log_lines: Vec<String>,
+    }
+
     /// Something that went wrong in a page: a console error or a failed request.
     #[derive(PartialEq, Clone, Debug)]
     pub enum PageIssue {

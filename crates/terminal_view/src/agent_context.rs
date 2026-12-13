@@ -20,8 +20,8 @@ use picker::{Picker, PickerDelegate};
 use settings::Settings as _;
 use solo_actions::agent_terminal::{
     DocumentComment, PageComment, PageIssue, PageSource, SendDiagnosticsToAgent,
-    SendDocumentCommentsToAgent, SendPageCommentsToAgent, SendPageReportToAgent,
-    SendPositionToAgent, SendSelectionToAgent,
+    SendDocumentCommentsToAgent, SendLanguageServerErrorToAgent, SendPageCommentsToAgent,
+    SendPageReportToAgent, SendPositionToAgent, SendSelectionToAgent,
 };
 use task::RevealStrategy;
 use terminal::terminal_settings::TerminalSettings;
@@ -125,6 +125,16 @@ pub(crate) fn init(cx: &mut App) {
                 let action = action.clone();
                 window.defer(cx, move |window, cx| {
                     send_page_report(&workspace, action, window, cx)
+                });
+            },
+        );
+        // From the language server menu.
+        workspace.register_action(
+            |_, action: &SendLanguageServerErrorToAgent, window, cx: &mut Context<Workspace>| {
+                let workspace = cx.entity();
+                let action = action.clone();
+                window.defer(cx, move |window, cx| {
+                    send_language_server_error(&workspace, action, window, cx)
                 });
             },
         );
@@ -294,6 +304,13 @@ pub(crate) enum AgentContext {
         note: String,
         issues: Vec<PageIssue>,
     },
+    LanguageServerError {
+        server_name: String,
+        message: String,
+        program: Option<String>,
+        version: Option<String>,
+        log_lines: Vec<String>,
+    },
 }
 
 /// How many characters of one error's text, or of a request's path, go to an agent.
@@ -384,6 +401,119 @@ fn page_report_message(
         message.push_str(&page_issues_lines(issues, chinese));
     }
     message
+}
+
+/// How many lines of a language server's log go to an agent, the last ones.
+const MAX_LANGUAGE_SERVER_LOG_LINES: usize = 30;
+/// How many characters of a language server's error go to an agent.
+const MAX_LANGUAGE_SERVER_ERROR_CHARS: usize = 2000;
+
+/// `text` without terminal escape sequences or other control characters but
+/// line breaks: a server's output can color its text. A lone carriage return
+/// counts as a line break (a terminal would go back over the line). Tabs
+/// become four spaces. Leading whitespace is kept when `keep_indent` (a log
+/// line's indent, as in a stack trace).
+fn clean_server_text(text: &str, keep_indent: bool) -> String {
+    let text = text.replace("\r\n", "\n").replace('\r', "\n");
+    let plain = terminal::strip_ansi_text(text.as_bytes());
+    let plain = if keep_indent {
+        plain.trim_end()
+    } else {
+        plain.trim()
+    };
+    let mut clean = String::new();
+    for character in plain.chars() {
+        match character {
+            '\n' => clean.push('\n'),
+            '\t' => clean.push_str("    "),
+            character if character.is_control() => {}
+            character => clean.push(character),
+        }
+    }
+    clean
+}
+
+/// `text` cut to `max_chars`, with "…" when it was longer.
+fn cut_to(text: &str, max_chars: usize) -> String {
+    match text.char_indices().nth(max_chars) {
+        Some((end, _)) => format!("{}…", &text[..end]),
+        None => text.to_string(),
+    }
+}
+
+/// The text of a language server's error sent to an agent: what failed, its
+/// program and version, the error and the end of its log. Lines with nothing
+/// to say are left out.
+fn language_server_error_message(
+    server_name: &str,
+    message: &str,
+    program: Option<&str>,
+    version: Option<&str>,
+    log_lines: &[String],
+    chinese: bool,
+) -> String {
+    let server_name = one_line(server_name);
+    let mut text = if chinese {
+        format!("Solo 的语言服务器 {server_name} 出错了，请帮我找出原因并修好。\n")
+    } else {
+        format!("Solo's language server {server_name} failed. Please find the cause and fix it.\n")
+    };
+    let label = |english: &'static str, chinese_text: &'static str| {
+        if chinese { chinese_text } else { english }
+    };
+    if let Some(program) = program.map(one_line).filter(|program| !program.is_empty()) {
+        text.push_str(&format!("{}{program}\n", label("Program: ", "程序：")));
+    }
+    if let Some(version) = version.map(one_line).filter(|version| !version.is_empty()) {
+        text.push_str(&format!("{}{version}\n", label("Version: ", "版本：")));
+    }
+    let mut cleaned = cut_to(
+        &clean_server_text(message, false),
+        MAX_LANGUAGE_SERVER_ERROR_CHARS,
+    );
+    if cleaned.is_empty() {
+        // Nothing but control characters is left: say what there was.
+        cleaned = one_line(message);
+    }
+    if !cleaned.is_empty() {
+        // Continuation lines are indented to keep the error one item; an
+        // empty line stays empty.
+        let message = cleaned
+            .replace('\n', "\n  ")
+            .lines()
+            .map(str::trim_end)
+            .collect::<Vec<_>>()
+            .join("\n");
+        text.push_str(&format!("{}{message}\n", label("Error: ", "错误：")));
+    }
+    let log_lines = log_lines
+        .iter()
+        .flat_map(|line| {
+            clean_server_text(line, true)
+                .lines()
+                .map(|line| line.trim_end().to_string())
+                .collect::<Vec<_>>()
+        })
+        .filter(|line| !line.trim().is_empty())
+        .collect::<Vec<_>>();
+    let log_lines = &log_lines[log_lines
+        .len()
+        .saturating_sub(MAX_LANGUAGE_SERVER_LOG_LINES)..];
+    if !log_lines.is_empty() {
+        let log = log_lines
+            .iter()
+            .map(|line| cut_to(line, MAX_ISSUE_CHARS))
+            .collect::<Vec<_>>()
+            .join("\n");
+        let fence = code_fence(&log);
+        let heading = match (chinese, log_lines.len()) {
+            (true, count) => format!("日志（最后 {count} 行）："),
+            (false, 1) => "Log (last line):".to_string(),
+            (false, count) => format!("Log (last {count} lines):"),
+        };
+        text.push_str(&format!("{heading}\n{fence}text\n{log}\n{fence}\n"));
+    }
+    text
 }
 
 #[derive(Clone, Debug, PartialEq)]
@@ -525,6 +655,20 @@ impl AgentContext {
                 comments,
                 issues,
             } => page_comments_message(url, comments, issues, util::i18n::is_chinese()),
+            AgentContext::LanguageServerError {
+                server_name,
+                message,
+                program,
+                version,
+                log_lines,
+            } => language_server_error_message(
+                server_name,
+                message,
+                program.as_deref(),
+                version.as_deref(),
+                log_lines,
+                util::i18n::is_chinese(),
+            ),
         }
     }
 }
@@ -834,6 +978,24 @@ fn send_page_report(
         issues: action.issues,
     };
     send_page_context(workspace, context, action.choose_terminal, window, cx);
+}
+
+/// Sends a language server's error to the agent used last; without an agent
+/// terminal the text is copied to the clipboard.
+fn send_language_server_error(
+    workspace: &Entity<Workspace>,
+    action: SendLanguageServerErrorToAgent,
+    window: &mut Window,
+    cx: &mut App,
+) {
+    let context = AgentContext::LanguageServerError {
+        server_name: action.server_name,
+        message: action.message,
+        program: action.program,
+        version: action.version,
+        log_lines: action.log_lines,
+    };
+    send_page_context(workspace, context, false, window, cx);
 }
 
 fn send_page_context(
@@ -1661,6 +1823,419 @@ mod tests {
         assert_eq!(
             cx.update(|cx| cx.read_from_clipboard().and_then(|item| item.text())),
             Some("keep".into())
+        );
+    }
+
+    const NCAT_ERROR: &str = "from extension \"GDScript\" version 0.9.0: nc or ncat must be installed and available on your PATH";
+
+    /// The user's case: an extension's server can't start, nothing in its log.
+    #[test]
+    fn test_language_server_error_message_in_chinese() {
+        assert_eq!(
+            language_server_error_message("gdscript", NCAT_ERROR, None, None, &[], true),
+            concat!(
+                "Solo 的语言服务器 gdscript 出错了，请帮我找出原因并修好。\n",
+                "错误：from extension \"GDScript\" version 0.9.0: nc or ncat must be installed and available on your PATH\n",
+            )
+        );
+    }
+
+    #[test]
+    fn test_language_server_error_message_in_english() {
+        assert_eq!(
+            language_server_error_message("gdscript", NCAT_ERROR, None, None, &[], false),
+            concat!(
+                "Solo's language server gdscript failed. Please find the cause and fix it.\n",
+                "Error: from extension \"GDScript\" version 0.9.0: nc or ncat must be installed and available on your PATH\n",
+            )
+        );
+    }
+
+    fn clangd_log() -> Vec<String> {
+        vec![
+            "I[10:21:03.118] clangd version 19.1.2".into(),
+            "I[10:21:03.120] Loading compilation database from D:/demo/compile_commands.json"
+                .into(),
+            "E[10:21:03.512] Failed to parse compile_commands.json: expected value at line 1 column 1"
+                .into(),
+        ]
+    }
+
+    #[test]
+    fn test_language_server_error_with_program_version_and_log() {
+        let program = r"C:\Users\me\AppData\Local\Solo\languages\clangd\clangd_19.1.2\bin\clangd.exe";
+        assert_eq!(
+            language_server_error_message(
+                "clangd",
+                "Server reset the connection",
+                Some(program),
+                Some("19.1.2"),
+                &clangd_log(),
+                true,
+            ),
+            format!(
+                concat!(
+                    "Solo 的语言服务器 clangd 出错了，请帮我找出原因并修好。\n",
+                    "程序：{}\n",
+                    "版本：19.1.2\n",
+                    "错误：Server reset the connection\n",
+                    "日志（最后 3 行）：\n",
+                    "```text\n",
+                    "I[10:21:03.118] clangd version 19.1.2\n",
+                    "I[10:21:03.120] Loading compilation database from D:/demo/compile_commands.json\n",
+                    "E[10:21:03.512] Failed to parse compile_commands.json: expected value at line 1 column 1\n",
+                    "```\n",
+                ),
+                program
+            )
+        );
+        assert_eq!(
+            language_server_error_message(
+                "clangd",
+                "Server reset the connection",
+                Some(program),
+                Some("19.1.2"),
+                &clangd_log(),
+                false,
+            ),
+            format!(
+                concat!(
+                    "Solo's language server clangd failed. Please find the cause and fix it.\n",
+                    "Program: {}\n",
+                    "Version: 19.1.2\n",
+                    "Error: Server reset the connection\n",
+                    "Log (last 3 lines):\n",
+                    "```text\n",
+                    "I[10:21:03.118] clangd version 19.1.2\n",
+                    "I[10:21:03.120] Loading compilation database from D:/demo/compile_commands.json\n",
+                    "E[10:21:03.512] Failed to parse compile_commands.json: expected value at line 1 column 1\n",
+                    "```\n",
+                ),
+                program
+            )
+        );
+    }
+
+    /// Without a program or version, with a log: only what's known is written.
+    #[test]
+    fn test_language_server_error_without_program_or_version() {
+        assert_eq!(
+            language_server_error_message("clangd", "crashed", None, Some(" "), &clangd_log()[..1], false),
+            concat!(
+                "Solo's language server clangd failed. Please find the cause and fix it.\n",
+                "Error: crashed\n",
+                "Log (last line):\n",
+                "```text\n",
+                "I[10:21:03.118] clangd version 19.1.2\n",
+                "```\n",
+            )
+        );
+        assert_eq!(
+            language_server_error_message("clangd", "crashed", None, None, &clangd_log()[..1], true),
+            concat!(
+                "Solo 的语言服务器 clangd 出错了，请帮我找出原因并修好。\n",
+                "错误：crashed\n",
+                "日志（最后 1 行）：\n",
+                "```text\n",
+                "I[10:21:03.118] clangd version 19.1.2\n",
+                "```\n",
+            )
+        );
+    }
+
+    #[test]
+    fn test_language_server_error_on_several_lines_stays_one_item() {
+        assert_eq!(
+            language_server_error_message(
+                "rust-analyzer",
+                "failed to spawn\r\ncaused by: not found\n",
+                None,
+                None,
+                &[],
+                false,
+            ),
+            concat!(
+                "Solo's language server rust-analyzer failed. Please find the cause and fix it.\n",
+                "Error: failed to spawn\n  caused by: not found\n",
+            )
+        );
+    }
+
+    /// A server's colored output and other control characters don't reach the
+    /// agent, whose prompt would take them as keys.
+    #[test]
+    fn test_language_server_error_without_escape_sequences() {
+        let message = language_server_error_message(
+            "gdscript\x1b[2J",
+            "\x1b[31merror\x1b[0m: \x07bad\x03 input",
+            Some("C:/bin/x.exe\r\n- injected"),
+            None,
+            &[
+                "\x1b[1;33mwarning\x1b[0m: slow".into(),
+                "\x1b]0;title\x07plain\tline".into(),
+            ],
+            false,
+        );
+        assert_eq!(
+            message,
+            concat!(
+                "Solo's language server gdscript[2J failed. Please find the cause and fix it.\n",
+                "Program: C:/bin/x.exe - injected\n",
+                "Error: error: bad input\n",
+                "Log (last 2 lines):\n",
+                "```text\n",
+                "warning: slow\n",
+                "plain    line\n",
+                "```\n",
+            )
+        );
+        assert!(
+            !message.chars().any(|c| c.is_control() && c != '\n'),
+            "{message:?}"
+        );
+    }
+
+    /// A lone carriage return is a line break, not a return to the start of
+    /// the line that would wipe what came before.
+    #[test]
+    fn test_language_server_error_with_carriage_returns() {
+        assert_eq!(
+            language_server_error_message(
+                "gdscript",
+                &format!("{NCAT_ERROR}\r"),
+                None,
+                None,
+                &[],
+                true
+            ),
+            format!(
+                "Solo 的语言服务器 gdscript 出错了，请帮我找出原因并修好。\n错误：{NCAT_ERROR}\n"
+            )
+        );
+        assert_eq!(
+            language_server_error_message("pyright", "a\rb", None, None, &["c\rd".into()], false),
+            concat!(
+                "Solo's language server pyright failed. Please find the cause and fix it.\n",
+                "Error: a\n  b\n",
+                "Log (last 2 lines):\n",
+                "```text\n",
+                "c\n",
+                "d\n",
+                "```\n",
+            )
+        );
+    }
+
+    /// Log lines keep their indent (a stack trace's frames); an error's empty
+    /// line stays empty.
+    #[test]
+    fn test_language_server_log_keeps_indents() {
+        let log = [
+            "Traceback (most recent call last):".to_string(),
+            "  File \"server.py\", line 3, in <module>".to_string(),
+            "\tat Server.main(Server.java:12)".to_string(),
+        ];
+        assert_eq!(
+            language_server_error_message("pylsp", "first\n\nthird", None, None, &log, false),
+            concat!(
+                "Solo's language server pylsp failed. Please find the cause and fix it.\n",
+                "Error: first\n\n  third\n",
+                "Log (last 3 lines):\n",
+                "```text\n",
+                "Traceback (most recent call last):\n",
+                "  File \"server.py\", line 3, in <module>\n",
+                "    at Server.main(Server.java:12)\n",
+                "```\n",
+            )
+        );
+    }
+
+    #[test]
+    fn test_language_server_log_with_a_fence() {
+        let log = ["```".to_string(), "````rust".to_string()];
+        assert_eq!(
+            language_server_error_message("marksman", "exited", None, None, &log, false),
+            concat!(
+                "Solo's language server marksman failed. Please find the cause and fix it.\n",
+                "Error: exited\n",
+                "Log (last 2 lines):\n",
+                "`````text\n",
+                "```\n",
+                "````rust\n",
+                "`````\n",
+            )
+        );
+    }
+
+    #[test]
+    fn test_language_server_log_keeps_the_last_30_lines_cut_short() {
+        let mut log = (1..=40).map(|n| format!("line {n}")).collect::<Vec<_>>();
+        log.push("x".repeat(MAX_ISSUE_CHARS + 100));
+        log.push(String::new());
+        let message = language_server_error_message(
+            "pyright",
+            &"e".repeat(MAX_LANGUAGE_SERVER_ERROR_CHARS + 10),
+            None,
+            None,
+            &log,
+            false,
+        );
+        assert!(message.contains("Log (last 30 lines):\n```text\nline 12\n"), "{message}");
+        assert!(!message.contains("line 11\n"), "{message}");
+        assert!(
+            message.contains(&format!("\n{}…\n```\n", "x".repeat(MAX_ISSUE_CHARS))),
+            "{message}"
+        );
+        assert!(message.contains(&format!(
+            "Error: {}…\n",
+            "e".repeat(MAX_LANGUAGE_SERVER_ERROR_CHARS)
+        )));
+        // One log entry of several lines counts as several lines.
+        let message = language_server_error_message(
+            "pyright",
+            "exited",
+            None,
+            None,
+            &["a\nb".into(), "c".into()],
+            true,
+        );
+        assert!(message.ends_with("日志（最后 3 行）：\n```text\na\nb\nc\n```\n"), "{message}");
+    }
+
+    fn language_server_error_action() -> SendLanguageServerErrorToAgent {
+        SendLanguageServerErrorToAgent {
+            server_name: "gdscript".into(),
+            message: NCAT_ERROR.into(),
+            program: None,
+            version: None,
+            log_lines: Vec::new(),
+        }
+    }
+
+    fn english_ncat_message() -> String {
+        language_server_error_message("gdscript", NCAT_ERROR, None, None, &[], false)
+    }
+
+    /// A terminal running Claude Code, waiting at its prompt with bracketed
+    /// paste on, as the real one does.
+    fn add_agent_terminal(
+        project: &Entity<project::Project>,
+        window: gpui::WindowHandle<workspace::MultiWorkspace>,
+        cx: &mut gpui::TestAppContext,
+    ) -> (Entity<terminal::Terminal>, Entity<TerminalView>) {
+        let (_pane, terminal, view) =
+            crate::tests::add_display_only_terminal(project, window, false, false, cx);
+        terminal.update(cx, |terminal, cx| {
+            terminal.write_raw_output(b"\x1b[?2004h", cx);
+            terminal.take_input_log();
+        });
+        cx.run_until_parked();
+        // After the output: the view works its agent status out again from
+        // each output, which would clear one set before.
+        view.update(cx, |view, _| {
+            view.set_agent_status_for_test("claude", AgentStatus::Idle)
+        });
+        let ready = view.read_with(cx, |view, cx| {
+            view.runs_agent(cx) && view.terminal.read(cx).bracketed_paste_enabled()
+        });
+        assert!(ready, "the test terminal should run an agent with bracketed paste on");
+        (terminal, view)
+    }
+
+    fn typed(terminal: &Entity<terminal::Terminal>, cx: &mut gpui::TestAppContext) -> String {
+        terminal
+            .update(cx, |terminal, _| terminal.take_input_log())
+            .into_iter()
+            .map(|bytes| String::from_utf8_lossy(&bytes).into_owned())
+            .collect()
+    }
+
+    #[gpui::test]
+    async fn test_language_server_error_is_pasted_to_the_agent_without_enter(
+        cx: &mut gpui::TestAppContext,
+    ) {
+        english();
+        let (project, workspace, window) = crate::tests::init_test_with_window(cx).await;
+        let (terminal, view) = add_agent_terminal(&project, window, cx);
+        cx.update(|cx| cx.write_to_clipboard(ClipboardItem::new_string("keep".into())));
+        window
+            .update(cx, |_, window, cx| {
+                send_language_server_error(&workspace, language_server_error_action(), window, cx)
+            })
+            .unwrap();
+        cx.run_until_parked();
+        assert_eq!(
+            typed(&terminal, cx),
+            format!("\x1b[200~{}\x1b[201~", english_ncat_message())
+        );
+        assert_eq!(
+            workspace.read_with(cx, |workspace, cx| workspace
+                .active_item(cx)
+                .map(|item| item.item_id())),
+            Some(view.entity_id())
+        );
+        assert_eq!(
+            cx.update(|cx| cx.read_from_clipboard().and_then(|item| item.text())),
+            Some("keep".into())
+        );
+    }
+
+    #[gpui::test]
+    async fn test_language_server_error_goes_to_the_agent_used_last(
+        cx: &mut gpui::TestAppContext,
+    ) {
+        english();
+        let (project, workspace, window) = crate::tests::init_test_with_window(cx).await;
+        let (used_last, used_last_view) = add_agent_terminal(&project, window, cx);
+        let (other, other_view) = add_agent_terminal(&project, window, cx);
+        cx.update(|cx| {
+            let now = Instant::now();
+            let history = &mut cx.default_global::<TerminalFocusHistory>().0;
+            history.insert(other_view.entity_id(), now);
+            history.insert(used_last_view.entity_id(), now + Duration::from_secs(1));
+        });
+        assert!(cx.read(|cx| {
+            used_last_view.read(cx).runs_agent(cx) && other_view.read(cx).runs_agent(cx)
+        }));
+        window
+            .update(cx, |_, window, cx| {
+                send_language_server_error(&workspace, language_server_error_action(), window, cx)
+            })
+            .unwrap();
+        cx.run_until_parked();
+        assert_eq!(
+            typed(&used_last, cx),
+            format!("\x1b[200~{}\x1b[201~", english_ncat_message())
+        );
+        assert_eq!(typed(&other, cx), "");
+        assert_eq!(
+            workspace.read_with(cx, |workspace, cx| workspace
+                .active_item(cx)
+                .map(|item| item.item_id())),
+            Some(used_last_view.entity_id())
+        );
+    }
+
+    #[gpui::test]
+    async fn test_language_server_error_without_an_agent_goes_to_the_clipboard(
+        cx: &mut gpui::TestAppContext,
+    ) {
+        english();
+        let (_, workspace, window) = crate::tests::init_test_with_window(cx).await;
+        assert!(workspace.read_with(cx, |workspace, _| workspace.notification_ids().is_empty()));
+        window
+            .update(cx, |_, window, cx| {
+                send_language_server_error(&workspace, language_server_error_action(), window, cx)
+            })
+            .unwrap();
+        cx.run_until_parked();
+        assert_eq!(
+            cx.update(|cx| cx.read_from_clipboard().and_then(|item| item.text())),
+            Some(english_ncat_message())
+        );
+        assert_eq!(
+            workspace.read_with(cx, |workspace, _| workspace.notification_ids().len()),
+            1
         );
     }
 

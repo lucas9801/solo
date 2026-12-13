@@ -15,8 +15,10 @@ use language::{BinaryStatus, BufferId, ServerHealth};
 use lsp::{LanguageServerId, LanguageServerName, LanguageServerSelector};
 use path::PathStyle;
 use project::{
-    LspStore, LspStoreEvent, Worktree, lsp_store::log_store::GlobalLogStore,
-    project_settings::ProjectSettings, trusted_worktrees::TrustedWorktrees,
+    LspStore, LspStoreEvent, Project, Worktree,
+    lsp_store::log_store::{GlobalLogStore, LogStore},
+    project_settings::ProjectSettings,
+    trusted_worktrees::TrustedWorktrees,
 };
 use settings::{Settings as _, SettingsStore};
 use ui::{
@@ -146,6 +148,47 @@ impl ServerInfo {
         self.binary_status.as_ref().is_none_or(|status| {
             matches!(status.status, BinaryStatus::None | BinaryStatus::Starting)
         })
+    }
+
+    /// The color of the server's dot and the word for its state.
+    fn status(&self) -> (Color, &'static str) {
+        self.binary_status
+            .as_ref()
+            .and_then(|binary_status| match binary_status.status {
+                BinaryStatus::None => None,
+                BinaryStatus::CheckingForUpdate
+                | BinaryStatus::Downloading
+                | BinaryStatus::Starting => Some((Color::Modified, "Starting…")),
+                BinaryStatus::Stopping | BinaryStatus::Stopped => {
+                    Some((Color::Disabled, "Stopped"))
+                }
+                BinaryStatus::Failed { .. } => Some((Color::Error, "Error")),
+            })
+            .or_else(|| {
+                Some(match self.health? {
+                    ServerHealth::Ok => (Color::Success, "Running"),
+                    ServerHealth::Warning => (Color::Warning, "Warning"),
+                    ServerHealth::Error => (Color::Error, "Error"),
+                })
+            })
+            .unwrap_or((Color::Success, "Running"))
+    }
+
+    /// The message shown under the server's state.
+    fn shown_message(&self) -> Option<SharedString> {
+        self.message
+            .as_ref()
+            .or_else(|| self.binary_status.as_ref()?.message.as_ref())
+            .cloned()
+    }
+
+    /// SOLO: the message of a server shown as failed, to send to an agent.
+    fn error_message(&self) -> Option<SharedString> {
+        if self.status().0 != Color::Error {
+            return None;
+        }
+        self.shown_message()
+            .filter(|message| !message.trim().is_empty())
     }
 }
 
@@ -457,33 +500,8 @@ impl LanguageServerState {
                     )
                 });
 
-            let (status_color, status_label) = server_info
-                .binary_status
-                .as_ref()
-                .and_then(|binary_status| match binary_status.status {
-                    BinaryStatus::None => None,
-                    BinaryStatus::CheckingForUpdate
-                    | BinaryStatus::Downloading
-                    | BinaryStatus::Starting => Some((Color::Modified, "Starting…")),
-                    BinaryStatus::Stopping | BinaryStatus::Stopped => {
-                        Some((Color::Disabled, "Stopped"))
-                    }
-                    BinaryStatus::Failed { .. } => Some((Color::Error, "Error")),
-                })
-                .or_else(|| {
-                    Some(match server_info.health? {
-                        ServerHealth::Ok => (Color::Success, "Running"),
-                        ServerHealth::Warning => (Color::Warning, "Warning"),
-                        ServerHealth::Error => (Color::Error, "Error"),
-                    })
-                })
-                .unwrap_or((Color::Success, "Running"));
-
-            let message = server_info
-                .message
-                .as_ref()
-                .or_else(|| server_info.binary_status.as_ref()?.message.as_ref())
-                .cloned();
+            let (status_color, status_label) = server_info.status();
+            let message = server_info.shown_message();
 
             let ServerMetadata {
                 server_version,
@@ -497,6 +515,24 @@ impl LanguageServerState {
                 .unwrap_or_default();
 
             let server_message = message.clone();
+
+            // SOLO: a failed server's error can go to an agent, with the end
+            // of its log when it's at hand.
+            let logs = self
+                .workspace
+                .upgrade()
+                .filter(|_| !is_remote)
+                .map(|workspace| ServerLogSource {
+                    log_store: lsp_logs.clone(),
+                    project: workspace.read(cx).project().downgrade(),
+                    lsp_store: self.lsp_store.clone(),
+                });
+            let error_report = ErrorReport::for_server(
+                &server_info,
+                binary_display_path.as_ref(),
+                server_version.as_ref(),
+                logs,
+            );
 
             let submenu_server_name = server_info.name.clone();
             let submenu_server_info = server_info.clone();
@@ -526,65 +562,13 @@ impl LanguageServerState {
                     move |menu, _window, cx| {
                         let mut submenu = menu;
 
-                        if let Some(ref message) = message {
-                            let workspace_for_message = workspace.clone();
-                            let message_for_handler = message.clone();
-                            let server_name_for_message = submenu_server_name.clone();
-                            submenu = submenu.entry("View Message", None, move |window, cx| {
-                                let Some(create_buffer) = workspace_for_message
-                                    .update(cx, |workspace, cx| {
-                                        workspace.project().update(cx, |project, cx| {
-                                            project.create_buffer(None, false, cx)
-                                        })
-                                    })
-                                    .ok()
-                                else {
-                                    return;
-                                };
-
-                                let window_handle = window.window_handle();
-                                let workspace = workspace_for_message.clone();
-                                let message = message_for_handler.clone();
-                                let server_name = server_name_for_message.clone();
-                                cx.spawn(async move |cx| {
-                                    let buffer = create_buffer.await?;
-                                    buffer.update(cx, |buffer, cx| {
-                                        buffer.edit(
-                                            [(
-                                                0..0,
-                                                format!(
-                                                    "Language server {server_name}:\n\n{message}"
-                                                ),
-                                            )],
-                                            None,
-                                            cx,
-                                        );
-                                        buffer.set_capability(language::Capability::ReadOnly, cx);
-                                    });
-
-                                    workspace.update(cx, |workspace, cx| {
-                                        window_handle.update(cx, |_, window, cx| {
-                                            workspace.add_item_to_active_pane(
-                                                Box::new(cx.new(|cx| {
-                                                    let mut editor = Editor::for_buffer(
-                                                        buffer, None, window, cx,
-                                                    );
-                                                    editor.set_read_only(true);
-                                                    editor
-                                                })),
-                                                None,
-                                                true,
-                                                window,
-                                                cx,
-                                            );
-                                        })
-                                    })??;
-
-                                    anyhow::Ok(())
-                                })
-                                .detach();
-                            });
-                        }
+                        submenu = add_message_entries(
+                            submenu,
+                            &submenu_server_name,
+                            message.as_ref(),
+                            error_report.as_ref(),
+                            &workspace,
+                        );
 
                         if has_logs {
                             let lsp_logs_for_debug = lsp_logs.clone();
@@ -921,6 +905,187 @@ impl LanguageServerState {
             },
         )
     }
+}
+
+/// SOLO: what goes to an agent from a failed server's "Send to Agent".
+#[derive(Clone)]
+struct ErrorReport {
+    server_id: LanguageServerId,
+    server_name: String,
+    message: String,
+    program: Option<String>,
+    version: Option<String>,
+    /// Where the server's log is; `None` for a remote project.
+    logs: Option<ServerLogSource>,
+}
+
+#[derive(Clone)]
+struct ServerLogSource {
+    log_store: Entity<LogStore>,
+    project: WeakEntity<Project>,
+    lsp_store: WeakEntity<LspStore>,
+}
+
+/// How many of a server's last log lines go with its error. The text for the
+/// agent keeps the last 30 that are left once escape sequences and other
+/// control characters are gone, so more are sent than it keeps.
+const ERROR_REPORT_LOG_LINES: usize = 100;
+
+impl ErrorReport {
+    /// What "Send to Agent" sends for `server`, when it's shown as failed
+    /// with a message.
+    fn for_server(
+        server: &ServerInfo,
+        program: Option<&SharedString>,
+        version: Option<&SharedString>,
+        logs: Option<ServerLogSource>,
+    ) -> Option<Self> {
+        let message = server.error_message()?;
+        Some(Self {
+            server_id: server.id,
+            server_name: server.name.0.to_string(),
+            message: message.to_string(),
+            program: program.map(ToString::to_string),
+            version: version.map(ToString::to_string),
+            logs,
+        })
+    }
+
+    /// The action to send, with the server's log as it is now.
+    fn action(&self, cx: &App) -> solo_actions::agent_terminal::SendLanguageServerErrorToAgent {
+        let log_lines = self
+            .logs
+            .as_ref()
+            .map(|logs| {
+                last_log_lines(
+                    logs.log_store.read(cx),
+                    self.server_id,
+                    &logs.project,
+                    &logs.lsp_store,
+                    ERROR_REPORT_LOG_LINES,
+                )
+            })
+            .unwrap_or_default();
+        solo_actions::agent_terminal::SendLanguageServerErrorToAgent {
+            server_name: self.server_name.clone(),
+            message: self.message.clone(),
+            program: self.program.clone(),
+            version: self.version.clone(),
+            log_lines,
+        }
+    }
+}
+
+/// The last `count` non-empty lines of the log of server `server_id` of this
+/// project, oldest first.
+fn last_log_lines(
+    log_store: &LogStore,
+    server_id: LanguageServerId,
+    project: &WeakEntity<Project>,
+    lsp_store: &WeakEntity<LspStore>,
+    count: usize,
+) -> Vec<String> {
+    let Some(messages) = log_store
+        .language_servers
+        .keys()
+        .find(|key| key.server_id == server_id && key.is_for_project(project, lsp_store))
+        .and_then(|key| log_store.server_logs(key))
+    else {
+        return Vec::new();
+    };
+    let mut lines = Vec::new();
+    for message in messages.iter().rev() {
+        for line in AsRef::<str>::as_ref(message).lines().rev() {
+            if lines.len() == count {
+                lines.reverse();
+                return lines;
+            }
+            if !line.trim().is_empty() {
+                lines.push(line.to_string());
+            }
+        }
+    }
+    lines.reverse();
+    lines
+}
+
+/// The submenu's first entries: "View Message" when the server has a message,
+/// then "Send to Agent" when it failed with one.
+fn add_message_entries(
+    mut submenu: ContextMenu,
+    server_name: &LanguageServerName,
+    message: Option<&SharedString>,
+    error_report: Option<&ErrorReport>,
+    workspace: &WeakEntity<Workspace>,
+) -> ContextMenu {
+    if let Some(message) = message {
+        let workspace_for_message = workspace.clone();
+        let message_for_handler = message.clone();
+        let server_name_for_message = server_name.clone();
+        submenu = submenu.entry("View Message", None, move |window, cx| {
+            let Some(create_buffer) = workspace_for_message
+                .update(cx, |workspace, cx| {
+                    workspace
+                        .project()
+                        .update(cx, |project, cx| project.create_buffer(None, false, cx))
+                })
+                .ok()
+            else {
+                return;
+            };
+
+            let window_handle = window.window_handle();
+            let workspace = workspace_for_message.clone();
+            let message = message_for_handler.clone();
+            let server_name = server_name_for_message.clone();
+            cx.spawn(async move |cx| {
+                let buffer = create_buffer.await?;
+                buffer.update(cx, |buffer, cx| {
+                    buffer.edit(
+                        [(
+                            0..0,
+                            format!("Language server {server_name}:\n\n{message}"),
+                        )],
+                        None,
+                        cx,
+                    );
+                    buffer.set_capability(language::Capability::ReadOnly, cx);
+                });
+
+                workspace.update(cx, |workspace, cx| {
+                    window_handle.update(cx, |_, window, cx| {
+                        workspace.add_item_to_active_pane(
+                            Box::new(cx.new(|cx| {
+                                let mut editor = Editor::for_buffer(buffer, None, window, cx);
+                                editor.set_read_only(true);
+                                editor
+                            })),
+                            None,
+                            true,
+                            window,
+                            cx,
+                        );
+                    })
+                })??;
+
+                anyhow::Ok(())
+            })
+            .detach();
+        });
+    }
+
+    if let Some(error_report) = error_report {
+        let error_report = error_report.clone();
+        submenu = submenu.entry(
+            util::i18n::tr("Send to Agent", "发给 agent"),
+            None,
+            move |window, cx| {
+                window.dispatch_action(Box::new(error_report.action(cx)), cx);
+            },
+        );
+    }
+
+    submenu
 }
 
 /// SOLO: the title of the language services settings page.
@@ -2075,6 +2240,263 @@ mod tests {
             mixed_label(common),
             Some(util::i18n::tr("Mixed", "各不相同"))
         );
+    }
+
+    fn server_info(
+        binary_status: Option<BinaryStatus>,
+        health: Option<ServerHealth>,
+        message: Option<&str>,
+    ) -> ServerInfo {
+        let message = message.map(|message| SharedString::from(message.to_string()));
+        ServerInfo {
+            name: server_name("gdscript"),
+            id: server_id(7),
+            health,
+            binary_status: binary_status.map(|status| LanguageServerBinaryStatus {
+                status,
+                message: message.clone(),
+            }),
+            message,
+        }
+    }
+
+    const NCAT_ERROR: &str = "from extension \"GDScript\" version 0.9.0: nc or ncat must be installed and available on your PATH";
+
+    fn failed() -> Option<BinaryStatus> {
+        Some(BinaryStatus::Failed {
+            error: NCAT_ERROR.to_string(),
+        })
+    }
+
+    /// Only a server shown as failed, with a message, can be sent to an agent.
+    #[test]
+    fn only_failed_servers_with_a_message_have_an_error_to_send() {
+        let error = Some(NCAT_ERROR);
+        assert_eq!(
+            server_info(failed(), None, error)
+                .error_message()
+                .as_deref(),
+            error
+        );
+        assert_eq!(
+            server_info(None, Some(ServerHealth::Error), error)
+                .error_message()
+                .as_deref(),
+            error
+        );
+        // The binary's failure is what's shown, whatever the health says.
+        assert_eq!(
+            server_info(failed(), Some(ServerHealth::Ok), error)
+                .error_message()
+                .as_deref(),
+            error
+        );
+
+        for (binary_status, health) in [
+            (None, Some(ServerHealth::Ok)),
+            (None, Some(ServerHealth::Warning)),
+            (None, None),
+            (Some(BinaryStatus::None), Some(ServerHealth::Ok)),
+            (Some(BinaryStatus::Starting), None),
+            (Some(BinaryStatus::CheckingForUpdate), None),
+            (Some(BinaryStatus::Downloading), None),
+            (Some(BinaryStatus::Stopping), None),
+            (Some(BinaryStatus::Stopped), None),
+            // Starting again after a failure.
+            (Some(BinaryStatus::Starting), Some(ServerHealth::Error)),
+        ] {
+            let server = server_info(binary_status.clone(), health, error);
+            assert_eq!(
+                server.error_message(),
+                None,
+                "{binary_status:?} {health:?}"
+            );
+            assert_ne!(server.status().0, Color::Error);
+        }
+
+        // An error without a message.
+        assert_eq!(server_info(failed(), None, None).error_message(), None);
+        assert_eq!(
+            server_info(None, Some(ServerHealth::Error), Some("  \n"))
+                .error_message(),
+            None
+        );
+    }
+
+    fn init_test(cx: &mut gpui::TestAppContext) {
+        cx.update(|cx| {
+            let settings_store = SettingsStore::test(cx);
+            cx.set_global(settings_store);
+            theme_settings::init(theme::LoadThemes::JustBase, cx);
+            release_channel::init(semver::Version::new(0, 0, 0), cx);
+        });
+    }
+
+    fn submenu_labels(
+        server: &ServerInfo,
+        report: Option<&ErrorReport>,
+        cx: &mut gpui::VisualTestContext,
+    ) -> (Entity<ContextMenu>, Vec<SharedString>) {
+        let message = server.shown_message();
+        let name = server.name.clone();
+        let menu = cx.update(|window, cx| {
+            ContextMenu::build(window, cx, |menu, _, _| {
+                add_message_entries(
+                    menu,
+                    &name,
+                    message.as_ref(),
+                    report,
+                    &WeakEntity::new_invalid(),
+                )
+            })
+        });
+        let labels = menu.read_with(cx, |menu, _| menu.entry_labels());
+        (menu, labels)
+    }
+
+    /// "Send to Agent" comes right after "View Message" for a failed server,
+    /// and sends its error, program, version and the end of its log.
+    #[gpui::test]
+    async fn send_to_agent_follows_view_message_for_a_failed_server(
+        cx: &mut gpui::TestAppContext,
+    ) {
+        use project::lsp_store::log_store::{LanguageServerKind, LanguageServerLogKey};
+        use solo_actions::agent_terminal::SendLanguageServerErrorToAgent;
+        use std::{cell::RefCell, rc::Rc};
+
+        init_test(cx);
+        let fs = project::FakeFs::new(cx.background_executor.clone());
+        fs.insert_tree(
+            util::path!("/game"),
+            serde_json::json!({ "main.gd": "" }),
+        )
+        .await;
+        let project = project::Project::test(fs, [util::path!("/game").as_ref()], cx).await;
+        let lsp_store = project.read_with(cx, |project, _| project.lsp_store().downgrade());
+        let log_store = cx.new(|cx| LogStore::new(false, cx));
+        log_store.update(cx, |store, cx| {
+            let key = LanguageServerLogKey::new(
+                LanguageServerKind::Local {
+                    project: project.downgrade(),
+                },
+                server_id(7),
+            );
+            store.add_language_server(
+                key.kind.clone(),
+                key.server_id,
+                Some(server_name("gdscript")),
+                None,
+                None,
+                cx,
+            );
+            for n in 1..=104 {
+                store.add_language_server_log(
+                    &key,
+                    lsp::MessageType::LOG,
+                    &format!("line {n}"),
+                    cx,
+                );
+            }
+            store.add_language_server_log(&key, lsp::MessageType::ERROR, "line 105\nline 106", cx);
+        });
+
+        let sent = Rc::new(RefCell::new(Vec::<SendLanguageServerErrorToAgent>::new()));
+        cx.update({
+            let sent = sent.clone();
+            move |cx| {
+                cx.on_action(move |action: &SendLanguageServerErrorToAgent, _| {
+                    sent.borrow_mut().push(action.clone())
+                });
+            }
+        });
+        let cx = cx.add_empty_window();
+        let view_message = SharedString::from("View Message");
+        let send = SharedString::from(util::i18n::tr("Send to Agent", "发给 agent"));
+
+        let logs = ServerLogSource {
+            log_store,
+            project: project.downgrade(),
+            lsp_store,
+        };
+        let program = SharedString::from("C:\\tools\\gdscript-lsp.exe");
+        let version = SharedString::from("0.9.0");
+        let server = server_info(failed(), None, Some(NCAT_ERROR));
+        let report = ErrorReport::for_server(
+            &server,
+            Some(&program),
+            Some(&version),
+            Some(logs.clone()),
+        );
+        assert!(report.is_some());
+        let (menu, labels) = submenu_labels(&server, report.as_ref(), cx);
+        assert_eq!(labels, vec![view_message.clone(), send.clone()]);
+
+        // Choosing it sends the error with the end of the log.
+        cx.update(|window, cx| {
+            menu.update(cx, |menu, cx| {
+                menu.select_first(&menu::SelectFirst, window, cx);
+                menu.select_next(&menu::SelectNext, window, cx);
+                menu.confirm(&menu::Confirm, window, cx);
+            })
+        });
+        cx.run_until_parked();
+        let expected_lines = (7..=106).map(|n| format!("line {n}")).collect::<Vec<_>>();
+        assert_eq!(
+            sent.borrow().as_slice(),
+            &[SendLanguageServerErrorToAgent {
+                server_name: "gdscript".into(),
+                message: NCAT_ERROR.into(),
+                program: Some("C:\\tools\\gdscript-lsp.exe".into()),
+                version: Some("0.9.0".into()),
+                log_lines: expected_lines,
+            }]
+        );
+
+        // A remote project's log isn't at hand: the error goes alone.
+        sent.borrow_mut().clear();
+        let remote_report = ErrorReport::for_server(&server, None, None, None);
+        let (menu, _) = submenu_labels(&server, remote_report.as_ref(), cx);
+        cx.update(|window, cx| {
+            menu.update(cx, |menu, cx| {
+                menu.select_first(&menu::SelectFirst, window, cx);
+                menu.select_next(&menu::SelectNext, window, cx);
+                menu.confirm(&menu::Confirm, window, cx);
+            })
+        });
+        cx.run_until_parked();
+        assert_eq!(
+            sent.borrow().as_slice(),
+            &[SendLanguageServerErrorToAgent {
+                server_name: "gdscript".into(),
+                message: NCAT_ERROR.into(),
+                program: None,
+                version: None,
+                log_lines: Vec::new(),
+            }]
+        );
+
+        // A server whose health is an error has it too.
+        let unhealthy = server_info(None, Some(ServerHealth::Error), Some("crashed"));
+        let report = ErrorReport::for_server(&unhealthy, None, None, Some(logs.clone()));
+        let (_, labels) = submenu_labels(&unhealthy, report.as_ref(), cx);
+        assert_eq!(labels, vec![view_message.clone(), send]);
+
+        // Other states keep "View Message" alone; no message, no entries.
+        for server in [
+            server_info(None, Some(ServerHealth::Ok), Some("indexing")),
+            server_info(None, Some(ServerHealth::Warning), Some("slow")),
+            server_info(Some(BinaryStatus::Starting), None, Some("starting")),
+            server_info(Some(BinaryStatus::Stopped), None, Some("stopped")),
+        ] {
+            let report = ErrorReport::for_server(&server, None, None, Some(logs.clone()));
+            let (_, labels) = submenu_labels(&server, report.as_ref(), cx);
+            assert_eq!(labels, vec![view_message.clone()], "{server:?}");
+        }
+        let silent = server_info(failed(), None, None);
+        let report = ErrorReport::for_server(&silent, None, None, Some(logs));
+        let (_, labels) = submenu_labels(&silent, report.as_ref(), cx);
+        assert!(labels.is_empty(), "{labels:?}");
+        assert!(sent.borrow().len() == 1);
     }
 
     #[test]
