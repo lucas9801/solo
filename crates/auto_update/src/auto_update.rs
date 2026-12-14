@@ -16,6 +16,7 @@ use smol::{
     fs,
     io::{AsyncReadExt, AsyncWriteExt},
 };
+pub use solo_actions::auto_update::Check;
 use std::mem;
 use std::{
     env::{
@@ -104,8 +105,6 @@ fn linux_rsync_install_hint() -> &'static str {
 actions!(
     auto_update,
     [
-        /// Checks for available updates.
-        Check,
         /// Dismisses the update error message.
         DismissMessage,
         /// Opens the release notes for the current version in a browser.

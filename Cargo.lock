@@ -1385,6 +1385,7 @@ dependencies = [
  "settings",
  "sha2",
  "smol",
+ "solo_actions",
  "tempfile",
  "util",
  "which",
@@ -15145,6 +15146,7 @@ dependencies = [
  "path",
  "pollster 0.4.0",
  "sqlformat",
+ "thiserror 2.0.17",
  "thread_local",
  "uuid",
 ]
