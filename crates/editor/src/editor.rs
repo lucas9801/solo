@@ -930,6 +930,16 @@ struct GutterHoverButton {
     is_active: bool,
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+enum LspDataKind {
+    PullDiagnostics,
+    DocumentColors,
+    DocumentLinks,
+    FoldingRanges,
+    CodeLens,
+    DocumentSymbols,
+}
+
 enum CodeActionsForSelection {
     None,
     Fetching(Shared<Task<Option<ActionFetchReady>>>),
@@ -1173,7 +1183,8 @@ pub struct Editor {
     /// Counter for generating unique comment IDs.
     next_review_comment_id: usize,
     hovered_diff_hunk_row: Option<DisplayRow>,
-    pull_diagnostics_task: Task<()>,
+    lsp_data_tasks: HashMap<BufferId, HashMap<LspDataKind, Shared<Task<()>>>>,
+    offscreen_lsp_data_tasks: HashMap<LspDataKind, (BufferId, Task<()>)>,
     in_project_search: bool,
     previous_search_ranges: Option<Arc<[Range<Anchor>]>>,
     breadcrumb_header: Option<String>,
@@ -1199,10 +1210,7 @@ pub struct Editor {
     colors: Option<LspColorData>,
     code_lens: Option<CodeLensState>,
     post_scroll_update: Task<()>,
-    refresh_colors_task: Task<()>,
-    refresh_code_lens_task: Task<()>,
     use_document_folding_ranges: bool,
-    refresh_folding_ranges_task: Task<()>,
     inlay_hints: Option<LspInlayHintData>,
     folding_newlines: Task<()>,
     select_next_options: Option<SelectSearchOptions>,
@@ -1215,7 +1223,6 @@ pub struct Editor {
     bracket_fetched_tree_sitter_chunks: HashMap<Range<text::Anchor>, HashSet<Range<BufferRow>>>,
     semantic_token_state: SemanticTokenState,
     pub(crate) refresh_matching_bracket_highlights_task: Task<()>,
-    refresh_document_symbols_task: Shared<Task<()>>,
     lsp_document_links: LspDocumentLinks,
     lsp_document_symbols: HashMap<BufferId, Vec<OutlineItem<text::Anchor>>>,
     refresh_outline_symbols_at_cursor_at_cursor_task: Task<()>,
@@ -2561,13 +2568,11 @@ impl Editor {
                 })
                 .unwrap_or_default(),
             runnables: RunnableData::new(),
-            pull_diagnostics_task: Task::ready(()),
+            lsp_data_tasks: HashMap::default(),
+            offscreen_lsp_data_tasks: HashMap::default(),
             colors: None,
             code_lens: None,
-            refresh_colors_task: Task::ready(()),
-            refresh_code_lens_task: Task::ready(()),
             use_document_folding_ranges: false,
-            refresh_folding_ranges_task: Task::ready(()),
             inlay_hints: None,
             next_color_inlay_id: 0,
             post_scroll_update: Task::ready(()),
@@ -2604,7 +2609,6 @@ impl Editor {
             bracket_fetched_tree_sitter_chunks: HashMap::default(),
             number_deleted_lines: false,
             refresh_matching_bracket_highlights_task: Task::ready(()),
-            refresh_document_symbols_task: Task::ready(()).shared(),
             lsp_document_links: LspDocumentLinks::new(cx),
             lsp_document_symbols: HashMap::default(),
             refresh_outline_symbols_at_cursor_at_cursor_task: Task::ready(()),
@@ -2660,9 +2664,8 @@ impl Editor {
                                 new_anchor.offset,
                             );
                         });
-
-                        editor.update_data_on_scroll(true, window, cx);
                     }
+                    editor.update_data_on_scroll(true, window, cx);
                     editor.refresh_sticky_headers(&editor.snapshot(window, cx), cx);
                 }
                 EditorEvent::Edited { .. } => {
@@ -4263,13 +4266,11 @@ impl Editor {
     }
 
     fn active_run_indicators(
-        &mut self,
+        &self,
         range: Range<DisplayRow>,
-        window: &mut Window,
-        cx: &mut Context<Self>,
+        snapshot: &EditorSnapshot,
+        cx: &App,
     ) -> HashSet<DisplayRow> {
-        let snapshot = self.snapshot(window, cx);
-
         let offset_range_start =
             snapshot.display_point_to_point(DisplayPoint::new(range.start, 0), Bias::Left);
 
@@ -4402,16 +4403,14 @@ impl Editor {
     fn active_breakpoints(
         &self,
         range: Range<DisplayRow>,
-        window: &mut Window,
-        cx: &mut Context<Self>,
+        snapshot: &EditorSnapshot,
+        cx: &App,
     ) -> HashMap<DisplayRow, (Anchor, Breakpoint, Option<BreakpointSessionState>)> {
         let mut breakpoint_display_points = HashMap::default();
 
         let Some(breakpoint_store) = self.breakpoint_store.clone() else {
             return breakpoint_display_points;
         };
-
-        let snapshot = self.snapshot(window, cx);
 
         let multi_buffer_snapshot = snapshot.buffer_snapshot();
 
@@ -5131,8 +5130,8 @@ impl Editor {
 
             // Check whether the just-entered snippet ends with an auto-closable bracket.
             if self.autoclose_regions.is_empty() {
-                let snapshot = self.buffer.read(cx).snapshot(cx);
-                for selection in &mut self.selections.all::<Point>(&self.display_snapshot(cx)) {
+                let snapshot = self.display_snapshot(cx);
+                for selection in &mut self.selections.all::<Point>(&snapshot) {
                     let selection_head = selection.head();
                     let Some(scope) = snapshot.language_scope_at(selection_head) else {
                         continue;
@@ -5151,6 +5150,7 @@ impl Editor {
                         .max();
                     if let Some(max_lookup_length) = max_lookup_length {
                         let next_text = snapshot
+                            .buffer
                             .chars_at(selection_head)
                             .take(max_lookup_length)
                             .collect::<String>();
@@ -5408,9 +5408,10 @@ impl Editor {
         if self.read_only(cx) {
             return;
         }
-        let mut selections = self.selections.all_adjusted(&self.display_snapshot(cx));
+        let snapshot = self.display_snapshot(cx);
+        let mut selections = self.selections.all_adjusted(&snapshot);
         let buffer = self.buffer.read(cx);
-        let snapshot = buffer.snapshot(cx);
+        let snapshot = &snapshot.buffer;
         let rows_iter = selections.iter().map(|s| s.head().row);
         let suggested_indents = snapshot.suggested_indents(rows_iter, cx);
 
@@ -5549,12 +5550,13 @@ impl Editor {
             return;
         }
 
-        let mut selections = self.selections.all::<Point>(&self.display_snapshot(cx));
+        let snapshot = self.display_snapshot(cx);
+        let mut selections = self.selections.all::<Point>(&snapshot);
         let mut prev_edited_row = 0;
         let mut row_delta = 0;
         let mut edits = Vec::new();
         let buffer = self.buffer.read(cx);
-        let snapshot = buffer.snapshot(cx);
+        let snapshot = &snapshot.buffer;
         for selection in &mut selections {
             if selection.start.row != prev_edited_row {
                 row_delta = 0;
@@ -5845,8 +5847,9 @@ impl Editor {
         if self.read_only(cx) {
             return;
         }
+        let snapshot = self.display_snapshot(cx);
         let mut row_ranges = Vec::<Range<MultiBufferRow>>::new();
-        for selection in self.selections.all::<Point>(&self.display_snapshot(cx)) {
+        for selection in self.selections.all::<Point>(&snapshot) {
             let start = MultiBufferRow(selection.start.row);
             // Treat single line selections as if they include the next line. Otherwise this action
             // would do nothing for single line selections individual cursors.
@@ -5874,17 +5877,17 @@ impl Editor {
             row_ranges.push(start..end);
         }
 
-        let snapshot = self.buffer.read(cx).snapshot(cx);
         let mut cursor_positions = Vec::new();
         for row_range in &row_ranges {
-            let anchor = snapshot.anchor_before(Point::new(
+            let anchor = snapshot.buffer.anchor_before(Point::new(
                 row_range.end.previous_row().0,
-                snapshot.line_len(row_range.end.previous_row()),
+                snapshot.buffer.line_len(row_range.end.previous_row()),
             ));
             cursor_positions.push(anchor..anchor);
         }
 
         self.transact(window, cx, |this, window, cx| {
+            let snapshot = this.buffer.read(cx).snapshot(cx);
             for row_range in row_ranges.into_iter().rev() {
                 for row in row_range.iter_rows().rev() {
                     let end_of_line = Point::new(row.0, snapshot.line_len(row));
@@ -6059,17 +6062,13 @@ impl Editor {
             return;
         }
 
-        let snapshot = self.buffer.read(cx).snapshot(cx);
-
         let mut edits = Vec::new();
         let mut boundaries = Vec::new();
 
-        for selection in self
-            .selections
-            .all_adjusted(&self.display_snapshot(cx))
-            .iter()
-        {
+        let snapshot = self.display_snapshot(cx);
+        for selection in self.selections.all_adjusted(&snapshot).iter() {
             let Some(wrap_config) = snapshot
+                .buffer
                 .language_at(selection.start)
                 .and_then(|lang| lang.config().wrap_characters.clone())
             else {
@@ -7445,10 +7444,12 @@ impl Editor {
         if self.read_only(cx) {
             return;
         }
-        let buffer = self.buffer.read(cx).snapshot(cx);
+
+        let snapshot = self.display_snapshot(cx);
+        let buffer = &snapshot.buffer;
 
         let mut selections = Vec::new();
-        for selection in self.selections.all_adjusted(&self.display_snapshot(cx)) {
+        for selection in self.selections.all_adjusted(&snapshot) {
             let (start, end) = if selection.is_empty() {
                 let (word_range, _) = buffer.surrounding_word(selection.start, None);
                 (word_range.start, word_range.end)
@@ -9161,8 +9162,9 @@ impl Editor {
         _: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        let selection = self.selections.newest::<Point>(&self.display_snapshot(cx));
-        let multi_buffer_snapshot = self.buffer.read(cx).snapshot(cx);
+        let snapshot = self.display_snapshot(cx);
+        let selection = self.selections.newest::<Point>(&snapshot);
+        let multi_buffer_snapshot = &snapshot.buffer;
 
         if let Some(file_location) = maybe!({
             let (buffer, range) = multi_buffer_snapshot
@@ -10159,6 +10161,7 @@ impl Editor {
                 }
                 self.refresh_document_highlights(cx);
                 let buffer_id = buffer.read(cx).remote_id();
+                self.remove_invalid_lsp_data(&[buffer_id], false, cx);
                 if self.buffer.read(cx).diff_for(buffer_id).is_none()
                     && let Some(project) = self.project.clone()
                 {
@@ -10182,6 +10185,7 @@ impl Editor {
                 });
             }
             multi_buffer::Event::BuffersRemoved { removed_buffer_ids } => {
+                self.remove_invalid_lsp_data(removed_buffer_ids, true, cx);
                 if let Some(inlay_hints) = &mut self.inlay_hints {
                     inlay_hints.remove_inlay_chunk_data(removed_buffer_ids);
                 }
@@ -10471,7 +10475,7 @@ impl Editor {
                     self.refresh_document_links(None, cx);
                 } else {
                     self.lsp_document_links.per_buffer.clear();
-                    self.lsp_document_links.refresh_task = Task::ready(());
+                    self.clear_lsp_data_tasks(LspDataKind::DocumentLinks);
                 }
             }
 
@@ -10590,11 +10594,10 @@ impl Editor {
                 }
             }
             None => {
-                let selections = self
-                    .selections
-                    .all::<MultiBufferOffset>(&self.display_snapshot(cx));
+                let snapshot = self.display_snapshot(cx);
+                let selections = self.selections.all::<MultiBufferOffset>(&snapshot);
                 let multi_buffer = self.buffer.read(cx);
-                let multi_buffer_snapshot = multi_buffer.snapshot(cx);
+                let multi_buffer_snapshot = &snapshot.buffer;
                 for selection in selections {
                     for (snapshot, range, anchor) in multi_buffer_snapshot
                         .range_to_buffer_ranges_with_deleted_hunks(selection.range())
@@ -10786,16 +10789,14 @@ impl Editor {
         range: Range<MultiBufferOffsetUtf16>,
         cx: &mut App,
     ) -> Vec<Range<MultiBufferOffsetUtf16>> {
-        let selections = self
-            .selections
-            .all::<MultiBufferOffsetUtf16>(&self.display_snapshot(cx));
+        let snapshot = self.display_snapshot(cx);
+        let selections = self.selections.all::<MultiBufferOffsetUtf16>(&snapshot);
         let newest_selection = selections
             .iter()
             .max_by_key(|selection| selection.id)
             .unwrap();
         let start_delta = range.start.0.0 as isize - newest_selection.start.0.0 as isize;
         let end_delta = range.end.0.0 as isize - newest_selection.end.0.0 as isize;
-        let snapshot = self.buffer.read(cx).read(cx);
         selections
             .into_iter()
             .map(|mut selection| {
@@ -10886,9 +10887,10 @@ impl Editor {
             highlight: Option<&'a str>,
         }
 
-        let snapshot = self.buffer.read(cx).snapshot(cx);
-        let mut selection = self.selections.newest::<Point>(&self.display_snapshot(cx));
-        let max_point = snapshot.max_point();
+        let snapshot = self.display_snapshot(cx);
+        let buffer_snapshot = &snapshot.buffer;
+        let mut selection = self.selections.newest::<Point>(&snapshot);
+        let max_point = buffer_snapshot.max_point();
 
         let range = if self.selections.line_mode() {
             selection.start = Point::new(selection.start.row, 0);
@@ -10901,7 +10903,7 @@ impl Editor {
             selection.range()
         };
 
-        let chunks = snapshot.chunks(
+        let chunks = buffer_snapshot.chunks(
             range,
             LanguageAwareStyling {
                 tree_sitter: true,
@@ -11426,6 +11428,110 @@ impl Editor {
         self.refresh_folding_ranges(for_buffer, window, cx);
         self.refresh_code_lenses(for_buffer, window, cx);
         self.refresh_document_symbols(for_buffer, cx);
+    }
+
+    fn lsp_data_buffers(
+        &self,
+        for_buffer: Option<BufferId>,
+        cx: &mut Context<Self>,
+    ) -> Vec<Entity<Buffer>> {
+        self.visible_buffers(cx)
+            .into_iter()
+            .filter(|buffer| self.is_lsp_relevant(buffer.read(cx).file(), cx))
+            .chain(for_buffer.and_then(|buffer_id| self.buffer.read(cx).buffer(buffer_id)))
+            .filter(|buffer| {
+                let buffer_id = buffer.read(cx).remote_id();
+                for_buffer.is_none_or(|for_buffer| for_buffer == buffer_id)
+                    && self.registered_buffers.contains_key(&buffer_id)
+            })
+            .unique_by(|buffer| buffer.read(cx).remote_id())
+            .collect()
+    }
+
+    fn is_buffer_visible(&self, buffer_id: BufferId, cx: &mut Context<Self>) -> bool {
+        self.buffer.read(cx).is_singleton()
+            || self
+                .visible_buffers(cx)
+                .iter()
+                .any(|buffer| buffer.read(cx).remote_id() == buffer_id)
+    }
+
+    fn spawn_lsp_data_tasks(
+        &mut self,
+        kind: LspDataKind,
+        for_buffer: Option<BufferId>,
+        buffers: Vec<Entity<Buffer>>,
+        cx: &mut Context<Self>,
+        spawn: impl Fn(Entity<Buffer>, &mut Context<Self>) -> Task<()>,
+    ) {
+        let Some(buffer_id) = for_buffer else {
+            self.clear_lsp_data_tasks(kind);
+            for buffer in buffers {
+                let buffer_id = buffer.read(cx).remote_id();
+                let task = spawn(buffer, cx).shared();
+                self.insert_lsp_data_task(kind, buffer_id, task);
+            }
+            return;
+        };
+
+        if let Some(tasks) = self.lsp_data_tasks.get_mut(&buffer_id) {
+            tasks.remove(&kind);
+        }
+        if self
+            .offscreen_lsp_data_tasks
+            .get(&kind)
+            .is_some_and(|(task_buffer_id, _)| *task_buffer_id == buffer_id)
+        {
+            self.offscreen_lsp_data_tasks.remove(&kind);
+        }
+        let is_visible = self.is_buffer_visible(buffer_id, cx);
+        for buffer in buffers {
+            let task = spawn(buffer, cx);
+            if is_visible {
+                self.insert_lsp_data_task(kind, buffer_id, task.shared());
+            } else {
+                self.offscreen_lsp_data_tasks
+                    .insert(kind, (buffer_id, task));
+            }
+        }
+    }
+
+    fn insert_lsp_data_task(
+        &mut self,
+        kind: LspDataKind,
+        buffer_id: BufferId,
+        task: Shared<Task<()>>,
+    ) {
+        self.lsp_data_tasks
+            .entry(buffer_id)
+            .or_default()
+            .insert(kind, task);
+    }
+
+    fn clear_lsp_data_tasks(&mut self, kind: LspDataKind) {
+        for tasks in self.lsp_data_tasks.values_mut() {
+            tasks.remove(&kind);
+        }
+        self.offscreen_lsp_data_tasks.remove(&kind);
+    }
+
+    fn remove_invalid_lsp_data(
+        &mut self,
+        buffer_ids: &[BufferId],
+        buffers_removed: bool,
+        cx: &mut Context<Self>,
+    ) {
+        let snapshot = self.buffer.read(cx).snapshot(cx);
+        for buffer_id in buffer_ids {
+            if snapshot.buffer_for_id(*buffer_id).is_none() {
+                self.lsp_data_tasks.remove(buffer_id);
+                self.offscreen_lsp_data_tasks
+                    .retain(|_, (task_buffer_id, _)| task_buffer_id != buffer_id);
+            }
+        }
+        self.remove_invalid_code_lenses(buffer_ids, buffers_removed, &snapshot, cx);
+        self.remove_invalid_inline_diagnostics(buffer_ids, buffers_removed, &snapshot, cx);
+        self.remove_invalid_document_colors(buffer_ids, buffers_removed, &snapshot, cx);
     }
 
     fn is_eligible_for_language_detection(buffer: &Buffer) -> bool {

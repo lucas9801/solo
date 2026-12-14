@@ -2644,7 +2644,6 @@ impl Snapshot {
             PathEntry {
                 id: entry.id,
                 path: entry.path.clone(),
-                is_ignored: entry.is_ignored,
                 scan_id: 0,
             },
             (),
@@ -2734,7 +2733,6 @@ impl Snapshot {
             entries_by_id_edits.push(Edit::Insert(PathEntry {
                 id: entry.id,
                 path: entry.path.clone(),
-                is_ignored: entry.is_ignored,
                 scan_id: 0,
             }));
             entries_by_path_edits.push(Edit::Insert(entry));
@@ -3068,7 +3066,6 @@ impl LocalSnapshot {
             PathEntry {
                 id: entry.id,
                 path: entry.path.clone(),
-                is_ignored: entry.is_ignored,
                 scan_id,
             },
             (),
@@ -3408,7 +3405,6 @@ impl BackgroundScannerState {
             entries_by_id_edits.push(Edit::Insert(PathEntry {
                 id: entry.id,
                 path: entry.path.clone(),
-                is_ignored: entry.is_ignored,
                 scan_id: self.snapshot.scan_id,
             }));
             entries_by_path_edits.push(Edit::Insert(entry));
@@ -3734,13 +3730,19 @@ async fn is_dot_git(path: &Path, fs: &dyn Fs) -> bool {
 
     // If we're in a bare repository, we are not inside a `.git` folder. In a
     // bare repository, the root folder contains what would normally be in the
-    // `.git` folder.
-    let head_metadata = fs.metadata(&path.join("HEAD")).await;
-    if !matches!(head_metadata, Ok(Some(_))) {
-        return false;
-    }
-    let config_metadata = fs.metadata(&path.join("config")).await;
-    matches!(config_metadata, Ok(Some(_)))
+    // `.git` folder, so `HEAD` and `config` must be files: source directories
+    // can contain entries with those names (`head` matches `HEAD` on
+    // case-insensitive filesystems).
+    //
+    // `HEAD` may be a symlink (`core.preferSymlinkRefs`) that dangles once its
+    // ref only lives in `packed-refs`; Git resolves it by name, so a broken
+    // link still counts.
+    fs.is_file(&path.join("config")).await && is_file_or_symlink(&path.join("HEAD"), fs).await
+}
+
+/// Whether the path is a file or a symlink, without resolving the link.
+async fn is_file_or_symlink(path: &Path, fs: &dyn Fs) -> bool {
+    fs.is_file(path).await || fs.read_link(path).await.is_ok()
 }
 
 async fn build_gitignore(abs_path: &Path, fs: &dyn Fs) -> Result<Gitignore> {
@@ -4300,7 +4302,6 @@ impl sum_tree::ContextLessSummary for EntrySummary {
 struct PathEntry {
     id: ProjectEntryId,
     path: Arc<RelPath>,
-    is_ignored: bool,
     scan_id: usize,
 }
 
@@ -6158,7 +6159,6 @@ impl BackgroundScanner {
             let mut path_entry = path_entry.clone();
             let mut entry = entry.clone();
             path_entry.scan_id = state.snapshot.scan_id;
-            path_entry.is_ignored = is_ignored;
             entry.is_ignored = is_ignored;
             if let Err(index) = state.changed_paths.binary_search(&path) {
                 state.changed_paths.insert(index, path);
@@ -7435,7 +7435,7 @@ mod tests {
     use super::{
         BackgroundScanner, BackgroundScannerPhase, BackgroundScannerState, IgnoreStack,
         NullWatcher, RemovedEntries, STREAM_BLOCK_BYTES, ScanRequest, UpdateIgnoreStatusJob,
-        Worktree, stream_utf8_into_rope,
+        Worktree, is_dot_git, stream_utf8_into_rope,
     };
     use collections::{HashMap, HashSet};
     use fs::{FakeFs, Fs, RemoveOptions, RenameOptions};
@@ -7701,16 +7701,70 @@ mod tests {
             assert!(ignore_jobs.is_empty());
 
             state.snapshot.check_invariants(false);
-            for entry in &expected_entries {
-                let path_entry = state.snapshot.entries_by_id.get(&entry.id, ()).unwrap();
-
-                assert_eq!(path_entry.is_ignored, entry.is_ignored);
-            }
             assert_eq!(
                 state.changed_paths,
                 vec![rel_path("directory/child.txt").into_arc()]
             );
         }
+    }
+
+    #[gpui::test]
+    async fn test_is_dot_git(cx: &mut TestAppContext) {
+        let fs = FakeFs::new(cx.background_executor.clone());
+        fs.insert_tree(
+            path!("/root"),
+            json!({
+                "bare": {
+                    "HEAD": "ref: refs/heads/main\n",
+                    "config": "[core]\n\trepositoryformatversion = 0\n",
+                },
+                "head_dir": {
+                    "HEAD": {},
+                    "config": "[core]\n",
+                },
+                "config_dir": {
+                    "HEAD": "ref: refs/heads/main\n",
+                    "config": {},
+                },
+                "dangling_head": {
+                    "config": "[core]\n",
+                },
+                "dangling_config": {
+                    "HEAD": "ref: refs/heads/main\n",
+                },
+                "source": {
+                    "head": {},
+                    "config": "[core]\n",
+                },
+            }),
+        )
+        .await;
+        fs.create_symlink(
+            Path::new(path!("/root/dangling_head/HEAD")),
+            "refs/heads/main".into(),
+        )
+        .await
+        .unwrap();
+        fs.create_symlink(
+            Path::new(path!("/root/dangling_config/config")),
+            "missing".into(),
+        )
+        .await
+        .unwrap();
+
+        assert!(is_dot_git(Path::new(path!("/root/bare")), fs.as_ref()).await);
+        assert!(!is_dot_git(Path::new(path!("/root/head_dir")), fs.as_ref()).await);
+        assert!(!is_dot_git(Path::new(path!("/root/config_dir")), fs.as_ref()).await);
+        // With `core.preferSymlinkRefs`, `HEAD` can point at a ref that only
+        // exists in `packed-refs`, so a dangling link still counts.
+        assert!(is_dot_git(Path::new(path!("/root/dangling_head")), fs.as_ref()).await);
+        // `config` has to resolve to a real file.
+        assert!(!is_dot_git(Path::new(path!("/root/dangling_config")), fs.as_ref()).await);
+
+        // A `head` directory must not be mistaken for `HEAD` on case-insensitive filesystems.
+        fs.set_case_sensitive(false);
+        assert!(!is_dot_git(Path::new(path!("/root/source")), fs.as_ref()).await);
+        assert!(!is_dot_git(Path::new(path!("/root/source/head")), fs.as_ref()).await);
     }
 
     #[gpui::test]

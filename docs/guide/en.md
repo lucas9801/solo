@@ -398,6 +398,11 @@ an agent waiting in the background; its menu lists the terminals.
 - In a terminal, select a command block (`ctrl-up/down` or click its gutter)
   and press `alt-enter` to send the command and its output to an agent in
   another terminal.
+- Drag files from the file tree or from the git panel's list of changes
+  onto a terminal to type their full paths at the prompt (several marked
+  files go together). Dropping one on an editor pane opens the file you
+  dragged. Careful: dropping a git panel file on a folder in the file tree
+  moves the file into that folder.
 - When a command fails, **Send to Agent** next to its exit code (also in the
   context menu) pastes what failed into the agent working in the same
   directory: compiler errors with their locations and failed tests with their

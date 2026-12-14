@@ -150,6 +150,7 @@ PR 出现失败的检查、新的评论或者可以合并时，各发一次桌�
 ### 把东西发给 agent
 - 编辑器里按 `ctrl-alt-k` 发送选中内容或光标位置；`ctrl-alt-shift-k` 可以先选目标终端；`ctrl-alt-shift-m` 发送当前文件的诊断信息。
 - 终端里选中一个命令块（`ctrl-up/down` 或点左侧边栏），按 `alt-enter` 把命令和输出发给另一个终端里的 agent。
+- 从文件树或 Git 面板的改动列表把文件拖到终端上，就在提示符处填入它们的完整路径（选中了多个文件时一起拖）；拖到编辑区窗格上则打开你拖的那个文件。注意：把 Git 面板里的文件拖到文件树的文件夹上，会把文件移动到那个文件夹里。
 - 命令失败时，退出码旁边（以及右键菜单里）有 **发给 agent**：只挑出失败的部分，比如编译错误和位置、失败的测试和断言（支持 cargo、tsc、gcc/clang、MSVC、pytest、go、jest），其他情况取输出的最后一段，粘贴给在同一目录里工作的 agent。
 - 在 Markdown 预览里选中文字，右键选 **批注…**。批注列在文档下方；点 **发给 agent**，所有批注连同行号和原文一起粘贴给最近改过这份文档的 agent（没有的话给最近用过的）。你读过之后文档又被改了，上方会提示新增和删除了多少行；**显示改动** 会标出改过的段落，**标为已读** 表示看完了。
 - agent 可以用 `solo-cli agent` 驱动其他终端（列出终端、发消息、等它完成、读它的回答、新开任务），见 [agent-cli.md](../agent-cli.md)。设置项 `agent_control` 控制它能做到什么程度。在 Solo 的终端里可以直接打 `solo-cli`（它所在的目录加在终端 `PATH` 的最后；微软商店装的 Solo Code 加在最前面），别处不行。在 Solo 终端里启动的 Claude Code 和 Codex 会被告知它的用途：通过 Solo 的 IDE 工具告诉它们，Codex 还会通过 developer instructions 告诉（你的 Codex 配置、或终端启动目录所在项目的 `.codex/config.toml` 里已经有 `developer_instructions` 时不加）。关掉 `ide_tools` 时 Claude Code 收不到，只有 Codex 还能收到。不想要可以在设置里写 `"terminal": {"agent_cli_prompt": false}`。
