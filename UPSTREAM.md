@@ -92,5 +92,18 @@ upstream's side where they conflict. Each one is a single Solo commit.
 | [#67513](https://github.com/zed-industries/zed/pull/67513) | [`383727c80a`](https://github.com/zed-industries/zed/commit/383727c80abb64256aa8f933446b1f1c2018b75d) | `c6461eaf` | 2026-12-02 | 2026-12-14 |
 | [#67024](https://github.com/zed-industries/zed/pull/67024) | [`e5be9608dd`](https://github.com/zed-industries/zed/commit/e5be9608ddd4cb0f2f179e1c0014f0a3a0337260) | `a280f212` | 2026-11-17 | 2026-12-14 |
 | [#66264](https://github.com/zed-industries/zed/pull/66264) | [`1663af412c`](https://github.com/zed-industries/zed/commit/1663af412c625417759561c0d15ab5a1668aafa1) | `f1a26f7a` | 2026-10-29 | 2026-12-14 |
+| [#67254](https://github.com/zed-industries/zed/pull/67254) | [`167f53b58f`](https://github.com/zed-industries/zed/commit/167f53b58f005516b3904fe6a75013d8658d5d03) | `1c5ac99b` | 2026-11-21 | 2026-12-14 |
+| [#67319](https://github.com/zed-industries/zed/pull/67319) | [`f98c2c100d`](https://github.com/zed-industries/zed/commit/f98c2c100d217ace3ca99564cfc4573612d43d47) | `d90795bd` | 2026-11-24 | 2026-12-14 |
+| [#66594](https://github.com/zed-industries/zed/pull/66594) | [`145bcfc1bc`](https://github.com/zed-industries/zed/commit/145bcfc1bc3a9c6963a13c634df0fa4efc6b522e) | `62b3d9db` | 2026-11-06 | 2026-12-14 |
+| [#66501](https://github.com/zed-industries/zed/pull/66501) (`solo://` links are still passed on to the running Solo) | [`e21ff1b368`](https://github.com/zed-industries/zed/commit/e21ff1b368b074586e4dae0d9bbf15d5dd8a1476) | `5c21b4f9` | 2026-11-04 | 2026-12-14 |
+| [#66497](https://github.com/zed-industries/zed/pull/66497) (for `solo://file`; such links still ask first) | [`13d1a56e78`](https://github.com/zed-industries/zed/commit/13d1a56e7879b10140bb5f12be6ba97c77e25784) | `df16b119` | 2026-11-09 | 2026-12-14 |
+| [#67356](https://github.com/zed-industries/zed/pull/67356) | [`e4fa164225`](https://github.com/zed-industries/zed/commit/e4fa16422543ab77b129d7f4ad825630b993ecdd) | `4488fd1a` | 2026-11-26 | 2026-12-14 |
+| [#67026](https://github.com/zed-industries/zed/pull/67026) | [`5cffb90247`](https://github.com/zed-industries/zed/commit/5cffb902476a72566f700aa567e09736463e4c38) | `c6d7a849` | 2026-11-18 | 2026-12-14 |
+| [#67494](https://github.com/zed-industries/zed/pull/67494) (the notice names Solo and is translated) | [`5e0441335b`](https://github.com/zed-industries/zed/commit/5e0441335b1c2f30a2473b77402b804de853559f) | `9906e7a1` | 2026-11-30 | 2026-12-14 |
+| [#66943](https://github.com/zed-industries/zed/pull/66943) | [`15ea61ea39`](https://github.com/zed-industries/zed/commit/15ea61ea3984cb72166a8d8f6b94f5998c0925bb) | `b39941ca` | 2026-11-16 | 2026-12-14 |
 
-Skipped: none so far.
+Skipped:
+
+| PR | Upstream commit | Reason |
+|---|---|---|
+| [#66364](https://github.com/zed-industries/zed/pull/66364) | [`1e77078b3a`](https://github.com/zed-industries/zed/commit/1e77078b3a29b87a04f0dba4ec6ab63bfbfa3416) | Solo already starts its session only after the single-instance check, so a second launch can't replace the session ID. |
