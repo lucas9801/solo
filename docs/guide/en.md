@@ -43,7 +43,10 @@ GitHub. It has a Start menu entry, the `solo` command in Windows'
 command line, and "Open with Solo Code" in Explorer's context menu (in
 Windows 11's own menu, not only under "Show more options"). `solo
 <file>:<line>` (or `<file>:<line>:<column>`) opens the file at that line, in
-the Solo that's already running if there is one.
+the Solo that's already running if there is one. A `file:///C:/src/main.rs`
+link passed to `solo` the same way (by you or another program) opens the file
+without asking: Solo isn't registered for `file://` links, so web pages can't
+open them in Solo.
 
 To put Solo Code on another drive, choose that drive under Settings > System >
 Storage > Advanced storage settings > Where new content is saved > New apps
@@ -996,8 +999,7 @@ To treat another program as an agent:
   connects to an SSH host, or clones or opens a repository
   (`solo://file/...`, `solo://ssh/...`, `solo://git/...`) first asks you,
   naming the file, host or repository. A file link can name a line, and its
-  path can start with the drive letter: `solo://file/C:/src/main.rs:12`;
-  `file:///C:/src/main.rs` links open too.
+  path can start with the drive letter: `solo://file/C:/src/main.rs:12`.
 - **Terminal hosts:** each terminal's shell runs in its own
   `solo-terminal-host.exe`, started from a copy in
   `%LOCALAPPDATA%\Solo\terminal-host` (so updates can replace Solo's files
