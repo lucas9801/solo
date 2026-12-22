@@ -89,6 +89,17 @@ fn main() {
         }
         return;
     }
+    // SOLO: the model Claude Code switched to (G89). Nothing goes to
+    // stdout, which Claude would get as context.
+    if kind == "model" {
+        let Some(sequence) = model_sequence(&input, &nonce, &sent_at_ms, agent) else {
+            return;
+        };
+        if let Err(error) = write_to_terminal(sequence.as_bytes()) {
+            eprintln!("solo-agent-hook: failed to write to the terminal: {error}");
+        }
+        return;
+    }
     // Claude Code runs its hooks without `--agent`.
     let project_directory = agent
         .is_none()
@@ -347,6 +358,8 @@ fn kind_of(input: &str, argument: Option<&str>) -> Option<&'static str> {
         "Stop" if has_background_tasks(event.as_ref()) => Some("wait"),
         // Codex's Interrupt: the user stopped the turn.
         "Stop" | "StopFailure" | "Interrupt" => Some("stop"),
+        // SOLO: Claude Code switched its model (G89).
+        "PostModelSwitch" => Some("model"),
         // SOLO: the agent edited a file (R3 M5): Claude Code's tools, and
         // the other agents' that write files.
         "PostToolUse" => field("tool_name")
@@ -367,6 +380,39 @@ fn kind_of(input: &str, argument: Option<&str>) -> Option<&'static str> {
             | "Notification"
     );
     kind.or_else(|| if known { None } else { from_argument() })
+}
+
+/// SOLO: The report of the model Claude Code's `PostModelSwitch` input says
+/// it switched to (`to_model`), with `[1m]` when the switch asked for the
+/// larger window (`requested_model`, as `/model sonnet[1m]` does), or nothing
+/// without a model id that can go into the escape sequence (G89).
+fn model_sequence(
+    input: &str,
+    nonce: &str,
+    sent_at_ms: &str,
+    agent: Option<&str>,
+) -> Option<String> {
+    let event = serde_json::from_str::<serde_json::Value>(input).ok()?;
+    let mut model = event.get("to_model")?.as_str()?.trim().to_string();
+    let requested = event.get("requested_model").and_then(|model| model.as_str());
+    if requested.is_some_and(|requested| requested.trim().ends_with("[1m]"))
+        && !model.ends_with("[1m]")
+    {
+        model.push_str("[1m]");
+    }
+    let is_model = (1..=128).contains(&model.len())
+        && model.chars().all(|c| {
+            c.is_ascii_alphanumeric()
+                || matches!(c, '-' | '_' | '.' | ':' | '@' | '/' | '[' | ']')
+        });
+    if !is_model {
+        return None;
+    }
+    let session_id = session_id_of(input).unwrap_or_default();
+    Some(format!(
+        "\x1b]6973;agent;nonce={nonce};model;{sent_at_ms};{session_id};{};{model}\x07",
+        agent.unwrap_or_default()
+    ))
 }
 
 /// SOLO: Whether Claude Code's Stop input lists work still going on in the
@@ -1216,6 +1262,66 @@ mod tests {
         );
         assert_eq!(session_id_of(r#"{"session_id":"a;b"}"#), None);
         assert_eq!(session_id_of(r#"{"session_id":""}"#), None);
+    }
+
+    /// SOLO: Claude Code's model switch is reported with the model it
+    /// switched to (G89).
+    #[test]
+    fn model_switches_report_the_model() {
+        assert_eq!(
+            kind_of(
+                r#"{"hook_event_name":"PostModelSwitch","to_model":"claude-opus-5-6"}"#,
+                Some("model")
+            ),
+            Some("model")
+        );
+        // Without the input there's no model to report.
+        assert_eq!(kind_of("", Some("model")), None);
+        let input = r#"{"session_id":"0f6ed4b2-755b-4e18-8bd1-f60252548036","transcript_path":"C:\\Users\\me\\.claude\\projects\\D--repo\\0f6ed4b2-755b-4e18-8bd1-f60252548036.jsonl","cwd":"D:\\repo","hook_event_name":"PostModelSwitch","from_model":"claude-fable-5-2","to_model":"claude-opus-5-6","requested_model":"opus","source":"command","context_tokens":182340,"prompt_cache_warm":true,"cache_ttl":"5m","estimated_cache_write_usd":1.1396,"pricing":"catalog"}"#;
+        assert_eq!(
+            model_sequence(input, "n0nce", "1793624689993", None).as_deref(),
+            Some(
+                "\x1b]6973;agent;nonce=n0nce;model;1793624689993;0f6ed4b2-755b-4e18-8bd1-f60252548036;;claude-opus-5-6\x07"
+            )
+        );
+        let model = |input: &str| {
+            let sequence = model_sequence(input, "n", "1", None)?;
+            let model = sequence
+                .strip_prefix("\x1b]6973;agent;nonce=n;model;1;;;")?
+                .strip_suffix('\x07')?;
+            Some(model.to_string())
+        };
+        // The larger window asked for.
+        assert_eq!(
+            model(r#"{"hook_event_name":"PostModelSwitch","to_model":"claude-sonnet-4-5","requested_model":"sonnet[1m]"}"#).as_deref(),
+            Some("claude-sonnet-4-5[1m]")
+        );
+        assert_eq!(
+            model(r#"{"hook_event_name":"PostModelSwitch","to_model":"claude-sonnet-4-5[1m]","requested_model":"sonnet[1m]"}"#).as_deref(),
+            Some("claude-sonnet-4-5[1m]")
+        );
+        // A fallback asks for none.
+        assert_eq!(
+            model(r#"{"hook_event_name":"PostModelSwitch","to_model":"claude-sonnet-5-6","requested_model":null,"source":"auto"}"#).as_deref(),
+            Some("claude-sonnet-5-6")
+        );
+        assert_eq!(
+            model(r#"{"hook_event_name":"PostModelSwitch","to_model":"us.anthropic.claude-opus-4-1-20250805-v1:0"}"#).as_deref(),
+            Some("us.anthropic.claude-opus-4-1-20250805-v1:0")
+        );
+        // Nothing that could end the sequence or split its fields.
+        for input in [
+            r#"{"hook_event_name":"PostModelSwitch"}"#,
+            r#"{"hook_event_name":"PostModelSwitch","to_model":""}"#,
+            r#"{"hook_event_name":"PostModelSwitch","to_model":42}"#,
+            r#"{"hook_event_name":"PostModelSwitch","to_model":"a;b"}"#,
+            r#"{"hook_event_name":"PostModelSwitch","to_model":"a\u0007b"}"#,
+            r#"{"hook_event_name":"PostModelSwitch","to_model":"a\u001b\\"}"#,
+            r#"{"hook_event_name":"PostModelSwitch","to_model":"my model"}"#,
+            "not json",
+        ] {
+            assert_eq!(model_sequence(input, "n", "1", None), None, "{input}");
+        }
     }
 
     #[test]

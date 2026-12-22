@@ -1497,6 +1497,19 @@ fn claude_code_settings(hook: &ClaudeHook) -> serde_json::Value {
                 "args": [AGENT_EDIT_REPORT],
             }],
         }]);
+        // SOLO: the model Claude Code switched to (`/model`, a fallback, a
+        // resumed session; 2.1.251 or later), for the usage bar before the
+        // next answer (G89). Only the program reads it from the hook's input.
+        // In the background; it prints nothing, which Claude would get as
+        // context.
+        settings["hooks"]["PostModelSwitch"] = serde_json::json!([{
+            "hooks": [{
+                "type": "command",
+                "command": path,
+                "args": [AGENT_MODEL_REPORT],
+                "async": true,
+            }],
+        }]);
         // SOLO: and the file as it is before the edit, for pending changes
         // in folders too big to snapshot. Not in the background: the edit
         // waits for the copy, which never fails it.
@@ -1600,6 +1613,56 @@ impl AgentResponse {
             || response.generation_ms.is_some()
             || response.effort.is_some();
         measured.then_some(response)
+    }
+}
+
+/// SOLO: The kind of an agent report that the agent switched its model
+/// (Claude Code's `PostModelSwitch` hook): `OSC 6973 ; agent ; nonce=<nonce>
+/// ; model ; <order> ; <session id> ; <agent> ; <model id>` (G89).
+pub const AGENT_MODEL_REPORT: &str = "model";
+
+/// SOLO: The model an agent switched to, as its hook reported it.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct AgentModelSwitch {
+    /// When the hook started (ms since the epoch): hooks run in the
+    /// background and can arrive out of order.
+    pub sent_at_ms: Option<u64>,
+    pub session_id: Option<AgentSessionId>,
+    pub raw_session_id: Option<String>,
+    /// The model's id (`claude-opus-5-6`, `claude-sonnet-4-5[1m]`).
+    pub model: String,
+}
+
+impl AgentModelSwitch {
+    /// Parses the parameters after the nonce, if it's a model report with a
+    /// model id: up to 128 ASCII letters, digits, `-`, `_`, `.`, `:`, `@`,
+    /// `/`, `[` or `]`.
+    pub fn parse(params: &[String]) -> Option<Self> {
+        let (kind, rest) = params.split_first()?;
+        if kind.trim() != AGENT_MODEL_REPORT {
+            return None;
+        }
+        let model = rest.get(3..)?.join(";");
+        let model = model.trim();
+        let is_model = (1..=128).contains(&model.len())
+            && model.chars().all(|c| {
+                c.is_ascii_alphanumeric()
+                    || matches!(c, '-' | '_' | '.' | ':' | '@' | '/' | '[' | ']')
+            });
+        if !is_model {
+            return None;
+        }
+        let raw_session_id = rest
+            .get(1)
+            .map(|id| id.trim())
+            .filter(|id| is_session_id(id))
+            .map(str::to_string);
+        Some(Self {
+            sent_at_ms: rest.first().and_then(|sent_at| sent_at.trim().parse().ok()),
+            session_id: raw_session_id.as_deref().and_then(AgentSessionId::parse),
+            raw_session_id,
+            model: model.to_string(),
+        })
     }
 }
 
@@ -4079,6 +4142,82 @@ mod tests {
         );
         assert_eq!(
             parse_agent_edit(&params(&["edit", "1", "s", "", r"\\host\share\a.rs"])),
+            None
+        );
+    }
+
+    /// SOLO: Claude reports the model it switches to, in the background
+    /// (G89).
+    #[test]
+    fn claude_code_reports_the_model_it_switches_to() {
+        let settings = claude_code_settings(&ClaudeHook::Executable(
+            r"C:\Solo\solo-agent-hook.exe".into(),
+        ));
+        let groups = settings["hooks"]["PostModelSwitch"].as_array().unwrap();
+        assert_eq!(groups.len(), 1);
+        // Every switch, whatever the model.
+        assert!(groups[0].get("matcher").is_none());
+        let hook = &groups[0]["hooks"][0];
+        assert_eq!(hook["command"], r"C:\Solo\solo-agent-hook.exe");
+        assert_eq!(hook["args"], serde_json::json!(["model"]));
+        assert_eq!(hook["async"], true);
+        // The scripts can't read the model from the input.
+        for hook in [
+            ClaudeHook::Sh("/tmp/claude-hook.sh".into()),
+            ClaudeHook::PowerShell("C:/temp/claude-hook.ps1".into()),
+        ] {
+            assert!(claude_code_settings(&hook)["hooks"].get("PostModelSwitch").is_none());
+        }
+
+        let params = |params: &[&str]| -> Vec<String> {
+            params.iter().map(|param| param.to_string()).collect()
+        };
+        let session = "0b6f2c1e-8a8e-4c1a-9a51-3c3f2a0d9e11";
+        assert_eq!(
+            AgentModelSwitch::parse(&params(&[
+                "model",
+                "1793624689993",
+                session,
+                "",
+                "claude-opus-5-6"
+            ])),
+            Some(AgentModelSwitch {
+                sent_at_ms: Some(1793624689993),
+                session_id: AgentSessionId::parse(session),
+                raw_session_id: Some(session.to_string()),
+                model: "claude-opus-5-6".to_string(),
+            })
+        );
+        assert_eq!(
+            AgentModelSwitch::parse(&params(&["model", "", "", "", "claude-sonnet-4-5[1m]"]))
+                .map(|switch| (switch.sent_at_ms, switch.session_id, switch.model)),
+            Some((None, None, "claude-sonnet-4-5[1m]".to_string()))
+        );
+        assert_eq!(
+            AgentModelSwitch::parse(&params(&[
+                "model",
+                "1",
+                "",
+                "",
+                "us.anthropic.claude-opus-4-1-20250805-v1:0"
+            ]))
+            .map(|switch| switch.model),
+            Some("us.anthropic.claude-opus-4-1-20250805-v1:0".to_string())
+        );
+        // No model, one that isn't an id, or not a model report.
+        for report in [
+            &["model", "1", session, ""][..],
+            &["model", "1", session, "", ""][..],
+            &["model", "1", session, "", "claude opus"][..],
+            &["model", "1", session, "", "a", "b"][..],
+            &["model", "1", session, "", "claude-\u{1b}]0;x"][..],
+            &["prompt", "1", session, "", "claude-opus-5-6"][..],
+        ] {
+            assert_eq!(AgentModelSwitch::parse(&params(report)), None, "{report:?}");
+        }
+        // And it isn't taken for what the agent is doing.
+        assert_eq!(
+            AgentHook::parse(&params(&["model", "1", session, "", "claude-opus-5-6"])),
             None
         );
     }

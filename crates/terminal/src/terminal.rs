@@ -729,6 +729,9 @@ pub enum Event {
     /// SOLO: an AI agent (or Solo's plugin for it) reported how fast its
     /// model answered a request (see [`shell_integration::AgentResponse`]).
     AgentResponse(shell_integration::AgentResponse),
+    /// SOLO: an AI agent's hook reported the agent switched its model (see
+    /// [`shell_integration::AgentModelSwitch`]).
+    AgentModelSwitched(shell_integration::AgentModelSwitch),
     /// SOLO: a development server started in this terminal listens on this
     /// local port (see [`Terminal::dev_servers`]).
     DevServerStarted(DevServer),
@@ -2242,6 +2245,11 @@ impl Terminal {
                 }
                 if let Some(response) = shell_integration::AgentResponse::parse(params) {
                     cx.emit(Event::AgentResponse(response));
+                    return;
+                }
+                if let Some(switch) = shell_integration::AgentModelSwitch::parse(params) {
+                    log::debug!("agent model switch {switch:?}");
+                    cx.emit(Event::AgentModelSwitched(switch));
                     return;
                 }
                 match shell_integration::AgentHook::parse(params) {

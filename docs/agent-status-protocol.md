@@ -148,6 +148,22 @@ the measurements `key=value` pairs separated by `,`
 (`first_token_ms=812,output_tokens=640,generation_ms=5120,effort=high`).
 These reports don't change the agent's status.
 
+## The model it switched to
+
+Solo's hook for Claude Code (2.1.251 or later) reports the model the session
+switched to, from Claude Code's `PostModelSwitch` hook (`/model`, an
+automatic fallback, the model a resumed session restores):
+`ESC ] 6973 ; agent ; nonce=<nonce> ; model ; <order> ; <session id> ; <agent> ; <model id> BEL`,
+the model id `to_model` (with `[1m]` when `requested_model` ends with it), up
+to 128 ASCII letters, digits, `-`, `_`, `.`, `:`, `@`, `/`, `[` or `]`. Solo
+shows the model at once on the usage bar, with the same context out of the
+model's window, until the transcript records the main conversation's next
+answer. A report for another session than the terminal's, or sent before the
+last one, changes nothing, and it doesn't change the agent's status. Only
+Solo's hook program sends it, not the PowerShell and sh scripts used without
+it. The hook prints nothing: Claude Code hands a `PostModelSwitch` hook's
+stdout to Claude as context.
+
 ## OpenCode
 
 OpenCode has no command hooks, only JavaScript plugins. In a Solo terminal,

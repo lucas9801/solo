@@ -1866,6 +1866,9 @@ fn subscribe_for_terminal_events(
                 Event::AgentResponse(response) => {
                     terminal_view.agent_response_reported(response, cx)
                 }
+                Event::AgentModelSwitched(switch) => {
+                    terminal_view.agent_model_switched(switch.clone(), cx)
+                }
                 Event::DevServerStarted(server) => {
                     terminal_view.dev_server_started(server.clone(), window, cx)
                 }

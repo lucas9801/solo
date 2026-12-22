@@ -772,6 +772,24 @@ impl SessionState {
         }
     }
 
+    /// SOLO: the agent switched the main conversation to `model` (Claude
+    /// Code's `PostModelSwitch` hook), before any answer from it is recorded
+    /// (G89): the same context, in the new model's window. A context larger
+    /// than the window the model is known to take leaves the window unknown,
+    /// as for an answer.
+    pub fn switch_model(&mut self, model: String) {
+        self.usage.context_window = self
+            .agent
+            .adapter()
+            .context_window(&model)
+            .filter(|window| {
+                self.usage
+                    .context_tokens
+                    .is_none_or(|tokens| tokens <= *window)
+            });
+        self.usage.model = Some(model);
+    }
+
     /// SOLO: when the user sent the main conversation's first prompt, in
     /// milliseconds since the epoch, as recorded.
     pub fn first_prompt_at_ms(&self) -> Option<i64> {
