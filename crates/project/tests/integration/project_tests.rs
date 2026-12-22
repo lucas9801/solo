@@ -87,10 +87,17 @@ use std::{
 };
 #[cfg(target_os = "linux")]
 use std::{ffi::OsStr, os::unix::ffi::OsStrExt as _};
+#[cfg(unix)]
+use std::{
+    fs::OpenOptions,
+    sync::mpsc::{self, RecvTimeoutError},
+};
 use sum_tree::SumTree;
 use task::{ResolvedTask, ShellKind, TaskContext};
 use text::{Anchor, PointUtf16, ReplicaId, ToOffset, Unclipped};
 use unindent::Unindent as _;
+#[cfg(unix)]
+use util::ResultExt as _;
 use util::{
     RandomCharIter, TryFutureExt as _, assert_set_eq, maybe, path,
     paths::{PathMatcher, PathStyle},
@@ -1350,6 +1357,77 @@ async fn test_managing_project_specific_settings(cx: &mut gpui::TestAppContext) 
                 ))),
             ),
         ]
+    );
+}
+
+#[cfg(unix)]
+#[gpui::test]
+async fn test_fifo_settings_file_does_not_block_other_settings_files(
+    cx: &mut gpui::TestAppContext,
+) {
+    init_test(cx);
+    cx.executor().allow_parking();
+
+    let dir = TempTree::new(json!({
+        ".zed": {},
+        "b": {
+            ".zed": {
+                "settings.json": r#"{ "tab_size": 2 }"#,
+            },
+        },
+    }));
+    let fifo = dir.path().join(".zed").join("settings.json");
+    let status = util::command::new_command("mkfifo")
+        .arg(&fifo)
+        .status()
+        .await
+        .unwrap();
+    assert_eq!(status.code(), Some(0), "mkfifo {fifo:?} failed");
+
+    let (settings_loaded_tx, settings_loaded_rx) = mpsc::channel::<()>();
+    let fifo_releaser = std::thread::spawn(move || {
+        if settings_loaded_rx.recv_timeout(Duration::from_secs(10))
+            != Err(RecvTimeoutError::Timeout)
+        {
+            return false;
+        }
+        while settings_loaded_rx.recv_timeout(Duration::from_millis(1))
+            == Err(RecvTimeoutError::Timeout)
+        {
+            OpenOptions::new()
+                .read(true)
+                .write(true)
+                .open(&fifo)
+                .log_err();
+        }
+        true
+    });
+
+    let project = Project::test(RealFs::new(None, cx.executor()), [dir.path()], cx).await;
+    cx.run_until_parked();
+    let worktree = project.read_with(cx, |project, cx| project.worktrees(cx).next().unwrap());
+    let (fifo_entry, tab_sizes) = cx.read(|cx| {
+        let worktree = worktree.read(cx);
+        (
+            worktree
+                .entry_for_path(rel_path(".zed/settings.json"))
+                .map(|entry| entry.is_fifo),
+            cx.global::<SettingsStore>()
+                .local_settings(worktree.id())
+                .map(|(path, content)| (path, content.all_languages.defaults.tab_size))
+                .collect::<Vec<_>>(),
+        )
+    });
+    drop(settings_loaded_tx);
+    let settings_load_blocked = fifo_releaser.join().unwrap();
+
+    assert_eq!(
+        (fifo_entry, tab_sizes, settings_load_blocked),
+        (
+            Some(true),
+            vec![(rel_path("b").into_arc(), NonZeroU32::new(2))],
+            false,
+        )
     );
 }
 
@@ -15827,6 +15905,93 @@ async fn test_staged_diff_without_unstaged_diff(cx: &mut gpui::TestAppContext) {
                 "TWO\nTHREE\n",
                 DiffHunkStatus::modified_none(),
             )],
+        );
+    });
+}
+
+#[gpui::test]
+async fn test_diffs_opened_together(cx: &mut gpui::TestAppContext) {
+    init_test(cx);
+
+    let fs = FakeFs::new(cx.background_executor.clone());
+    fs.insert_tree(
+        path!("/dir"),
+        json!({
+            ".git": {},
+            "same.txt": "same working\n",
+            "staged.txt": "staged working\n",
+            "untracked.txt": "untracked working\n",
+            "unstaged.txt": "unstaged working\n",
+        }),
+    )
+    .await;
+    fs.set_head_for_repo(
+        path!("/dir/.git").as_ref(),
+        &[
+            ("same.txt", "same head\n".into()),
+            ("staged.txt", "staged head\n".into()),
+            ("unstaged.txt", "unstaged head\n".into()),
+        ],
+        "deadbeef",
+    );
+    fs.set_index_for_repo(
+        path!("/dir/.git").as_ref(),
+        &[
+            ("same.txt", "same head\n".into()),
+            ("staged.txt", "staged index\n".into()),
+            ("unstaged.txt", "unstaged index\n".into()),
+        ],
+    );
+
+    let project = Project::test(fs, [path!("/dir").as_ref()], cx).await;
+    let mut buffers = Vec::new();
+    for name in ["same.txt", "staged.txt", "untracked.txt", "unstaged.txt"] {
+        let buffer = project
+            .update(cx, |project, cx| {
+                project.open_local_buffer(Path::new(path!("/dir")).join(name), cx)
+            })
+            .await
+            .unwrap();
+        buffers.push(buffer);
+    }
+
+    // Requested in one update, so all four loads share one job.
+    let (uncommitted_diffs, unstaged_diff) = project.update(cx, |project, cx| {
+        (
+            buffers[..3]
+                .iter()
+                .map(|buffer| project.open_uncommitted_diff(buffer.clone(), cx))
+                .collect::<Vec<_>>(),
+            project.open_unstaged_diff(buffers[3].clone(), cx),
+        )
+    });
+    let uncommitted_diffs = future::try_join_all(uncommitted_diffs).await.unwrap();
+    let unstaged_diff = unstaged_diff.await.unwrap();
+    cx.run_until_parked();
+
+    let base_texts = uncommitted_diffs
+        .iter()
+        .map(|diff| {
+            diff.read_with(cx, |diff, cx| {
+                let index_text = diff
+                    .secondary_diff()
+                    .and_then(|unstaged_diff| unstaged_diff.read(cx).base_text_string(cx));
+                (diff.base_text_string(cx), index_text)
+            })
+        })
+        .collect::<Vec<_>>();
+    assert_eq!(
+        base_texts,
+        [
+            (Some("same head\n".into()), Some("same head\n".into())),
+            (Some("staged head\n".into()), Some("staged index\n".into())),
+            (None, None),
+        ]
+    );
+    unstaged_diff.read_with(cx, |diff, cx| {
+        assert_eq!(
+            diff.base_text_string(cx).as_deref(),
+            Some("unstaged index\n")
         );
     });
 }

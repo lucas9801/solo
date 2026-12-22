@@ -41,7 +41,12 @@ install it from [Solo Code's Store page](https://apps.microsoft.com/detail/9NBW4
 Store package; it updates through the Store and may be a version behind
 GitHub. It has a Start menu entry, the `solo` command in Windows'
 command line, and "Open with Solo Code" in Explorer's context menu (in
-Windows 11's own menu, not only under "Show more options").
+Windows 11's own menu, not only under "Show more options"). `solo
+<file>:<line>` (or `<file>:<line>:<column>`) opens the file at that line, in
+the Solo that's already running if there is one. A `file:///C:/src/main.rs`
+link passed to `solo` the same way (by you or another program) opens the file
+without asking: Solo isn't registered for `file://` links, so web pages can't
+open them in Solo.
 
 To put Solo Code on another drive, choose that drive under Settings > System >
 Storage > Advanced storage settings > Where new content is saved > New apps
@@ -95,6 +100,11 @@ terminal runtime), and license files.
   Solo Code's Store page, and Skip This Version.
 - `"auto_update": false` turns off the automatic checks. **Check for Updates**
   in the command palette always checks.
+- If you go back to an older Solo after a newer one changed its database, the
+  older one leaves the database file alone and says "A newer version of Solo
+  changed the database. Update Solo to restore your workspace; until then,
+  nothing is saved.", with a **Check for Updates** button. Until you update,
+  open projects and tabs aren't remembered.
 
 ## 4. Uninstalling and removing everything
 
@@ -988,7 +998,8 @@ To treat another program as an agent:
   it. Any web page can open such a link, so a link that opens a file,
   connects to an SSH host, or clones or opens a repository
   (`solo://file/...`, `solo://ssh/...`, `solo://git/...`) first asks you,
-  naming the file, host or repository.
+  naming the file, host or repository. A file link can name a line, and its
+  path can start with the drive letter: `solo://file/C:/src/main.rs:12`.
 - **Terminal hosts:** each terminal's shell runs in its own
   `solo-terminal-host.exe`, started from a copy in
   `%LOCALAPPDATA%\Solo\terminal-host` (so updates can replace Solo's files

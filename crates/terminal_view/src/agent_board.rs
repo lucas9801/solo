@@ -314,8 +314,9 @@ impl AgentBoard {
                 _ => {}
             }),
             cx.observe(&agent_turns, |this, _, cx| this.refresh(cx)),
-            // Terminals in the terminal panel's panes aren't announced by the
-            // workspace.
+            // Terminals as they're created, wherever they are (the workspace
+            // announces those in the terminal panel's panes too, so this may
+            // refresh twice, which is harmless).
             cx.observe_new(move |_: &mut TerminalView, _, cx| {
                 let board = board.clone();
                 cx.defer(move |cx| {

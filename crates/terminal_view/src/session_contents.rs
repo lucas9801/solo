@@ -121,7 +121,11 @@ mod tests {
     fn write(terminal: &Entity<Terminal>, bytes: &[u8], cx: &mut VisualTestContext) {
         terminal.update(cx, |terminal, cx| terminal.write_raw_output(bytes, cx));
         cx.run_until_parked();
-        cx.update(|window, cx| terminal.update(cx, |terminal, cx| terminal.sync(window, cx)));
+        cx.update(|window, cx| {
+            terminal.update(cx, |terminal, cx| {
+                terminal.sync(terminal::MouseInputMode::ReportToTerminal, window, cx)
+            })
+        });
     }
 
     fn contents_to_save(

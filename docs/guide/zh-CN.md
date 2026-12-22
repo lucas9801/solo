@@ -18,7 +18,7 @@ Solo 是一个以终端为中心的编辑器，基于 [Zed](https://github.com/z
 - **Solo 自己更新**：从 GitHub 下载新版本的安装程序，静默装到同一个目录（见第 3 节）。
 - 用 2.4.2 及更早的安装程序装的 Solo 就是这一种，直接用新安装程序覆盖安装即可，设置和数据不变。以前的便携 zip 不再提供。
 
-**Microsoft Store 的 Solo Code。** [下载 Solo Code 的安装程序](https://get.microsoft.com/installer/download/9NBW452JVWN6)，运行后直接为当前用户装好，不打开商店应用；链接下载不了时，打开 [Solo Code 的商店页面](https://apps.microsoft.com/detail/9NBW452JVWN6)安装。商店版由微软签名，通过商店更新，版本可能比 GitHub 晚一个。装好后有开始菜单项、可以在 Windows 命令行里用的 `solo` 命令，以及资源管理器右键菜单里的“通过 Solo Code 打开”（在 Windows 11 自己的菜单里，不只在“显示更多选项”里）。
+**Microsoft Store 的 Solo Code。** [下载 Solo Code 的安装程序](https://get.microsoft.com/installer/download/9NBW452JVWN6)，运行后直接为当前用户装好，不打开商店应用；链接下载不了时，打开 [Solo Code 的商店页面](https://apps.microsoft.com/detail/9NBW452JVWN6)安装。商店版由微软签名，通过商店更新，版本可能比 GitHub 晚一个。装好后有开始菜单项、可以在 Windows 命令行里用的 `solo` 命令，以及资源管理器右键菜单里的“通过 Solo Code 打开”（在 Windows 11 自己的菜单里，不只在“显示更多选项”里）。`solo <文件>:<行>`（或 `<文件>:<行>:<列>`）打开文件并跳到那一行；Solo 已经开着时在开着的 Solo 里打开。用同样的方式（你自己或别的程序）把 `file:///C:/src/main.rs` 这样的链接传给 `solo`，也会直接打开文件，不先询问：Solo 没有注册 `file://` 链接，网页没法通过它在 Solo 里打开文件。
 
 想把 Solo Code 装到别的盘：在“设置 → 系统 → 存储 → 高级存储设置 → 保存新内容的地方”里把“新的应用将保存到”改成那个盘再安装，或者装好后在“设置 → 应用 → 已安装的应用”里点 Solo Code 的“…”选“移动”。（这些菜单名称是按微软的说明写的，没有实测。）
 
@@ -34,6 +34,7 @@ Solo 是一个以终端为中心的编辑器，基于 [Zed](https://github.com/z
 - **关于 Solo** 窗口显示版本、发布日期和提交号（点击可复制），是否已是最新，以及“检查更新”按钮；还有用户指南、本版本发行说明、GitHub 仓库和许可的链接。“复制”按钮复制版本、提交号和系统信息，方便报告问题。
 - GitHub 安装版下载新版本的 `Solo-Setup-<版本>.exe`（按 GitHub 给出的 SHA-256 校验），等 Solo 退出后静默安装到原来的目录；“更新并重启”装完会重新打开 Solo。发布里没有安装程序时，按钮的菜单里只有“从 Microsoft Store 获取”（打开 Solo Code 的商店页面）和“跳过此版本”。
 - 要关闭自动检查，在设置里写 `"auto_update": false`。命令面板里的 **Check for Updates（检查更新）** 不受这个设置影响，总会检查。
+- 用过新版本后又换回旧版本 Solo 时，如果新版本改过数据库，旧版本不动数据库文件，提示“更新版本的 Solo 修改了数据库。更新 Solo 后即可恢复工作区；在此之前不会保存任何内容。”，带“检查更新”按钮。更新之前，打开的项目和标签不会被记住。
 
 ## 4. 卸载与彻底清除
 
@@ -288,7 +289,7 @@ Solo 在后台到 `PATH` 里找它能接状态的 agent（第 7 节的表），�
 - **轮次快照**存在 `%LOCALAPPDATA%\Solo\agent_turns`，不碰你仓库里的东西。
 - **agent 任务**会在你的仓库里新建分支和工作树，并往仓库的 git 配置里写 `branch.<分支>.solotask` / `solobase`（跨仓库任务还有 `sologroup`）。这些只在你新建任务时才会发生。
 - **更新**：只有你点了更新才会安装：Solo Code 由 Microsoft Store 安装，GitHub 安装版由 `solo-update-helper.exe` 在 Solo 退出后静默运行新版本的安装程序。
-- **`solo://` 链接**：Solo Code 的安装包（GitHub 安装版是安装程序，写在 `HKCU\Software\Classes\solo`）为当前用户注册 `solo://` 链接，`solo://settings/terminal.font_size`（跳到这一项设置）或分享的技能链接因此会在 Solo 里打开，卸载时删除。Solo 不注册 `zed://`，那是 Zed 的，但传给 Solo 的 `zed://` 链接照样能打开。任何网页都能打开这种链接，所以打开文件、连接 SSH 主机、克隆或打开仓库的链接（`solo://file/...`、`solo://ssh/...`、`solo://git/...`）会先问你，写明是哪个文件、哪台主机、哪个仓库。
+- **`solo://` 链接**：Solo Code 的安装包（GitHub 安装版是安装程序，写在 `HKCU\Software\Classes\solo`）为当前用户注册 `solo://` 链接，`solo://settings/terminal.font_size`（跳到这一项设置）或分享的技能链接因此会在 Solo 里打开，卸载时删除。Solo 不注册 `zed://`，那是 Zed 的，但传给 Solo 的 `zed://` 链接照样能打开。任何网页都能打开这种链接，所以打开文件、连接 SSH 主机、克隆或打开仓库的链接（`solo://file/...`、`solo://ssh/...`、`solo://git/...`）会先问你，写明是哪个文件、哪台主机、哪个仓库。打开文件的链接可以带行号，路径可以从盘符开始：`solo://file/C:/src/main.rs:12`。
 - **终端宿主进程**：每个终端的 shell 跑在各自的 `solo-terminal-host.exe` 里，它从 `%LOCALAPPDATA%\Solo\terminal-host` 里的副本启动（这样更新时可以替换 Solo 的文件）。它和 Solo 之间用只有你这个用户能打开的命名管道通信；shell 结束、关掉标签，或者 Solo 结束而终端里没在运行东西时，它就结束（见第 6 节）。
 - Solo 会读 Claude Code 的对话记录（`~/.claude/projects`）和 Codex 的会话记录（`~/.codex/sessions`），用来显示时间线和会话信息，只读不写。
 
