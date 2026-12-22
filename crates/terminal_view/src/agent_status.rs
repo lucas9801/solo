@@ -28,7 +28,7 @@ use std::time::{Duration, Instant};
 use gpui::{Context, EventEmitter, Task, Window};
 use settings::Settings;
 use terminal::UserInput;
-use terminal::shell_integration::{AgentHook, AgentHookKind};
+use terminal::shell_integration::{AgentBackgroundTasks, AgentHook, AgentHookKind};
 use terminal::terminal_settings::TerminalSettings;
 use workspace::item::ItemEvent;
 
@@ -72,9 +72,13 @@ const SPINNER_STEPS_PER_TURN: u128 = 16;
 const BREATH_STEP: Duration = Duration::from_millis(250);
 const BREATH_STEPS: u128 = 8;
 const BREATHE_FOR: Duration = Duration::from_secs(120);
-/// SOLO: An agent waiting for its work in the background that printed
-/// nothing for this long is taken to have stopped: that work may never end
-/// (a dev server), or was stopped without the agent starting again.
+/// SOLO: An agent waiting for its work in the background is taken to have
+/// stopped this long after it said so: that work may never end (a dev
+/// server), or was stopped without the agent starting again. When that work
+/// wakes the agent, its prompt report starts the next turn. Its output while
+/// it waits (Claude Code's summary when you come back, a redraw) doesn't put
+/// this off, except for work that may wake it without that report (see
+/// `TASKS_WAKING_WITH_A_PROMPT`): then it's this long without output.
 const WAIT_QUIET_AFTER: Duration = Duration::from_secs(10 * 60);
 /// Notify when an agent stops after working at least this long in the background.
 pub(crate) const NOTIFY_AFTER_WORKING: Duration = Duration::from_secs(10);
@@ -106,6 +110,9 @@ pub(crate) struct AgentActivity {
     spinner: Option<(AgentStatus, Task<()>)>,
     /// What the agent last reported through a hook.
     hook: Option<HookReport>,
+    /// SOLO: what Claude Code listed in the background with its last report
+    /// (a wait or a stop), for "why this status".
+    background_tasks: Option<AgentBackgroundTasks>,
     /// Whether a turn reported by the agent's hooks is under way.
     in_turn: bool,
     /// The name the agent gave in its reports.
@@ -321,6 +328,27 @@ struct HookReport {
     kind: AgentHookKind,
     received_at: Instant,
     sent_at_ms: Option<u64>,
+    /// SOLO: for a wait: the agent's output puts off the end of the wait
+    /// (see [`WAIT_QUIET_AFTER`]), as some of the work it waits for may wake
+    /// it without a prompt report, or the report didn't say what it waits for.
+    wait_counts_output: bool,
+}
+
+/// SOLO: Whether the agent's output puts off the end of a wait for its work
+/// in the background, `tasks` (`None`: the hook didn't list them): unless
+/// all of it that goes on wakes the agent with a prompt report.
+fn wait_counts_output(tasks: Option<&AgentBackgroundTasks>) -> bool {
+    tasks.is_none_or(|tasks| !tasks.all_wake_with_a_prompt())
+}
+
+/// SOLO: Since when an agent waiting for its work in the background has
+/// been quiet: since its report, or its last output after it if that
+/// `counts`.
+fn wait_quiet_since(reported_at: Instant, output_at: Option<Instant>, counts: bool) -> Instant {
+    match output_at {
+        Some(output_at) if counts => output_at.max(reported_at),
+        _ => reported_at,
+    }
 }
 
 /// Whether a hook sent at `sent_at_ms` is newer than the last one. Hooks run
@@ -351,9 +379,12 @@ fn answer_to_hook(kind: AgentHookKind, user_input: UserInput) -> Option<Instant>
 /// question's choices redraws it, which counts as echo) ends it without a
 /// report. After that the agent works on only while it keeps drawing its
 /// spinner.
+/// SOLO: `wait_counts_output`: for a wait, whether output since the report
+/// puts off its end (see [`HookReport::wait_counts_output`]).
 fn status_from_hook(
     kind: AgentHookKind,
     reported_at: Instant,
+    wait_counts_output: bool,
     output_at: Option<Instant>,
     user_input: UserInput,
     now: Instant,
@@ -366,8 +397,7 @@ fn status_from_hook(
             // SOLO: waiting for its work in the background is still the turn,
             // until it has been quiet for WAIT_QUIET_AFTER.
             AgentHookKind::BackgroundWait => {
-                let last_sign =
-                    output_at.map_or(reported_at, |output_at| output_at.max(reported_at));
+                let last_sign = wait_quiet_since(reported_at, output_at, wait_counts_output);
                 if now.saturating_duration_since(last_sign) >= WAIT_QUIET_AFTER {
                     AgentStatus::Idle
                 } else {
@@ -402,21 +432,22 @@ fn status_from_hook(
 
 /// When a working agent's status should be looked at again if nothing else
 /// happens: once it's been quiet long enough to count as stopped.
+/// SOLO: `hook`: the last report's kind, when it came and, for a wait,
+/// whether output puts off its end.
 fn quiet_deadline(
-    hook: Option<(AgentHookKind, Instant)>,
+    hook: Option<(AgentHookKind, Instant, bool)>,
     output_at: Option<Instant>,
     user_input: UserInput,
 ) -> Option<Instant> {
     let last_sign = match hook {
         None => output_at?,
         // Only an answer after the report makes going quiet matter.
-        Some((kind, reported_at)) => {
+        Some((kind, reported_at, wait_counts_output)) => {
             match answer_to_hook(kind, user_input).filter(|input_at| *input_at > reported_at) {
                 Some(input_at) => output_at.map_or(input_at, |output_at| output_at.max(input_at)),
                 // SOLO: or a long quiet while it waits for its background work.
                 None if kind == AgentHookKind::BackgroundWait => {
-                    let last_sign =
-                        output_at.map_or(reported_at, |output_at| output_at.max(reported_at));
+                    let last_sign = wait_quiet_since(reported_at, output_at, wait_counts_output);
                     return Some(last_sign + WAIT_QUIET_AFTER);
                 }
                 None => return None,
@@ -692,10 +723,26 @@ impl TerminalView {
         // A report starts what the screen has to show for a while again.
         activity.screen_idle_since = None;
         activity.screen_ended_at = None;
+        // SOLO: what it listed in the background, in Solo.log too (G87).
+        match (hook.kind, hook.background_tasks.as_ref()) {
+            (AgentHookKind::BackgroundWait, Some(tasks)) => {
+                log::info!("agent waits for background tasks: {}", tasks.summary())
+            }
+            (AgentHookKind::BackgroundWait, None) => {
+                log::info!("agent waits for background tasks (not listed)")
+            }
+            (AgentHookKind::Stopped, Some(tasks)) => log::info!(
+                "agent stopped; the background tasks it listed have ended: {}",
+                tasks.summary()
+            ),
+            _ => {}
+        }
+        activity.background_tasks = hook.background_tasks.clone();
         activity.hook = Some(HookReport {
             kind: hook.kind,
             received_at: Instant::now(),
             sent_at_ms: hook.sent_at_ms,
+            wait_counts_output: wait_counts_output(hook.background_tasks.as_ref()),
         });
         if matches!(
             hook.kind,
@@ -751,6 +798,7 @@ impl TerminalView {
         if status.is_none() {
             // Reports are about the agent that sent them; the next one starts afresh.
             self.agent_activity.hook = None;
+            self.agent_activity.background_tasks = None;
             self.agent_activity.reported_agent = None;
             self.agent_activity.reported_session = None;
             self.agent_activity.reported_directory = None;
@@ -895,7 +943,7 @@ impl TerminalView {
             Some(AgentStatus::Working) => quiet_deadline(
                 self.agent_activity
                     .hook
-                    .map(|hook| (hook.kind, hook.received_at)),
+                    .map(|hook| (hook.kind, hook.received_at, hook.wait_counts_output)),
                 self.agent_activity.output_at,
                 self.terminal.read(cx).user_input(),
             ),
@@ -1001,6 +1049,7 @@ impl TerminalView {
                             .is_some_and(|hook| reported_before(hook.received_at))
                         {
                             activity.hook = None;
+                            activity.background_tasks = None;
                             activity.reported_agent = None;
                             activity.reported_session = None;
                             activity.reported_directory = None;
@@ -1097,6 +1146,7 @@ impl TerminalView {
                 let status = status_from_hook(
                     hook.kind,
                     hook.received_at,
+                    hook.wait_counts_output,
                     activity.output_at,
                     user_input,
                     now,
@@ -1189,6 +1239,27 @@ impl TerminalView {
                 .map(|output_at| now.saturating_duration_since(output_at)),
             unseen_finish: activity.unseen_finish,
             hooks_missing: self.agent_hooks_missing(now),
+            background_tasks: activity.hook.and_then(|hook| match hook.kind {
+                AgentHookKind::BackgroundWait => Some(BackgroundTasksSeen {
+                    waiting: true,
+                    summary: activity
+                        .background_tasks
+                        .as_ref()
+                        .map(AgentBackgroundTasks::summary),
+                    output_counts: hook.wait_counts_output,
+                }),
+                AgentHookKind::Stopped => {
+                    activity
+                        .background_tasks
+                        .as_ref()
+                        .map(|tasks| BackgroundTasksSeen {
+                            waiting: false,
+                            summary: Some(tasks.summary()),
+                            output_counts: false,
+                        })
+                }
+                _ => None,
+            }),
         })
     }
 
@@ -1224,6 +1295,53 @@ pub(crate) struct StatusExplanation {
     pub unseen_finish: bool,
     /// SOLO: the agent can report through Solo's hooks but runs without them.
     pub hooks_missing: Option<HooksMissing>,
+    /// SOLO: what the agent's last report (a wait, or a stop that listed
+    /// tasks) said of its work in the background (G87).
+    pub background_tasks: Option<BackgroundTasksSeen>,
+}
+
+/// SOLO: What the agent's last report said of its work in the background.
+#[derive(Clone, Debug, PartialEq)]
+pub(crate) struct BackgroundTasksSeen {
+    /// It waits for that work; else it stopped, all the tasks it listed
+    /// having ended.
+    pub waiting: bool,
+    /// Each task's type and status (`<type>:<status>,...`); `None` when its
+    /// hook didn't list them (an older one).
+    pub summary: Option<String>,
+    /// For a wait: its output puts off the wait's end.
+    pub output_counts: bool,
+}
+
+impl BackgroundTasksSeen {
+    fn text(&self, chinese: bool) -> String {
+        let minutes = WAIT_QUIET_AFTER.as_secs() / 60;
+        if !self.waiting {
+            let summary = self.summary.as_deref().unwrap_or_default();
+            return if chinese {
+                format!("后台任务都已结束，不算在等：{summary}")
+            } else {
+                format!("Background tasks listed, all ended (not waited for): {summary}")
+            };
+        }
+        let summary = match (&self.summary, chinese) {
+            (Some(summary), _) => summary.clone(),
+            (None, true) => "（hook 没有列出是哪些）".to_string(),
+            (None, false) => "(the hook didn't list them)".to_string(),
+        };
+        match (self.output_counts, chinese) {
+            (true, true) => format!("等后台任务：{summary}（连续 {minutes} 分钟没有输出算空闲）"),
+            (false, true) => format!(
+                "等后台任务：{summary}（从上报起满 {minutes} 分钟算空闲，期间的输出不算；被叫醒时会上报新的一轮）"
+            ),
+            (true, false) => format!(
+                "Waiting for background tasks: {summary} (idle after {minutes} minutes without output)"
+            ),
+            (false, false) => format!(
+                "Waiting for background tasks: {summary} (idle {minutes} minutes after the report, whatever it prints meanwhile; waking it up reports a new turn)"
+            ),
+        }
+    }
 }
 
 #[derive(Clone, Debug, PartialEq)]
@@ -1392,6 +1510,11 @@ impl StatusExplanation {
             ),
         }));
         lines.extend(hook);
+        lines.extend(
+            self.background_tasks
+                .as_ref()
+                .map(|background| background.text(chinese)),
+        );
         lines.extend(rule_line);
         if let Some(output_ago) = self.output_ago {
             lines.push(if chinese {
@@ -1532,6 +1655,7 @@ mod tests {
             output_ago: Some(Duration::from_secs(1)),
             unseen_finish: false,
             hooks_missing: None,
+            background_tasks: None,
         };
         let text = explanation.text(false);
         assert!(text.starts_with("codex: needs input\n"), "{text}");
@@ -1614,6 +1738,7 @@ mod tests {
             output_ago: None,
             unseen_finish: false,
             hooks_missing: Some(HooksMissing::FilesMissing),
+            background_tasks: None,
         };
         let text = explanation.text(false);
         assert!(
@@ -1702,40 +1827,40 @@ mod tests {
         let at = |secs: u64| start + Duration::from_secs(secs);
         // Each report decides, however long the agent has been quiet.
         assert_eq!(
-            status_from_hook(PromptSubmitted, at(10), None, typed(at(9)), at(100)),
+            status_from_hook(PromptSubmitted, at(10), false, None, typed(at(9)), at(100)),
             AgentStatus::Working
         );
         assert_eq!(
-            status_from_hook(NeedsInput, at(10), Some(at(50)), typed(at(9)), at(100)),
+            status_from_hook(NeedsInput, at(10), false, Some(at(50)), typed(at(9)), at(100)),
             AgentStatus::NeedsInput
         );
         for kind in [SessionStarted, Stopped, Idle] {
             // Output after the report (redraws, the user typing) changes nothing.
             assert_eq!(
-                status_from_hook(kind, at(10), Some(at(99)), interrupted(at(99)), at(100)),
+                status_from_hook(kind, at(10), false, Some(at(99)), interrupted(at(99)), at(100)),
                 AgentStatus::Idle
             );
         }
         // Choosing, or turned down: nothing drawn since but echo.
         assert_eq!(
-            status_from_hook(NeedsInput, at(10), Some(at(15)), typed(at(20)), at(40)),
+            status_from_hook(NeedsInput, at(10), false, Some(at(15)), typed(at(20)), at(40)),
             AgentStatus::NeedsInput
         );
         assert_eq!(
-            status_from_hook(NeedsInput, at(10), None, typed(at(20)), at(40)),
+            status_from_hook(NeedsInput, at(10), false, None, typed(at(20)), at(40)),
             AgentStatus::NeedsInput
         );
         // Answered: working while it keeps drawing, then interrupted.
         assert_eq!(
-            status_from_hook(NeedsInput, at(10), Some(at(21)), typed(at(20)), at(22)),
+            status_from_hook(NeedsInput, at(10), false, Some(at(21)), typed(at(20)), at(22)),
             AgentStatus::Working
         );
         assert_eq!(
-            status_from_hook(NeedsInput, at(10), Some(at(30)), typed(at(20)), at(32)),
+            status_from_hook(NeedsInput, at(10), false, Some(at(30)), typed(at(20)), at(32)),
             AgentStatus::Working
         );
         assert_eq!(
-            status_from_hook(NeedsInput, at(10), Some(at(30)), typed(at(20)), at(34)),
+            status_from_hook(NeedsInput, at(10), false, Some(at(30)), typed(at(20)), at(34)),
             AgentStatus::Idle
         );
         // Esc during a turn: no Stop report, but the spinner stops.
@@ -1743,6 +1868,7 @@ mod tests {
             status_from_hook(
                 PromptSubmitted,
                 at(10),
+                false,
                 Some(at(19)),
                 interrupted(at(20)),
                 at(22)
@@ -1753,6 +1879,7 @@ mod tests {
             status_from_hook(
                 PromptSubmitted,
                 at(10),
+                false,
                 Some(at(19)),
                 interrupted(at(20)),
                 at(24)
@@ -1764,22 +1891,24 @@ mod tests {
         // Ctrl+C does, once it's quiet.
         let wait = WAIT_QUIET_AFTER.as_secs();
         assert_eq!(
-            status_from_hook(BackgroundWait, at(10), None, UserInput::default(), at(100)),
+            status_from_hook(BackgroundWait, at(10), true, None, UserInput::default(), at(100)),
             AgentStatus::Working
         );
         assert_eq!(
-            status_from_hook(BackgroundWait, at(10), None, UserInput::default(), at(9 + wait)),
+            status_from_hook(BackgroundWait, at(10), true, None, UserInput::default(), at(9 + wait)),
             AgentStatus::Working
         );
         assert_eq!(
-            status_from_hook(BackgroundWait, at(10), None, UserInput::default(), at(10 + wait)),
+            status_from_hook(BackgroundWait, at(10), true, None, UserInput::default(), at(10 + wait)),
             AgentStatus::Idle
         );
-        // Output since the report starts the quiet again.
+        // Output since the report starts the quiet again, for work that may
+        // wake it without a prompt report.
         assert_eq!(
             status_from_hook(
                 BackgroundWait,
                 at(10),
+                true,
                 Some(at(50)),
                 UserInput::default(),
                 at(10 + wait)
@@ -1787,13 +1916,14 @@ mod tests {
             AgentStatus::Working
         );
         assert_eq!(
-            status_from_hook(BackgroundWait, at(10), Some(at(19)), typed(at(20)), at(100)),
+            status_from_hook(BackgroundWait, at(10), true, Some(at(19)), typed(at(20)), at(100)),
             AgentStatus::Working
         );
         assert_eq!(
             status_from_hook(
                 BackgroundWait,
                 at(10),
+                true,
                 Some(at(19)),
                 interrupted(at(20)),
                 at(22)
@@ -1804,12 +1934,91 @@ mod tests {
             status_from_hook(
                 BackgroundWait,
                 at(10),
+                true,
                 Some(at(19)),
                 interrupted(at(20)),
                 at(24)
             ),
             AgentStatus::Idle
         );
+        // SOLO: for work that wakes it with a prompt report (subagents), the
+        // wait ends WAIT_QUIET_AFTER after the report, whatever it printed
+        // meanwhile (G87).
+        assert_eq!(
+            status_from_hook(
+                BackgroundWait,
+                at(10),
+                false,
+                Some(at(50)),
+                UserInput::default(),
+                at(9 + wait)
+            ),
+            AgentStatus::Working
+        );
+        assert_eq!(
+            status_from_hook(
+                BackgroundWait,
+                at(10),
+                false,
+                Some(at(50)),
+                UserInput::default(),
+                at(10 + wait)
+            ),
+            AgentStatus::Idle
+        );
+        assert_eq!(
+            status_from_hook(
+                BackgroundWait,
+                at(10),
+                false,
+                Some(at(5 + wait)),
+                typed(at(5 + wait)),
+                at(10 + wait)
+            ),
+            AgentStatus::Idle
+        );
+        // Esc or Ctrl+C still ends it once it's quiet.
+        assert_eq!(
+            status_from_hook(
+                BackgroundWait,
+                at(10),
+                false,
+                Some(at(19)),
+                interrupted(at(20)),
+                at(24)
+            ),
+            AgentStatus::Idle
+        );
+    }
+
+    /// SOLO: whether output puts off the end of a wait, by what it waits for
+    /// (G87).
+    #[test]
+    fn test_what_a_wait_waits_for_decides_whether_output_counts() {
+        let tasks = |count: usize, listed: &str| {
+            let params: Vec<String> = ["tasks", "1", "", "", &count.to_string(), listed]
+                .iter()
+                .map(|param| param.to_string())
+                .collect();
+            AgentBackgroundTasks::parse(&params).expect("not parsed")
+        };
+        // Not listed (an older hook): as before.
+        assert!(wait_counts_output(None));
+        // Subagents wake it with a prompt report; ended tasks don't count.
+        assert!(!wait_counts_output(Some(&tasks(1, "subagent:running"))));
+        assert!(!wait_counts_output(Some(&tasks(
+            2,
+            "subagent:running,shell:completed"
+        ))));
+        // Commands, monitors and others may not.
+        assert!(wait_counts_output(Some(&tasks(1, "shell:running"))));
+        assert!(wait_counts_output(Some(&tasks(1, "monitor:running"))));
+        assert!(wait_counts_output(Some(&tasks(
+            2,
+            "subagent:running,workflow:pending"
+        ))));
+        // Some not listed may be anything.
+        assert!(wait_counts_output(Some(&tasks(30, "subagent:running"))));
     }
 
     #[test]
@@ -1824,21 +2033,21 @@ mod tests {
             ..UserInput::default()
         };
         assert_eq!(
-            status_from_hook(PromptSubmitted, at(10), Some(at(19)), scrolled, at(60)),
+            status_from_hook(PromptSubmitted, at(10), false, Some(at(19)), scrolled, at(60)),
             AgentStatus::Working
         );
         assert_eq!(
-            quiet_deadline(Some((PromptSubmitted, at(10))), Some(at(19)), scrolled),
+            quiet_deadline(Some((PromptSubmitted, at(10), false)), Some(at(19)), scrolled),
             None
         );
         // Typing the next prompt while it works.
         assert_eq!(
-            status_from_hook(PromptSubmitted, at(10), Some(at(19)), typed(at(20)), at(60)),
+            status_from_hook(PromptSubmitted, at(10), false, Some(at(19)), typed(at(20)), at(60)),
             AgentStatus::Working
         );
         // Scrolling doesn't answer a question either.
         assert_eq!(
-            status_from_hook(NeedsInput, at(10), Some(at(21)), scrolled, at(60)),
+            status_from_hook(NeedsInput, at(10), false, Some(at(21)), scrolled, at(60)),
             AgentStatus::NeedsInput
         );
     }
@@ -1856,33 +2065,43 @@ mod tests {
         assert_eq!(quiet_deadline(None, None, typed(at(20))), None);
         // With reports, only after an answer since the last one.
         assert_eq!(
-            quiet_deadline(Some((NeedsInput, at(10))), Some(at(30)), typed(at(5))),
+            quiet_deadline(Some((NeedsInput, at(10), false)), Some(at(30)), typed(at(5))),
             None
         );
         assert_eq!(
-            quiet_deadline(Some((NeedsInput, at(10))), Some(at(30)), typed(at(20))),
+            quiet_deadline(Some((NeedsInput, at(10), false)), Some(at(30)), typed(at(20))),
             Some(at(33))
         );
         assert_eq!(
-            quiet_deadline(Some((NeedsInput, at(10))), None, typed(at(20))),
+            quiet_deadline(Some((NeedsInput, at(10), false)), None, typed(at(20))),
             Some(at(23))
         );
         assert_eq!(
-            quiet_deadline(Some((PromptSubmitted, at(10))), None, interrupted(at(20))),
+            quiet_deadline(Some((PromptSubmitted, at(10), false)), None, interrupted(at(20))),
             Some(at(23))
         );
         // Waiting for its work in the background: after a long quiet since
         // the report or its last output, or the usual one after Esc.
         assert_eq!(
-            quiet_deadline(Some((BackgroundWait, at(10))), None, typed(at(20))),
+            quiet_deadline(Some((BackgroundWait, at(10), true)), None, typed(at(20))),
             Some(at(10) + WAIT_QUIET_AFTER)
         );
         assert_eq!(
-            quiet_deadline(Some((BackgroundWait, at(10))), Some(at(40)), typed(at(20))),
+            quiet_deadline(Some((BackgroundWait, at(10), true)), Some(at(40)), typed(at(20))),
             Some(at(40) + WAIT_QUIET_AFTER)
         );
         assert_eq!(
-            quiet_deadline(Some((BackgroundWait, at(10))), None, interrupted(at(20))),
+            quiet_deadline(Some((BackgroundWait, at(10), true)), None, interrupted(at(20))),
+            Some(at(23))
+        );
+        // SOLO: or since the report alone, for work that wakes it with a
+        // prompt report (G87).
+        assert_eq!(
+            quiet_deadline(Some((BackgroundWait, at(10), false)), Some(at(40)), typed(at(20))),
+            Some(at(10) + WAIT_QUIET_AFTER)
+        );
+        assert_eq!(
+            quiet_deadline(Some((BackgroundWait, at(10), false)), None, interrupted(at(20))),
             Some(at(23))
         );
     }
@@ -2074,6 +2293,7 @@ mod tests {
                         raw_session_id: None,
                         agent: Some("codex".to_string()),
                         working_directory: None,
+                        background_tasks: None,
                     },
                     window,
                     cx,
@@ -2553,6 +2773,195 @@ mod tests {
             assert_eq!(status(&view, cx), Some(AgentStatus::Finished));
             assert_eq!(ends.get(), 1);
             assert_eq!(notifications(&view, cx), 1);
+        }
+
+        /// The agent's reports as its hook writes them, with the terminal's
+        /// key: the background-tasks report, if any, then the report.
+        fn report(terminal: &Entity<Terminal>, reports: &[&str], cx: &mut VisualTestContext) {
+            let output: String = reports
+                .iter()
+                .map(|report| format!("\x1b]6973;agent;nonce=g87;{report}\x07"))
+                .collect();
+            write(terminal, output.as_bytes(), cx);
+        }
+
+        /// Claude Code runs in a terminal Solo set up (its shell has the key
+        /// `g87`), nobody looks at, and reported a prompt as its hook does.
+        async fn claude_turn_under_way(cx: &mut TestAppContext) -> Turn {
+            let (project, _workspace, window) = init_test_with_window(cx).await;
+            let (_, terminal, view) = add_display_only_terminal(&project, window, false, false, cx);
+            add_display_only_terminal(&project, window, true, false, cx);
+            let mut cx = VisualTestContext::from_window(window.into(), cx);
+            let ends = Rc::new(Cell::new(0));
+            cx.update(|_, cx| {
+                let ends = ends.clone();
+                cx.subscribe(&view, move |_, event: &AgentTurnEvent, _| {
+                    if *event == AgentTurnEvent::Ended {
+                        ends.set(ends.get() + 1);
+                    }
+                })
+                .detach();
+            });
+            terminal.update(&mut cx, |terminal, _| terminal.set_shell_nonce("g87"));
+            write(&terminal, PROMPT, &mut cx);
+            write(
+                &terminal,
+                b"claude\r\n\x1b]633;E;claude;g87\x07\x1b]133;C\x07",
+                &mut cx,
+            );
+            report(&terminal, &["prompt;1"], &mut cx);
+            assert_eq!(status(&view, &mut cx), Some(AgentStatus::Working));
+            Turn {
+                terminal,
+                view,
+                ends,
+                cx,
+            }
+        }
+
+        /// Makes the agent's last hook report count as `by` older, not its
+        /// output.
+        fn backdate_report(view: &Entity<TerminalView>, by: Duration, cx: &mut VisualTestContext) {
+            view.update(cx, |view, _| {
+                let hook = view.agent_activity.hook.as_mut().expect("no report");
+                hook.received_at = hook.received_at.checked_sub(by).expect("too far back");
+            });
+        }
+
+        fn why(view: &Entity<TerminalView>, chinese: bool, cx: &mut VisualTestContext) -> String {
+            view.read_with(cx, |view, _| {
+                view.agent_status_explanation()
+                    .expect("no agent")
+                    .text(chinese)
+            })
+        }
+
+        /// SOLO: Claude Code waits for a subagent, which wakes it with a
+        /// prompt report: its output meanwhile (the summary it shows when
+        /// you come back) doesn't put off the wait's end, 10 minutes after
+        /// the report, which isn't notified; waking it starts a turn as
+        /// usual, whose stop is notified once (G87).
+        #[gpui::test]
+        async fn test_output_doesnt_put_off_a_wait_for_subagents(cx: &mut TestAppContext) {
+            let Turn {
+                terminal,
+                view,
+                ends,
+                mut cx,
+            } = claude_turn_under_way(cx).await;
+            let cx = &mut cx;
+            report(
+                &terminal,
+                &["tasks;2;;;2;subagent:running,shell:completed", "wait;2"],
+                cx,
+            );
+            assert_eq!(status(&view, cx), Some(AgentStatus::Working));
+            // It prints a while later, and 10 minutes after its report it
+            // counts as stopped all the same.
+            printed(&view, cx);
+            backdate_report(&view, WAIT_QUIET_AFTER - Duration::from_secs(60), cx);
+            printed(&view, cx);
+            assert_eq!(status(&view, cx), Some(AgentStatus::Working));
+            backdate_report(&view, Duration::from_secs(61), cx);
+            assert_ne!(status(&view, cx), Some(AgentStatus::Working));
+            assert_eq!(ends.get(), 1);
+            assert_eq!(notifications(&view, cx), 0);
+            // "Why" says what it waits for, and how the wait ends.
+            let text = why(&view, true, cx);
+            assert!(
+                text.contains(
+                    "等后台任务：subagent:running,shell:completed（从上报起满 10 分钟算空闲"
+                ),
+                "{text}"
+            );
+
+            // The subagent wakes it: a new turn, whose stop is notified once.
+            report(&terminal, &["prompt;3"], cx);
+            assert_eq!(status(&view, cx), Some(AgentStatus::Working));
+            report(&terminal, &["stop;4"], cx);
+            assert_eq!(status(&view, cx), Some(AgentStatus::Finished));
+            assert_eq!(ends.get(), 2);
+            assert_eq!(notifications(&view, cx), 1);
+            assert!(!why(&view, false, cx).contains("background tasks"));
+        }
+
+        /// SOLO: a wait for a command in the background, which may wake
+        /// Claude Code without a prompt report, goes by its output as before
+        /// (G87).
+        #[gpui::test]
+        async fn test_output_puts_off_a_wait_for_commands(cx: &mut TestAppContext) {
+            let Turn {
+                terminal,
+                view,
+                ends,
+                mut cx,
+            } = claude_turn_under_way(cx).await;
+            let cx = &mut cx;
+            report(
+                &terminal,
+                &["tasks;2;;;2;subagent:running,shell:running", "wait;2"],
+                cx,
+            );
+            backdate_report(&view, WAIT_QUIET_AFTER + Duration::from_secs(1), cx);
+            printed(&view, cx);
+            assert_eq!(status(&view, cx), Some(AgentStatus::Working));
+            assert!(
+                why(&view, false, cx).contains(
+                    "Waiting for background tasks: subagent:running,shell:running (idle after 10 minutes without output)"
+                ),
+                "{}",
+                why(&view, false, cx)
+            );
+            assert_eq!(ends.get(), 0);
+        }
+
+        /// SOLO: Claude Code stops with only tasks that ended in its list (a
+        /// foreground subagent that finished): the turn ends at once, and
+        /// "why" says what it listed (G87).
+        #[gpui::test]
+        async fn test_a_stop_listing_only_ended_tasks_ends_the_turn(cx: &mut TestAppContext) {
+            let Turn {
+                terminal,
+                view,
+                ends,
+                mut cx,
+            } = claude_turn_under_way(cx).await;
+            let cx = &mut cx;
+            report(
+                &terminal,
+                &["tasks;2;;;1;subagent:completed", "stop;2"],
+                cx,
+            );
+            assert_eq!(status(&view, cx), Some(AgentStatus::Finished));
+            assert_eq!(ends.get(), 1);
+            assert_eq!(notifications(&view, cx), 1);
+            let text = why(&view, true, cx);
+            assert!(text.contains("停止（本轮结束）"), "{text}");
+            assert!(
+                text.contains("后台任务都已结束，不算在等：subagent:completed"),
+                "{text}"
+            );
+        }
+
+        /// SOLO: a wait from an older hook, without the list: as before,
+        /// and "why" says it wasn't listed (G87).
+        #[gpui::test]
+        async fn test_a_wait_without_its_list_goes_by_output(cx: &mut TestAppContext) {
+            let Turn {
+                terminal,
+                view,
+                ends,
+                mut cx,
+            } = claude_turn_under_way(cx).await;
+            let cx = &mut cx;
+            report(&terminal, &["wait;2"], cx);
+            backdate_report(&view, WAIT_QUIET_AFTER + Duration::from_secs(1), cx);
+            printed(&view, cx);
+            assert_eq!(status(&view, cx), Some(AgentStatus::Working));
+            let text = why(&view, true, cx);
+            assert!(text.contains("等后台任务（本轮未结束）"), "{text}");
+            assert!(text.contains("hook 没有列出是哪些"), "{text}");
+            assert_eq!(ends.get(), 0);
         }
 
         #[gpui::test]

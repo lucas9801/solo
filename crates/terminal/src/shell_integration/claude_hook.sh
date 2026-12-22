@@ -8,12 +8,22 @@
 exec 2>/dev/null
 kind=$1
 # A stop while work goes on in the background (a non-empty background_tasks
-# list), which starts Claude again when it finishes: the turn goes on.
+# list), which starts Claude again when it finishes: the turn goes on. Unless
+# each task (only tasks have a type and a status) has a status that says it
+# ended.
 if [ "$kind" = stop ]; then
     input=$(cat)
     if printf '%s' "$input" | grep -q '"hook_event_name"[[:space:]]*:[[:space:]]*"Stop"' &&
         printf '%s' "$input" | grep -q '"background_tasks"[[:space:]]*:[[:space:]]*\[[[:space:]]*{'; then
         kind=wait
+        statuses=$(printf '%s' "$input" | grep -o '"status"[[:space:]]*:[[:space:]]*"[^"]*"' |
+            sed 's/.*"\([^"]*\)"$/\1/' | tr 'A-Z' 'a-z')
+        types=$(($(printf '%s' "$input" | grep -o '"type"[[:space:]]*:' | wc -l)))
+        if [ -n "$statuses" ] &&
+            [ $(($(printf '%s\n' "$statuses" | wc -l))) -ge "$types" ] &&
+            ! printf '%s\n' "$statuses" | grep -qv -x -e completed -e failed -e killed -e stopped -e cancelled -e canceled; then
+            kind=stop
+        fi
     fi
 else
     cat >/dev/null

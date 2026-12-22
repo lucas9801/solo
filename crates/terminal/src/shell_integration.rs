@@ -1666,6 +1666,130 @@ impl AgentModelSwitch {
     }
 }
 
+/// SOLO: The kind of the report of what Claude Code listed in the
+/// background when it stopped: `OSC 6973 ; agent ; nonce=<nonce> ; tasks ;
+/// <order> ; <session id> ; <agent> ; <count> ; <type>:<status>,...`, sent by
+/// Solo's hook right before the `wait` or `stop` it explains, with the same
+/// order (see [`AgentBackgroundTasks`]).
+pub const AGENT_TASKS_REPORT: &str = "tasks";
+
+/// SOLO: The statuses of a background task that has ended; any other counts
+/// as going on. Kept in step with the hook program's (`solo_agent_hook`).
+pub const ENDED_TASK_STATUSES: [&str; 6] = [
+    "completed",
+    "failed",
+    "killed",
+    "stopped",
+    "cancelled",
+    "canceled",
+];
+
+/// SOLO: The types of background task that start a new turn, reported by a
+/// prompt (`UserPromptSubmit`), when they wake Claude Code: per its hooks
+/// documentation, a background subagent reporting back. For others
+/// (commands, monitors, workflows, ...) that isn't documented, so a wait for
+/// them also goes by the agent's output.
+pub const TASKS_WAKING_WITH_A_PROMPT: [&str; 1] = ["subagent"];
+
+/// SOLO: The most tasks a background-tasks report lists.
+const MAX_LISTED_TASKS: usize = 20;
+
+/// SOLO: What Claude Code listed in the background when it stopped: each
+/// task's type and status, as its hook reported them, and how many there
+/// were (more than are listed, when there were many).
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct AgentBackgroundTasks {
+    /// The order of the report, the same as the `wait` or `stop` it explains.
+    pub sent_at_ms: Option<u64>,
+    pub raw_session_id: Option<String>,
+    pub count: usize,
+    /// Each task's type and status.
+    pub tasks: Vec<(String, String)>,
+}
+
+impl AgentBackgroundTasks {
+    /// Parses the parameters after the nonce, if it's a background-tasks
+    /// report.
+    pub fn parse(params: &[String]) -> Option<Self> {
+        let (kind, rest) = params.split_first()?;
+        if kind.trim() != AGENT_TASKS_REPORT {
+            return None;
+        }
+        let count = rest.get(3)?.trim().parse::<usize>().ok()?;
+        let listed = rest.get(4..).map(|rest| rest.join(";")).unwrap_or_default();
+        let clean = |text: &str| -> String {
+            let text: String = text
+                .trim()
+                .chars()
+                .filter(|&c| c.is_ascii_alphanumeric() || matches!(c, ' ' | '-' | '_' | '.' | '?'))
+                .take(32)
+                .collect();
+            if text.is_empty() {
+                "?".to_string()
+            } else {
+                text
+            }
+        };
+        let tasks: Vec<(String, String)> = listed
+            .split(',')
+            .filter(|task| !task.trim().is_empty())
+            .take(MAX_LISTED_TASKS)
+            .map(|task| match task.split_once(':') {
+                Some((kind, status)) => (clean(kind), clean(status)),
+                None => (clean(task), "?".to_string()),
+            })
+            .collect();
+        Some(Self {
+            sent_at_ms: rest.first().and_then(|sent_at| sent_at.trim().parse().ok()),
+            raw_session_id: rest
+                .get(1)
+                .map(|id| id.trim())
+                .filter(|id| is_session_id(id))
+                .map(str::to_string),
+            count: count.max(tasks.len()),
+            tasks,
+        })
+    }
+
+    /// Whether a task with `status` has ended.
+    pub fn is_ended(status: &str) -> bool {
+        ENDED_TASK_STATUSES.contains(&status.trim().to_ascii_lowercase().as_str())
+    }
+
+    /// Whether any task still goes on, as far as the statuses tell (one not
+    /// listed may).
+    pub fn any_in_progress(&self) -> bool {
+        self.count > self.tasks.len()
+            || self.tasks.iter().any(|(_, status)| !Self::is_ended(status))
+    }
+
+    /// Whether every task that goes on starts a new turn with a prompt when
+    /// it wakes the agent (see [`TASKS_WAKING_WITH_A_PROMPT`]); not when one
+    /// isn't listed.
+    pub fn all_wake_with_a_prompt(&self) -> bool {
+        self.count <= self.tasks.len()
+            && self
+                .tasks
+                .iter()
+                .filter(|(_, status)| !Self::is_ended(status))
+                .all(|(kind, _)| TASKS_WAKING_WITH_A_PROMPT.contains(&kind.as_str()))
+    }
+
+    /// The tasks as `<type>:<status>,...`, and `(+N)` for those not listed.
+    pub fn summary(&self) -> String {
+        let mut summary = self
+            .tasks
+            .iter()
+            .map(|(kind, status)| format!("{kind}:{status}"))
+            .collect::<Vec<_>>()
+            .join(",");
+        if self.count > self.tasks.len() {
+            summary = format!("{summary} (+{})", self.count - self.tasks.len());
+        }
+        summary
+    }
+}
+
 /// SOLO: What an AI agent's hook reported it's doing.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum AgentHookKind {
@@ -1745,6 +1869,10 @@ pub struct AgentHook {
     /// Where the agent works, which can differ from where the shell is (a
     /// session resumed from another folder, say).
     pub working_directory: Option<PathBuf>,
+    /// SOLO: What Claude Code listed in the background with this `wait` or
+    /// `stop`, from the report right before it; `None` without one (from an
+    /// older hook, or another agent).
+    pub background_tasks: Option<AgentBackgroundTasks>,
 }
 
 /// Longest agent name a report can give.
@@ -1787,7 +1915,23 @@ impl AgentHook {
             raw_session_id,
             agent,
             working_directory,
+            background_tasks: None,
         })
+    }
+
+    /// SOLO: Takes `tasks`, the background-tasks report that came right
+    /// before this one, if it explains it: a `wait` or `stop` with the same
+    /// order and session.
+    pub fn explained_by(mut self, tasks: Option<AgentBackgroundTasks>) -> Self {
+        self.background_tasks = tasks.filter(|tasks| {
+            matches!(
+                self.kind,
+                AgentHookKind::BackgroundWait | AgentHookKind::Stopped
+            ) && tasks.sent_at_ms.is_some()
+                && tasks.sent_at_ms == self.sent_at_ms
+                && tasks.raw_session_id == self.raw_session_id
+        });
+        self
     }
 }
 
@@ -2334,6 +2478,28 @@ mod tests {
                 "stop",
                 r#"{"hook_event_name":"Stop","background_tasks":[],"session_crons":[{"id":"c1"}]}"#,
                 "stop",
+            ),
+            // SOLO: tasks that ended don't count; ones not known, or
+            // without a status, do (G87).
+            (
+                "stop",
+                r#"{"hook_event_name":"Stop","last_assistant_message":"said \"status\": \"running\"","background_tasks":[{"id":"a1","type":"subagent","status":"completed"},{"id":"b1","type":"shell","status":"Killed"}],"session_crons":[]}"#,
+                "stop",
+            ),
+            (
+                "stop",
+                r#"{"hook_event_name":"Stop","background_tasks":[{"id":"a1","type":"subagent","status":"completed"},{"id":"b1","type":"shell","status":"running"}]}"#,
+                "wait",
+            ),
+            (
+                "stop",
+                r#"{"hook_event_name":"Stop","background_tasks":[{"id":"t1","type":"teammate","status":"paused"}]}"#,
+                "wait",
+            ),
+            (
+                "stop",
+                r#"{"hook_event_name":"Stop","background_tasks":[{"id":"a1","type":"subagent","status":"completed"},{"id":"b1","type":"shell"}]}"#,
+                "wait",
             ),
             ("stop", r#"{"hook_event_name":"Stop"}"#, "stop"),
             ("stop", "not JSON", "stop"),
@@ -3556,6 +3722,114 @@ mod tests {
         assert_ne!(env.get(SHELL_NONCE_ENV), Some(&nonce));
     }
 
+    /// SOLO: the report of what Claude Code listed in the background (G87).
+    #[test]
+    fn parses_background_tasks_reports() {
+        let params = |params: &[&str]| -> Vec<String> {
+            params.iter().map(|param| param.to_string()).collect()
+        };
+        let tasks = AgentBackgroundTasks::parse(&params(&[
+            "tasks",
+            "17",
+            "s1",
+            "",
+            "3",
+            "subagent:completed,shell:running,cloud session:Pending",
+        ]))
+        .expect("not parsed");
+        assert_eq!(tasks.sent_at_ms, Some(17));
+        assert_eq!(tasks.raw_session_id.as_deref(), Some("s1"));
+        assert_eq!(tasks.count, 3);
+        assert_eq!(
+            tasks.summary(),
+            "subagent:completed,shell:running,cloud session:Pending"
+        );
+        assert!(tasks.any_in_progress());
+        assert!(!tasks.all_wake_with_a_prompt());
+        // Only ended ones, whatever their case.
+        let ended = AgentBackgroundTasks::parse(&params(&[
+            "tasks",
+            "1",
+            "",
+            "",
+            "4",
+            "subagent:Completed,shell:failed,shell:killed,monitor:stopped",
+        ]))
+        .unwrap();
+        assert!(!ended.any_in_progress());
+        // A status not known, or none: going on.
+        for listed in ["teammate:paused", "shell:?", "shell", "workflow:"] {
+            let tasks =
+                AgentBackgroundTasks::parse(&params(&["tasks", "1", "", "", "1", listed])).unwrap();
+            assert!(tasks.any_in_progress(), "{listed}");
+        }
+        // Subagents alone start a turn with a prompt when they wake Claude.
+        let subagents = AgentBackgroundTasks::parse(&params(&[
+            "tasks",
+            "1",
+            "",
+            "",
+            "2",
+            "subagent:running,shell:completed",
+        ]))
+        .unwrap();
+        assert!(subagents.all_wake_with_a_prompt());
+        // More than were listed: those not listed may go on, and may be
+        // anything.
+        let many =
+            AgentBackgroundTasks::parse(&params(&["tasks", "1", "", "", "25", "subagent:completed"]))
+                .unwrap();
+        assert!(many.any_in_progress());
+        assert!(!many.all_wake_with_a_prompt());
+        assert_eq!(many.summary(), "subagent:completed (+24)");
+        // Not a tasks report, or without a count.
+        assert_eq!(
+            AgentBackgroundTasks::parse(&params(&["wait", "1", "", "", "1", "shell:running"])),
+            None
+        );
+        assert_eq!(AgentBackgroundTasks::parse(&params(&["tasks", "1"])), None);
+        assert_eq!(
+            AgentBackgroundTasks::parse(&params(&["tasks", "1", "", "", "x", "shell:running"])),
+            None
+        );
+        // An older Solo takes it for no report at all.
+        assert_eq!(AgentHook::parse(&params(&["tasks", "1", "", "", "1", "shell:running"])), None);
+
+        // It explains the wait or stop with the same order and session only.
+        let wait = AgentHook::parse(&params(&["wait", "17", "s1"])).unwrap();
+        assert_eq!(
+            wait.clone().explained_by(Some(tasks.clone())).background_tasks,
+            Some(tasks.clone())
+        );
+        let other = AgentHook::parse(&params(&["wait", "18", "s1"])).unwrap();
+        assert_eq!(other.explained_by(Some(tasks.clone())).background_tasks, None);
+        let prompt = AgentHook::parse(&params(&["prompt", "17", "s1"])).unwrap();
+        assert_eq!(prompt.explained_by(Some(tasks.clone())).background_tasks, None);
+        // The older format: a wait alone.
+        assert_eq!(wait.explained_by(None).background_tasks, None);
+    }
+
+    /// SOLO: the hook program and Solo agree on which statuses have ended.
+    #[test]
+    fn hook_program_ends_the_same_task_statuses() {
+        let program = include_str!("../../solo_agent_hook/src/main.rs");
+        let header = format!(
+            "const ENDED_TASK_STATUSES: [&str; {}] = [",
+            ENDED_TASK_STATUSES.len()
+        );
+        let list = program
+            .split_once(&header)
+            .and_then(|(_, rest)| rest.split_once("];"))
+            .map(|(list, _)| list)
+            .expect("the hook program has no list of the same length");
+        for status in ENDED_TASK_STATUSES {
+            assert!(
+                list.contains(&format!("\"{status}\",")),
+                "the hook program doesn't end {status}"
+            );
+        }
+    }
+
     #[test]
     fn parses_agent_hooks() {
         let params = |params: &[&str]| -> Vec<String> {
@@ -3570,6 +3844,7 @@ mod tests {
                 raw_session_id: None,
                 agent: None,
                 working_directory: None,
+                background_tasks: None,
             })
         );
         // `date` without %N leaves the time out.
@@ -3582,6 +3857,7 @@ mod tests {
                 raw_session_id: None,
                 agent: None,
                 working_directory: None,
+                background_tasks: None,
             })
         );
         // The session id, added at the end.

@@ -78,9 +78,10 @@ ESC ] 6973 ; agent ; nonce=<nonce> ; <kind> ; <order> ; <session id> ; <agent> ;
 - `<kind>`: `prompt` (or `working`), `input` (or `blocked`), `stop`,
   `idle` (still waiting after a stop), `start`, `wait` (the agent answered,
   but work it runs in the background goes on and will start it again: still
-  working, and an `idle` after it doesn't end the turn; after 10 minutes
-  without output it counts as stopped, without a notification, in case that
-  work never ends, such as a dev server).
+  working, and an `idle` after it doesn't end the turn; 10 minutes after the
+  report it counts as stopped, without a notification, in case that work
+  never ends, such as a dev server; output meanwhile puts that off only when
+  the work may start the agent again without a `prompt` report, see below).
 - `<order>`: the `--seq` above, decimal; may be empty.
 - `<session id>`: a UUID such as `0f6ed4b2-755b-4e18-8bd1-f60252548036`, or
   another id of up to 128 letters, digits, `-` or `_`; may be empty.
@@ -119,9 +120,26 @@ tool that writes files: the file in its arguments (`file_path`, `path`,
 Solo's own hook for Claude Code, Codex and Copilot CLI sends
 `ESC ] 6973 ; agent ; nonce=<nonce> ; <kind> ; <ms since the epoch> ; <session id> ; <agent> ; <directory> BEL`,
 with the directory from the hook's `cwd`, which is the same format. For
-Claude Code's `Stop` with a non-empty `background_tasks` list (background
-commands, subagents, monitors), it sends `wait` instead of `stop`; scheduled
-prompts (`session_crons`) don't count.
+Claude Code's `Stop` whose `background_tasks` list (background commands,
+subagents, monitors) has a task still going on, it sends `wait` instead of
+`stop`: a task whose `status` is `completed`, `failed`, `killed`, `stopped`,
+`cancelled` or `canceled` has ended; any other status, or none, counts as
+going on. Scheduled prompts (`session_crons`) don't count.
+
+Before a `wait` or `stop` for a `Stop` with a non-empty list, it sends what
+the list holds, each task's type and status only (not its description or
+command):
+`ESC ] 6973 ; agent ; nonce=<nonce> ; tasks ; <ms since the epoch> ; <session id> ; <agent> ; <count> ; <type>:<status>,... BEL`,
+with the same time and session as the report it explains, at most 20 tasks
+listed and `<count>` of them all; each type and status has only letters,
+digits, spaces, `-`, `_` and `.`, and `?` stands for a missing one. Solo shows
+it in `solo-cli agent why` and writes it to its log. A wait whose tasks still
+going on are all subagents, which start Claude Code again with a `prompt`
+report (its `UserPromptSubmit` hook runs for a background subagent reporting
+back), ends 10 minutes after the report whatever Claude prints meanwhile;
+for other tasks (background commands, monitors), and a wait without the
+list, output puts the end off as before. An older Solo ignores the `tasks`
+report.
 
 ## How fast the model answers
 

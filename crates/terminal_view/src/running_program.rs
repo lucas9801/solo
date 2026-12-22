@@ -417,6 +417,7 @@ mod tests {
                     raw_session_id: None,
                     agent: None,
                     working_directory: None,
+                    background_tasks: None,
                 },
                 window,
                 cx,

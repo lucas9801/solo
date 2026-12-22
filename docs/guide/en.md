@@ -182,8 +182,12 @@ work or question on it, Solo counts the turn as ended, as if it had stopped.
 When Claude Code answers while work it started in the background (a
 background command, a subagent) goes on, the turn isn't over: the tab keeps
 showing working until that work is done and Claude has answered again.
-If the terminal stays quiet for 10 minutes meanwhile (a dev server left
-running never ends), the turn counts as ended, without a notification.
+Tasks Claude Code lists as already ended (a subagent that completed) don't
+count. 10 minutes after Claude said it waits (a dev server left running never
+ends), the turn counts as ended, without a notification; while it waits for a
+background command or monitor, that's 10 minutes without output instead.
+`solo-cli agent why` shows what it waits for, such as
+`subagent:running,shell:completed`.
 Commands that don't run a session, such as `codex login`, `claude doctor` or
 `claude --version`, get no agent status. A
 notification when an agent stops after working for a while is off by
