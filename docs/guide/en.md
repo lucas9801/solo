@@ -752,7 +752,12 @@ where you were typing. It never presses Enter for you.
 - Closing a terminal or a window while an agent runs asks first
   (`terminal.confirm_close`, `"agents"` by default).
 - After a restart, a terminal that was running an agent and couldn't be kept
-  offers to continue its session (for example `claude --continue`).
+  offers to continue its session (for example `claude --resume <session id>`).
+  Claude Code, Codex and Copilot CLI continue the session their hooks reported
+  in that terminal, so several in one folder each get their own, and it
+  follows `/clear` or a switch to another session. A session nothing was sent
+  in yet offers only Dismiss. One saved before this, or with no hook report,
+  continues the folder's most recent session as before.
 - Closing the last terminal keeps the terminal column open, with buttons for a
   new terminal (Ctrl+Shift+`), one for each of the first four agents installed
   (in the order Claude Code, Codex, Gemini CLI, Copilot CLI, OpenCode, Qwen
@@ -888,7 +893,7 @@ where the running Solo can't see.
 | Where the status comes from | hooks; exact | hooks (OpenCode: a plugin); exact (Codex: after you trust them once) | its screen, with per-agent rules; may lag a moment | its output |
 | Per-turn review and roll back | yes | yes | yes, turns read from the screen | no |
 | Timeline, session title, token use | yes | Codex: yes (its first prompt as the title); Copilot CLI, OpenCode: no | no | no |
-| Continue the session after a restart | yes (`--continue`) | yes (`codex resume --last`, `copilot --continue`, `opencode --session <id>`) | yes, with each one's resume option (not qwen or amp) | no |
+| Continue the session after a restart | yes (`--resume <id>`) | yes (`codex resume <id>`, `copilot --resume=<id>`, `opencode --session <id>`) | yes, with each one's resume option (not qwen or amp) | no |
 | Agent tasks | the default command | set `agent_task_command` to it | same | same |
 
 For agents without hooks, Solo reads the status from the terminal: a spinner

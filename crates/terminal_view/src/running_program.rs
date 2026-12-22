@@ -446,6 +446,7 @@ mod tests {
             command: "claude --continue".to_string(),
             working_directory: None,
             session_id: None,
+            no_conversation: false,
         };
 
         // Restored after a first restart, from the saved terminal.

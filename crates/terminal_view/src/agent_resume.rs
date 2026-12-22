@@ -11,7 +11,11 @@ use std::{path::PathBuf, time::Instant};
 use gpui::{AnyElement, Context, Focusable as _, Window};
 use serde::{Deserialize, Serialize};
 use settings::Settings as _;
-use terminal::{Modes, terminal_settings::TerminalSettings};
+use terminal::{
+    Modes,
+    shell_integration::{AgentHookKind, AgentSessionId},
+    terminal_settings::TerminalSettings,
+};
 use ui::{Button, ButtonStyle, prelude::*};
 use util::ResultExt as _;
 
@@ -26,6 +30,12 @@ pub(crate) struct AgentSession {
     /// session by its id (see [`RESUME_BY_ID`]).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub session_id: Option<String>,
+    /// SOLO: for agents that resume by id only a session with a prompt in it
+    /// ([`RESUME_AFTER_A_PROMPT`]): the session the hook last reported has
+    /// none yet (just started, or after `/clear`). Nothing to continue then:
+    /// the most recent session may be another terminal's.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub no_conversation: bool,
 }
 
 impl AgentSession {
@@ -35,6 +45,55 @@ impl AgentSession {
 
     pub(crate) fn from_json(json: &str) -> Option<Self> {
         serde_json::from_str(json).log_err()
+    }
+
+    /// SOLO: The command that continues this session, if there's one.
+    pub(crate) fn resume_command(&self) -> Option<String> {
+        if self.no_conversation {
+            return None;
+        }
+        resume_command(&self.command, self.session_id.as_deref())
+    }
+
+    /// SOLO: The agent's hook reported `kind` in session `session_id`:
+    /// keeps the id for agents that resume by it. Returns whether what's
+    /// saved changed.
+    fn session_reported(&mut self, session_id: &str, kind: AgentHookKind) -> bool {
+        let Some((_, name)) = program(&self.command) else {
+            return false;
+        };
+        if !RESUME_BY_ID.iter().any(|(agent, _)| *agent == name) {
+            return false;
+        }
+        let saved = self.session_id.as_deref() == Some(session_id);
+        if !RESUME_AFTER_A_PROMPT.contains(&name.as_str()) {
+            if saved {
+                return false;
+            }
+            self.session_id = Some(session_id.to_string());
+            return true;
+        }
+        // A prompt was sent in it: a turn started or ended.
+        let has_conversation = matches!(
+            kind,
+            AgentHookKind::PromptSubmitted | AgentHookKind::Stopped | AgentHookKind::BackgroundWait
+        );
+        if has_conversation {
+            if saved && !self.no_conversation {
+                return false;
+            }
+            self.session_id = Some(session_id.to_string());
+            self.no_conversation = false;
+            return true;
+        }
+        // Another session, with no prompt known in it yet (started, cleared,
+        // switched to): until one comes, nothing to continue.
+        if saved || (self.session_id.is_none() && self.no_conversation) {
+            return false;
+        }
+        self.session_id = None;
+        self.no_conversation = true;
+        true
     }
 }
 
@@ -99,7 +158,53 @@ const RESUME_BY_ID: &[(&str, &str)] = &[
     ("kimi", "--session"),
     // MastraCode: `mastracode resume <thread id>`.
     ("mastracode", "resume"),
+    // SOLO: with several of them in one folder, the most recent session may
+    // be another terminal's.
+    // Claude Code CLI reference: `--resume` resumes a session by its ID,
+    // which it keeps unless `--fork-session`; its hooks' `session_id`.
+    ("claude", "--resume"),
+    // Codex CLI reference: `codex resume <SESSION_ID>`; its hooks'
+    // `session_id`, the id in the session's file name.
+    ("codex", "resume"),
+    // Copilot CLI command reference: `--resume[=VALUE]`, a session ID (its
+    // value only after `=`); its hooks' `session_id`, in Claude Code's
+    // format (Solo's plugin names its events that way).
+    ("copilot", "--resume="),
 ];
+
+/// SOLO: Agents of [`RESUME_BY_ID`] whose session can be resumed by its id
+/// only once a prompt was sent in it: Claude Code saves a session's
+/// transcript with its messages, and reports `No conversation found with
+/// session ID` for an id it has none for (sessions docs). The others' docs
+/// don't say, so they're taken the same way.
+const RESUME_AFTER_A_PROMPT: &[&str] = &["claude", "codex", "copilot"];
+
+/// SOLO: The session `command` resumes by its id, as Solo types it for
+/// agents of [`RESUME_AFTER_A_PROMPT`]: one with a prompt in it, since the
+/// agent found it. Claude Code's `--fork-session` starts another.
+fn resumed_session_id(command: &str) -> Option<String> {
+    let (_, name) = program(command)?;
+    if !RESUME_AFTER_A_PROMPT.contains(&name.as_str()) {
+        return None;
+    }
+    let (_, flag) = RESUME_BY_ID.iter().find(|(agent, _)| *agent == name)?;
+    let arguments: Vec<&str> = command.split_whitespace().skip(1).collect();
+    if arguments.contains(&"--fork-session") {
+        return None;
+    }
+    let flag = *flag;
+    let id = if flag.ends_with('=') {
+        arguments
+            .iter()
+            .find_map(|argument| argument.strip_prefix(flag))
+    } else {
+        arguments
+            .iter()
+            .position(|argument| *argument == flag)
+            .and_then(|ix| arguments.get(ix + 1).copied())
+    }?;
+    AgentSessionId::parse(id).map(|_| id.to_string())
+}
 
 /// The program of `command` as typed, and its name, lowercase.
 fn program(command: &str) -> Option<(&str, String)> {
@@ -151,7 +256,11 @@ pub(crate) fn resume_command(command: &str, session_id: Option<&str>) -> Option<
             RESUME_BY_ID
                 .iter()
                 .find(|(agent, _)| *agent == name)
-                .map(|(_, flag)| format!("{program} {flag} {id}"))
+                .map(|(_, flag)| {
+                    // SOLO: a flag whose value is optional takes it after `=`.
+                    let separator = if flag.ends_with('=') { "" } else { " " };
+                    format!("{program} {flag}{separator}{id}")
+                })
         });
     if by_id.is_some() {
         return by_id;
@@ -195,7 +304,9 @@ impl TerminalView {
                 .working_directory
                 .clone()
                 .or_else(|| terminal.working_directory()),
-            session_id: None,
+            // SOLO: resuming one by its id, that one until another's reported.
+            session_id: resumed_session_id(command),
+            no_conversation: false,
         };
         self.agent_resume.recorded = block.started_at;
         self.agent_resume.current = Some(session.clone());
@@ -260,20 +371,20 @@ impl TerminalView {
 
     /// The running agent's hook reported its session: saved with the agent
     /// command, for agents that resume a session by its id.
+    /// SOLO: `kind` tells whether a prompt was sent in it (see
+    /// [`RESUME_AFTER_A_PROMPT`]).
     pub(crate) fn agent_resume_session_reported(
         &mut self,
-        session_id: String,
+        session_id: &str,
+        kind: AgentHookKind,
         cx: &mut Context<Self>,
     ) {
         let Some(session) = self.agent_resume.current.as_mut() else {
             return;
         };
-        let resumes_by_id = program(&session.command)
-            .is_some_and(|(_, name)| RESUME_BY_ID.iter().any(|(agent, _)| *agent == name));
-        if !resumes_by_id || session.session_id.as_deref() == Some(session_id.as_str()) {
+        if !session.session_reported(session_id, kind) {
             return;
         }
-        session.session_id = Some(session_id);
         let session = session.clone();
         self.save_agent_session(Some(session), cx);
     }
@@ -303,9 +414,7 @@ impl TerminalView {
 
     fn continue_agent_session(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         let Some(command) =
-            self.agent_resume.offer.take().and_then(|session| {
-                resume_command(&session.command, session.session_id.as_deref())
-            })
+            self.agent_resume.offer.take().and_then(|session| session.resume_command())
         else {
             return;
         };
@@ -348,8 +457,7 @@ impl TerminalView {
     pub(crate) fn render_agent_resume_bar(&self, cx: &mut Context<Self>) -> Option<AnyElement> {
         let session = self.agent_resume.offer.as_ref()?;
         let name = agent_display_name(&session.command);
-        let can_continue =
-            resume_command(&session.command, session.session_id.as_deref()).is_some();
+        let can_continue = session.resume_command().is_some();
         let text = if util::i18n::is_chinese() {
             format!("上次在这里运行过 {name}")
         } else {
@@ -507,10 +615,177 @@ mod tests {
                 Some(expected)
             );
         }
+        // SOLO: Claude Code, Codex and Copilot CLI by their hooks' id (G88),
+        // also with a full or quoted path and other arguments.
+        let id = "0f6ed4b2-755b-4e18-8bd1-f60252548036";
+        for (command, expected) in [
+            ("claude", format!("claude --resume {id}")),
+            ("claude --model opus", format!("claude --resume {id}")),
+            (
+                r#""C:\tools\claude.exe" --continue"#,
+                format!(r#""C:\tools\claude.exe" --resume {id}"#),
+            ),
+            ("codex", format!("codex resume {id}")),
+            (r"C:\tools\codex.cmd -m o4", format!(r"C:\tools\codex.cmd resume {id}")),
+            ("copilot", format!("copilot --resume={id}")),
+        ] {
+            assert_eq!(
+                resume_command(command, Some(id)).as_deref(),
+                Some(expected.as_str()),
+                "{command}"
+            );
+        }
+        // No id, or one that isn't: the most recent session.
+        assert_eq!(
+            resume_command("claude", None).as_deref(),
+            Some("claude --continue")
+        );
+        assert_eq!(
+            resume_command("claude", Some("x; calc")).as_deref(),
+            Some("claude --continue")
+        );
+        assert_eq!(
+            resume_command("codex", Some("")).as_deref(),
+            Some("codex resume --last")
+        );
+        assert_eq!(
+            resume_command("copilot", Some("a b")).as_deref(),
+            Some("copilot --continue")
+        );
+        // Still not one a shell would take for more.
+        assert_eq!(resume_command("claude&calc", Some(id)), None);
         // Agents that resume by id only when listed.
         assert_eq!(
-            resume_command("claude", Some("0f6ed4b2-755b-4e18-8bd1-f60252548036")).as_deref(),
+            resume_command("cursor-agent", Some(id)).as_deref(),
+            Some("cursor-agent resume")
+        );
+    }
+
+    fn hook_reports(command: &str, reports: &[(AgentHookKind, &str)]) -> AgentSession {
+        let mut session = AgentSession {
+            command: command.into(),
+            working_directory: None,
+            session_id: resumed_session_id(command),
+            no_conversation: false,
+        };
+        for (kind, id) in reports {
+            session.session_reported(id, *kind);
+        }
+        session
+    }
+
+    /// SOLO: Claude Code, Codex and Copilot CLI resume by id a session a
+    /// prompt was sent in, and follow the session as it changes; one with no
+    /// prompt yet has nothing to continue, not the most recent session (G88).
+    #[test]
+    fn test_resume_by_id_after_a_prompt() {
+        use AgentHookKind::*;
+        let a = "0f6ed4b2-755b-4e18-8bd1-f60252548036";
+        let b = "7c5dcf5d-1111-4e18-8bd1-f60252548036";
+        fn resumes(command: &str, reports: &[(AgentHookKind, &str)]) -> Option<String> {
+            hook_reports(command, reports).resume_command()
+        }
+        // Started, nothing sent.
+        assert_eq!(resumes("claude", &[(SessionStarted, a)]), None);
+        assert_eq!(resumes("codex", &[(SessionStarted, a)]), None);
+        assert_eq!(resumes("copilot", &[(SessionStarted, a)]), None);
+        // Waiting a while, or asked for something, doesn't make one.
+        assert_eq!(
+            resumes("claude", &[(SessionStarted, a), (Idle, a), (NeedsInput, a)]),
+            None
+        );
+        // A prompt sent, or a turn ended.
+        assert_eq!(
+            resumes("claude", &[(SessionStarted, a), (PromptSubmitted, a)]).as_deref(),
+            Some(format!("claude --resume {a}").as_str())
+        );
+        assert_eq!(
+            resumes("codex", &[(SessionStarted, a), (Stopped, a)]).as_deref(),
+            Some(format!("codex resume {a}").as_str())
+        );
+        assert_eq!(
+            resumes("claude", &[(BackgroundWait, a)]).as_deref(),
+            Some(format!("claude --resume {a}").as_str())
+        );
+        // `/clear` (or Codex's new session): the new one, once it has a prompt.
+        let cleared = [(PromptSubmitted, a), (Stopped, a), (SessionStarted, b)];
+        assert_eq!(resumes("claude", &cleared), None);
+        assert_eq!(
+            resumes("claude", &[&cleared[..], &[(PromptSubmitted, b)]].concat()).as_deref(),
+            Some(format!("claude --resume {b}").as_str())
+        );
+        // Its turn's later reports don't change it.
+        assert_eq!(
+            resumes(
+                "claude",
+                &[(PromptSubmitted, a), (Stopped, a), (Idle, a), (SessionStarted, a)]
+            )
+            .as_deref(),
+            Some(format!("claude --resume {a}").as_str())
+        );
+        // No report at all (hooks off), or saved before ids were: the most
+        // recent session, as before.
+        assert_eq!(
+            resumes("claude", &[]).as_deref(),
             Some("claude --continue")
+        );
+        assert_eq!(
+            AgentSession::from_json(r#"{"command":"codex","working_directory":null}"#)
+                .and_then(|session| session.resume_command())
+                .as_deref(),
+            Some("codex resume --last")
+        );
+        // The other agents keep the id they report, as before.
+        assert_eq!(
+            resumes("opencode", &[(SessionStarted, "ses_1")]).as_deref(),
+            Some("opencode --session ses_1")
+        );
+        // Agents that don't resume by id: what they report isn't kept.
+        let session = hook_reports("cursor-agent", &[(PromptSubmitted, a)]);
+        assert_eq!(session.session_id, None);
+        assert_eq!(session.resume_command().as_deref(), Some("cursor-agent resume"));
+    }
+
+    /// SOLO: a session resumed by its id has a prompt in it, so it's offered
+    /// again before a new prompt (G88).
+    #[test]
+    fn test_resumed_session_id() {
+        use AgentHookKind::*;
+        let a = "0f6ed4b2-755b-4e18-8bd1-f60252548036";
+        assert_eq!(
+            resumed_session_id(&format!("claude --resume {a}")).as_deref(),
+            Some(a)
+        );
+        assert_eq!(
+            resumed_session_id(&format!(r#""C:\x\claude.exe" --model opus --resume {a}"#))
+                .as_deref(),
+            Some(a)
+        );
+        assert_eq!(
+            resumed_session_id(&format!("codex resume {a}")).as_deref(),
+            Some(a)
+        );
+        assert_eq!(
+            resumed_session_id(&format!("copilot --resume={a}")).as_deref(),
+            Some(a)
+        );
+        // Another session, or not an id.
+        assert_eq!(
+            resumed_session_id(&format!("claude --resume {a} --fork-session")),
+            None
+        );
+        assert_eq!(resumed_session_id("claude --resume auth-refactor"), None);
+        assert_eq!(resumed_session_id("claude --continue"), None);
+        assert_eq!(resumed_session_id("codex resume --last"), None);
+        assert_eq!(resumed_session_id(&format!("copilot --resume {a}")), None);
+        assert_eq!(resumed_session_id("opencode --session ses_1"), None);
+        assert_eq!(resumed_session_id(""), None);
+        // Its SessionStart names the same session: still offered.
+        assert_eq!(
+            hook_reports(&format!("claude --resume {a}"), &[(SessionStarted, a)])
+                .resume_command()
+                .as_deref(),
+            Some(format!("claude --resume {a}").as_str())
         );
     }
 
@@ -520,18 +795,32 @@ mod tests {
             command: "claude --model opus".into(),
             working_directory: Some(PathBuf::from("/work/project")),
             session_id: None,
+            no_conversation: false,
         };
         let json = session.to_json().expect("serializes");
         assert!(!json.contains("session_id"), "{json}");
+        assert!(!json.contains("no_conversation"), "{json}");
         assert_eq!(AgentSession::from_json(&json), Some(session));
         assert_eq!(AgentSession::from_json("not json"), None);
         let session = AgentSession {
             command: "opencode".into(),
             working_directory: None,
             session_id: Some("ses_4f2a1cB9".into()),
+            no_conversation: false,
         };
         let json = session.to_json().expect("serializes");
         assert_eq!(AgentSession::from_json(&json), Some(session));
+        // SOLO: a session with no prompt yet stays one after a restart.
+        let session = AgentSession {
+            command: "claude".into(),
+            working_directory: None,
+            session_id: None,
+            no_conversation: true,
+        };
+        let json = session.to_json().expect("serializes");
+        let read = AgentSession::from_json(&json).expect("reads");
+        assert_eq!(read, session);
+        assert_eq!(read.resume_command(), None);
         // Saved before session ids were.
         assert_eq!(
             AgentSession::from_json(r#"{"command":"opencode","working_directory":null}"#)
@@ -556,6 +845,7 @@ mod tests {
             command: "claude".into(),
             working_directory: Some(PathBuf::from("/work/project")),
             session_id: None,
+            no_conversation: false,
         };
         db.save_agent_session(item_id, workspace_id, session.to_json())
             .await
@@ -586,6 +876,117 @@ mod tests {
             .await
             .expect("clears");
         assert_eq!(saved_agent_session(&db, item_id, workspace_id), None);
+    }
+
+    /// SOLO: Claude Code and Codex terminals in one folder, Solo restarted:
+    /// "Continue Session" types in each the session its hooks reported,
+    /// not the folder's most recent one; one where nothing was sent has
+    /// nothing to continue (G88).
+    #[gpui::test]
+    async fn test_each_terminal_continues_its_own_session(cx: &mut gpui::TestAppContext) {
+        use crate::tests::{add_display_only_terminal, init_test_with_window};
+        use gpui::{Entity, UpdateGlobal as _, VisualTestContext};
+        use settings::SettingsStore;
+        use terminal::Terminal;
+
+        fn write(terminal: &Entity<Terminal>, bytes: &[u8], cx: &mut VisualTestContext) {
+            terminal.update(cx, |terminal, cx| terminal.write_raw_output(bytes, cx));
+            cx.run_until_parked();
+        }
+        // What the hook program writes for a hook event.
+        fn report(
+            terminal: &Entity<Terminal>,
+            kind: &str,
+            order: u64,
+            session: &str,
+            agent: &str,
+            cx: &mut VisualTestContext,
+        ) {
+            let report = format!("\x1b]6973;agent;nonce=n;{kind};{order};{session};{agent}\x07");
+            write(terminal, report.as_bytes(), cx);
+        }
+
+        cx.executor().allow_parking();
+        let (project, _workspace, window) = init_test_with_window(cx).await;
+        let db = cx.update(|cx| TerminalDb::global(cx));
+        let workspace_id = db.test_workspace().await.unwrap();
+        // Before the restart, and after it.
+        let mut before = Vec::new();
+        let mut after = Vec::new();
+        for _ in 0..4 {
+            let (_, terminal, view) = add_display_only_terminal(&project, window, false, false, cx);
+            before.push((terminal, view));
+            let (_, terminal, view) = add_display_only_terminal(&project, window, false, false, cx);
+            after.push((terminal, view));
+        }
+        let cx = &mut VisualTestContext::from_window(window.into(), cx);
+        cx.update(|_, cx| {
+            SettingsStore::update_global(cx, |store, cx| {
+                store.update_user_settings(cx, |settings| {
+                    // Typed into the terminal rather than its input editor.
+                    settings.terminal.get_or_insert_default().input_editor = Some(false);
+                });
+            })
+        });
+        let agents = ["claude", "claude", "claude", "codex"];
+        for ((terminal, view), agent) in before.iter().zip(agents) {
+            terminal.update(cx, |terminal, _| terminal.set_shell_nonce("n"));
+            view.update(cx, |view, _| view.workspace_id = Some(workspace_id));
+            write(terminal, b"\x1b]133;A\x07$ \x1b]133;B\x07", cx);
+            let run = format!("{agent}\r\n\x1b]633;E;{agent};n\x07\x1b]133;C\x07");
+            write(terminal, run.as_bytes(), cx);
+        }
+        let a = "0f6ed4b2-755b-4e18-8bd1-f60252548036";
+        let b = "1a2b3c4d-755b-4e18-8bd1-f60252548036";
+        let b2 = "2b3c4d5e-755b-4e18-8bd1-f60252548036";
+        let c = "3c4d5e6f-755b-4e18-8bd1-f60252548036";
+        let d = "4d5e6f70-755b-4e18-8bd1-f60252548036";
+        // A: a prompt, its turn ended.
+        let terminal = &before[0].0;
+        report(terminal, "start", 1, a, "", cx);
+        report(terminal, "prompt", 2, a, "", cx);
+        report(terminal, "stop", 3, a, "", cx);
+        // B: a prompt, then `/clear` and a prompt in the new session.
+        let terminal = &before[1].0;
+        report(terminal, "start", 1, b, "", cx);
+        report(terminal, "prompt", 2, b, "", cx);
+        report(terminal, "stop", 3, b, "", cx);
+        report(terminal, "start", 4, b2, "", cx);
+        report(terminal, "prompt", 5, b2, "", cx);
+        // C: started, nothing sent.
+        report(&before[2].0, "start", 1, c, "", cx);
+        // Codex: a prompt.
+        let terminal = &before[3].0;
+        report(terminal, "start", 1, d, "codex", cx);
+        report(terminal, "prompt", 2, d, "codex", cx);
+        cx.run_until_parked();
+
+        let expected = [
+            format!("claude --resume {a}"),
+            format!("claude --resume {b2}"),
+            String::new(),
+            format!("codex resume {d}"),
+        ];
+        for ((before, after), expected) in before.iter().zip(&after).zip(expected) {
+            let item_id = before.1.entity_id().as_u64();
+            let saved =
+                saved_agent_session(&db, item_id, workspace_id).expect("the agent is saved");
+            let (terminal, view) = after;
+            view.update(cx, |view, cx| {
+                view.workspace_id = Some(workspace_id);
+                view.offer_agent_session(saved, cx);
+                assert!(view.render_agent_resume_bar(cx).is_some(), "{expected}");
+            });
+            view.update_in(cx, |view, window, cx| {
+                view.continue_agent_session(window, cx)
+            });
+            let typed: Vec<String> = terminal
+                .update(cx, |terminal, _| terminal.take_input_log())
+                .into_iter()
+                .map(|input| String::from_utf8_lossy(&input).into_owned())
+                .collect();
+            assert_eq!(typed.concat(), expected);
+        }
     }
 
     #[test]
