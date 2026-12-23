@@ -489,7 +489,8 @@ fn parse_user(entry: &Value, sidechain: bool) -> Vec<TranscriptEntry> {
 /// `<local-command-stdout>Set effort level to xhigh (saved as your default
 /// for new sessions): …</local-command-stdout>`, if it's that (G89). The
 /// text isn't documented: anything else, or a level that isn't one word, is
-/// nothing.
+/// nothing. `auto` (or `unset`) isn't a level: it clears the level saved for
+/// the model, and the next answer's `perTurnEffort` says what runs.
 fn effort_set(text: &str) -> Option<String> {
     let output = text
         .trim_start()
@@ -502,6 +503,12 @@ fn effort_set(text: &str) -> Option<String> {
         .next()?
         .trim_end_matches([':', '.', ','])
         .trim_matches('`');
+    if ["auto", "unset"]
+        .iter()
+        .any(|word| level.eq_ignore_ascii_case(word))
+    {
+        return None;
+    }
     effort_level(level)
 }
 
@@ -626,6 +633,12 @@ fn parse_assistant(entry: &Value, sidechain: bool) -> Vec<TranscriptEntry> {
                 cache_creation: count("cache_creation_input_tokens"),
             },
             sidechain,
+            request_id: entry
+                .get("requestRef")
+                .and_then(Value::as_str)
+                .filter(|id| !id.is_empty())
+                .map(str::to_string),
+            written_at_ms: timestamp.as_deref().and_then(parse_timestamp_ms),
         });
     }
     entries
@@ -1059,6 +1072,10 @@ mod tests {
             "Set effort level to a;b (saved as your default for new sessions)",
             "Set effort level to an-effort-level-far-too-long-to-be-one",
             "Current effort level: high",
+            // Not a level: the saved one cleared.
+            "Set effort level to auto (cleared your saved level for this model)",
+            "Set effort level to Auto",
+            "Set effort level to unset",
         ] {
             state.apply_all(parse_line(&output(text)));
             assert_eq!(state.effort.as_deref(), Some("low"), "{text}");

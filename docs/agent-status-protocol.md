@@ -157,9 +157,15 @@ automatic fallback, the model a resumed session restores):
 the model id `to_model` (with `[1m]` when `requested_model` ends with it), up
 to 128 ASCII letters, digits, `-`, `_`, `.`, `:`, `@`, `/`, `[` or `]`. Solo
 shows the model at once on the usage bar, with the same context out of the
-model's window, until the transcript records the main conversation's next
-answer. A report for another session than the terminal's, or sent before the
-last one, changes nothing, and it doesn't change the agent's status. Only
+model's window, until the transcript records the main conversation's answer
+to a request sent after the switch (by the transcript's `api-request` time,
+or else the time the answer was written); answers to requests sent before it,
+read after the report, don't take it back. As with the other hook reports,
+the session id names the session the terminal follows from then on, once its
+transcript is found; if the terminal then follows another session (the named
+one's transcript not found), the switch is ignored. A report sent before the
+last one, even after an answer replaced what that one said, changes nothing.
+It doesn't change the agent's status. Only
 Solo's hook program sends it, not the PowerShell and sh scripts used without
 it. The hook prints nothing: Claude Code hands a `PostModelSwitch` hook's
 stdout to Claude as context.

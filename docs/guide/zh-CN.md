@@ -97,7 +97,7 @@ Solo 的目录和 Zed 的完全分开，同时装了两者也不会互相影响�
 
 本轮用时所有 agent 都有：从开始工作到停下，不算等你回复的时间。本会话用时是 Solo 看到 agent 启动以后各轮之和；接着以前的会话继续时不显示。你自己配置了遥测时，Solo 不改 Codex 和 Copilot 的遥测设置。Codex 的遥测只发到本机（Solo 只在内存里保留这些数字和它的补丁改了哪些文件）；这些终端里 `OTEL_BLRP_SCHEDULE_DELAY` 默认是 200（除非你自己设了），所以 Codex 每 200 毫秒而不是每秒发一次。
 
-在 Claude Code 里用 `/model` 换了模型（Claude Code 2.1.251 起）或用 `/effort` 改了思考强度，底部细栏马上显示新的模型和强度，上下文按新模型的窗口算百分比，token 数不变；之后以会话记录里的下一条回复为准。换模型是 Solo 给 Claude Code 配的 `PostModelSwitch` hook 报告的，它什么都不输出，Claude 看不到。
+在 Claude Code 里用 `/model` 换了模型（Claude Code 2.1.251 起）或用 `/effort` 改了思考强度，底部细栏马上显示新的模型和强度，上下文按新模型的窗口算百分比，token 数不变；之后以会话记录里换模型以后发出的请求的回复为准。换模型是 Solo 给 Claude Code 配的 `PostModelSwitch` hook 报告的，它什么都不输出，Claude 看不到。
 
 ### 待审改动
 agent 每开始和结束一轮，Solo 都会给工作目录拍一个快照（支持哪些 agent 见第 7 节）。agent 改的东西在你认可之前都是待审的：Solo 给每个文件记下你上次认可时的样子，标签上显示 **“N 个文件待审”** 按钮（命令：`terminal: review agent turn`，中文界面显示为“终端: 审阅 agent 轮次”）。审阅页拿每个文件和你认可的样子比，几轮的改动一起显示，每块标出是哪一轮改的；来自不止一轮时可以只看某一轮的。在审阅界面里你可以：

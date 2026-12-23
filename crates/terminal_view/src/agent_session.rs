@@ -202,8 +202,12 @@ impl TerminalView {
 
     /// SOLO: the agent's hook reported it switched its model (Claude Code's
     /// `PostModelSwitch`): the session shows it at once, with the same
-    /// context, until its transcript records an answer (G89). A report for
-    /// another session than this terminal's changes nothing.
+    /// context, until its transcript records an answer to a request sent
+    /// after it (G89). As with the agent's other hook reports, the session
+    /// id it names is the session the terminal follows from then on, once
+    /// that session's transcript is found; the switch applies to the session
+    /// the terminal then follows if it's the one named, and else is ignored
+    /// (the named session's transcript not found).
     pub(crate) fn agent_model_switched(
         &mut self,
         switch: AgentModelSwitch,
@@ -1162,7 +1166,8 @@ mod tests {
 
     /// SOLO: Claude Code's model switch, as its hook writes it to the
     /// terminal, and the effort `/effort` set show in the usage bar at once,
-    /// with the same context; the next answer recorded says what runs (G89).
+    /// with the same context; the next answer recorded (here with no time,
+    /// as older transcripts have) says what runs (G89).
     #[gpui::test]
     async fn test_model_and_effort_switch_show_at_once(cx: &mut gpui::TestAppContext) {
         use gpui::AppContext as _;
@@ -1276,8 +1281,9 @@ mod tests {
         let switched = (context("150k / 1M", 0.15), "opus-5-6 · max".to_string());
         assert_eq!(shown(cx), switched);
 
-        // Reports for another session, without the terminal's nonce, sent
-        // before the last one or without a model change nothing.
+        // A report for a session whose transcript isn't found (the terminal
+        // keeps following its session), without the terminal's nonce, sent
+        // before the last one or without a model changes nothing.
         for report in [
             "\x1b]6973;agent;nonce=n;model;4;11111111-2222-3333-4444-555555555555;;claude-haiku-4-5\x07"
                 .to_string(),

@@ -213,7 +213,7 @@ it every 200 ms rather than every second.
 After `/model` (Claude Code 2.1.251 or later) or `/effort` in Claude Code,
 the bar shows the new model and effort at once, with the context out of the
 new model's window and the same tokens; the next answer in the transcript
-then has the last word. The model comes from the `PostModelSwitch` hook Solo
+to a message sent after the switch then has the last word. The model comes from the `PostModelSwitch` hook Solo
 gives Claude Code, which prints nothing, so Claude doesn't see it.
 
 ### Pending changes
