@@ -722,10 +722,11 @@ where you were typing. It never presses Enter for you.
   the first time, after asking: SenseVoice Small (253 MB, Chinese, English,
   Japanese, Korean, Cantonese; the default), Whisper large-v3-turbo (886 MB)
   or Whisper tiny (46 MB), from `huggingface.co`, or from the mirror
-  `hf-mirror.com` when `huggingface.co` can't be reached or the download
-  breaks off (cancelling doesn't switch), checked against a pinned SHA-256
-  either way. Without a proxy in the settings or the environment, each
-  download uses the Windows system proxy as it is at that moment. It is
+  `hf-mirror.com` when `huggingface.co` can't be reached, answers with a
+  server error or the download breaks off (cancelling doesn't switch),
+  checked against a pinned SHA-256 either way. Without a proxy in the
+  settings or the environment, each download uses the Windows system proxy
+  set by hand as it is at that moment (a PAC script isn't read). It is
   kept in Solo's data folder (`voice_models`), and Settings >
   Voice Input can delete it. Offline mode, or downloads set to "never",
   stop the download. The model leaves memory five minutes after its last use.
