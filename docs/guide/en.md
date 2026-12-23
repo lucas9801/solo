@@ -721,8 +721,12 @@ where you were typing. It never presses Enter for you.
 - **The model** runs on this computer (transcribe.cpp, MIT) and is downloaded
   the first time, after asking: SenseVoice Small (253 MB, Chinese, English,
   Japanese, Korean, Cantonese; the default), Whisper large-v3-turbo (886 MB)
-  or Whisper tiny (46 MB), from `huggingface.co`, checked against a pinned
-  SHA-256. It is kept in Solo's data folder (`voice_models`), and Settings >
+  or Whisper tiny (46 MB), from `huggingface.co`, or from the mirror
+  `hf-mirror.com` when `huggingface.co` can't be reached or the download
+  breaks off (cancelling doesn't switch), checked against a pinned SHA-256
+  either way. Without a proxy in the settings or the environment, each
+  download uses the Windows system proxy as it is at that moment. It is
+  kept in Solo's data folder (`voice_models`), and Settings >
   Voice Input can delete it. Offline mode, or downloads set to "never",
   stop the download. The model leaves memory five minutes after its last use.
 - **Credits.** SenseVoice Small is a model of Alibaba's FunASR project (FunASR
@@ -1034,7 +1038,7 @@ collaboration and Zed's own auto-update are off or hidden.
   releases, the npm registry, `proxy.golang.org`, PyPI), `nodejs.org` if no
   suitable Node.js is installed, Prettier on a file's first format, debug
   adapters on the first debug session, GitHub Copilot's server;
-- the recognition model of voice input, after asking: `huggingface.co` and its download servers (no sound or text is sent);
+- the recognition model of voice input, after asking: `huggingface.co` and its download servers, and `hf-mirror.com` when `huggingface.co` can't be reached (no sound or text is sent);
 - AI providers you set up yourself (Anthropic, OpenAI, Ollama, ...);
 - avatars in git blame and commit details: `avatars.githubusercontent.com` and
   the GitHub API;

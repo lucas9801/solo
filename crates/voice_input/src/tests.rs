@@ -133,6 +133,7 @@ fn fixture(options: Options, cx: &mut TestAppContext) -> Fixture {
             }
         }),
         download_rules: Arc::new(move |_| rules),
+        download_client: Arc::new(|cx| cx.http_client()),
         remember_download: Arc::new(|_, _| {}),
         forget_download: Arc::new({
             let forgotten = forgotten.clone();
@@ -752,4 +753,177 @@ fn test_turning_voice_input_off_ends_the_recording(cx: &mut TestAppContext) {
 
     assert_eq!(fixture.phase(cx), Phase::Idle);
     assert!(fixture.delivered().is_empty());
+}
+
+/// Makes huggingface.co time out (when `first_reachable` is false) and
+/// hf-mirror.com serve `mirror`, and writes down the hosts asked, in order.
+fn serve_sources(
+    first_reachable: bool,
+    mirror: Option<&'static [u8]>,
+    cx: &mut TestAppContext,
+) -> Arc<Mutex<Vec<String>>> {
+    let hosts: Arc<Mutex<Vec<String>>> = Arc::default();
+    cx.update(|cx| {
+        cx.set_http_client(FakeHttpClient::create({
+            let hosts = hosts.clone();
+            move |request| {
+                let host = request.uri().host().unwrap_or_default().to_string();
+                hosts.lock().push(host.clone());
+                let bytes = if host == "huggingface.co" && first_reachable {
+                    Some(MODEL_BYTES)
+                } else if host == "hf-mirror.com" {
+                    mirror
+                } else {
+                    None
+                };
+                async move {
+                    match bytes {
+                        Some(bytes) => Ok(http_client::Response::builder()
+                            .status(200)
+                            .body(AsyncBody::from(bytes.to_vec()))?),
+                        None => anyhow::bail!(
+                            "error sending request for url (https://{host}/): client error (Connect): operation timed out"
+                        ),
+                    }
+                }
+            }
+        }))
+    });
+    hosts
+}
+
+#[gpui::test]
+fn test_when_huggingface_cannot_be_reached_the_model_comes_from_the_mirror(
+    cx: &mut TestAppContext,
+) {
+    // The defaults: nothing allowed yet, so the real rules ask first.
+    let fixture = fixture(
+        Options {
+            model_present: false,
+            ..Options::default()
+        },
+        cx,
+    );
+    fixture.voice_input.update(cx, |voice_input, _| {
+        voice_input.download_rules = download_rules()
+    });
+    let hosts = serve_sources(false, Some(MODEL_BYTES), cx);
+    let start = Instant::now();
+    fixture.press(start, cx);
+    assert_eq!(fixture.phase(cx), Phase::AskDownload);
+    assert!(
+        hosts.lock().is_empty(),
+        "nothing is downloaded before the answer"
+    );
+
+    fixture
+        .voice_input
+        .update(cx, |voice_input, cx| voice_input.confirm_download(cx));
+    cx.run_until_parked();
+
+    assert_eq!(*hosts.lock(), vec!["huggingface.co", "hf-mirror.com"]);
+    assert!(fixture.model.is_downloaded(&fixture.directory));
+    assert!(matches!(fixture.phase(cx), Phase::Listening { .. }));
+    fixture.press(start + Duration::from_secs(60), cx);
+    assert_eq!(fixture.delivered(), vec![SPOKEN.to_string()]);
+}
+
+#[gpui::test]
+fn test_when_neither_source_can_be_reached_the_notice_says_why(cx: &mut TestAppContext) {
+    let fixture = fixture(
+        Options {
+            model_present: false,
+            rules: Decision::Allow,
+            ..Options::default()
+        },
+        cx,
+    );
+    let hosts = serve_sources(false, None, cx);
+    fixture.press(Instant::now(), cx);
+
+    assert_eq!(*hosts.lock(), vec!["huggingface.co", "hf-mirror.com"]);
+    let Phase::Notice(Notice::Failed(message)) = fixture.phase(cx) else {
+        panic!("expected the failure notice, got {:?}", fixture.phase(cx));
+    };
+    let expected = if util::i18n::is_chinese() {
+        "识别模型下载失败：连不上 huggingface.co 和 hf-mirror.com。检查网络或代理后再试一次。"
+    } else {
+        "Couldn't download the recognition model: couldn't reach huggingface.co or hf-mirror.com. Check the network or proxy and try again."
+    };
+    assert_eq!(message, expected);
+    assert!(!fixture.model.is_downloaded(&fixture.directory));
+    assert_eq!(fixture.microphones_opened.load(Ordering::Relaxed), 0);
+}
+
+#[gpui::test]
+fn test_offline_mode_asks_neither_source(cx: &mut TestAppContext) {
+    let fixture = fixture(
+        Options {
+            model_present: false,
+            rules: Decision::Block(Blocked::Offline),
+            ..Options::default()
+        },
+        cx,
+    );
+    let hosts = serve_sources(true, Some(MODEL_BYTES), cx);
+    fixture.press(Instant::now(), cx);
+    assert!(matches!(
+        fixture.phase(cx),
+        Phase::Notice(Notice::DownloadBlocked(_))
+    ));
+    assert!(hosts.lock().is_empty());
+}
+
+#[gpui::test]
+fn test_cancelling_the_download_does_not_try_the_mirror(cx: &mut TestAppContext) {
+    struct Stalls;
+
+    impl futures::AsyncRead for Stalls {
+        fn poll_read(
+            self: std::pin::Pin<&mut Self>,
+            _: &mut std::task::Context<'_>,
+            _: &mut [u8],
+        ) -> std::task::Poll<std::io::Result<usize>> {
+            std::task::Poll::Pending
+        }
+    }
+
+    let fixture = fixture(
+        Options {
+            model_present: false,
+            rules: Decision::Allow,
+            ..Options::default()
+        },
+        cx,
+    );
+    let hosts: Arc<Mutex<Vec<String>>> = Arc::default();
+    cx.update(|cx| {
+        cx.set_http_client(FakeHttpClient::create({
+            let hosts = hosts.clone();
+            move |request| {
+                hosts
+                    .lock()
+                    .push(request.uri().host().unwrap_or_default().to_string());
+                async move {
+                    Ok(http_client::Response::builder()
+                        .status(200)
+                        .body(AsyncBody::from_reader(Stalls))?)
+                }
+            }
+        }))
+    });
+    fixture.press(Instant::now(), cx);
+    assert!(matches!(fixture.phase(cx), Phase::Downloading { .. }));
+
+    assert!(cx.update(escape), "Esc cancels the download");
+    cx.run_until_parked();
+
+    assert_eq!(fixture.phase(cx), Phase::Idle);
+    assert_eq!(*hosts.lock(), vec!["huggingface.co"]);
+    let partial = fixture
+        .model
+        .path(&fixture.directory)
+        .with_extension("gguf.part");
+    assert!(!partial.exists());
+    assert!(!fixture.model.is_downloaded(&fixture.directory));
 }

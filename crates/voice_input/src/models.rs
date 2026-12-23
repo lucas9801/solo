@@ -7,7 +7,7 @@ use std::{
     sync::Arc,
 };
 
-use anyhow::{Context as _, Result, bail};
+use anyhow::{Context as _, Result};
 use futures::AsyncReadExt as _;
 use http_client::{AsyncBody, HttpClient};
 use sha2::{Digest as _, Sha256};
@@ -62,10 +62,17 @@ pub const WHISPER_TINY: ModelInfo = ModelInfo {
 
 pub const MODELS: [&ModelInfo; 3] = [&SENSE_VOICE_SMALL, &WHISPER_LARGE_V3_TURBO, &WHISPER_TINY];
 
+/// Where the models are downloaded from, in the order they are tried. The
+/// mirror is tried when the first can't be reached (it is often blocked in
+/// mainland China); it serves the same files, and the size and SHA-256 are
+/// checked whichever one they come from.
+pub const MODEL_SOURCES: [&str; 2] = ["huggingface.co", "hf-mirror.com"];
+
 impl ModelInfo {
-    pub fn url(&self) -> String {
+    /// The address of the file at `source`, one of [`MODEL_SOURCES`].
+    pub fn url(&self, source: &str) -> String {
         format!(
-            "https://huggingface.co/{}/resolve/{}/{}?download=true",
+            "https://{source}/{}/resolve/{}/{}?download=true",
             self.repository, self.revision, self.file_name
         )
     }
@@ -80,7 +87,7 @@ impl ModelInfo {
         net_guard::Component::new(
             self.component_id(),
             format!("{} ({})", self.label, self.size_text()),
-            Some("huggingface.co"),
+            Some("huggingface.co / hf-mirror.com"),
         )
     }
 
@@ -160,69 +167,269 @@ impl Drop for PartialFile {
     }
 }
 
-/// Downloads `model` into `directory`, calling `progress` with the bytes
-/// received so far. The bytes go to a `.part` file that is hashed on the way
-/// and only renamed to the final name when its size and SHA-256 match.
+/// Why a download from one source failed.
+#[derive(Debug)]
+pub enum DownloadError {
+    /// No answer: the connection couldn't be made or timed out, or the
+    /// request was refused before it went out.
+    Unreachable(anyhow::Error),
+    /// The server answered with an error of its own (HTTP 5xx).
+    ServerError(u16),
+    /// The connection broke while the file was coming in.
+    Interrupted(anyhow::Error),
+    /// The server refused the file (an HTTP status other than 5xx).
+    Refused(u16),
+    /// What arrived isn't the model: the size or SHA-256 is wrong. Nothing
+    /// of it was kept.
+    Mismatch { received: u64 },
+    /// The file couldn't be written.
+    Disk(std::io::Error),
+}
+
+impl DownloadError {
+    /// Whether the next source is worth trying: this one couldn't be
+    /// reached, had an error or broke off. A file that arrived but is wrong,
+    /// and a disk that can't take it, are the same from any source.
+    pub fn tries_next_source(&self) -> bool {
+        matches!(
+            self,
+            Self::Unreachable(_) | Self::ServerError(_) | Self::Interrupted(_)
+        )
+    }
+}
+
+impl std::fmt::Display for DownloadError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::Unreachable(error) => write!(f, "couldn't connect: {error:#}"),
+            Self::ServerError(status) => write!(f, "server error HTTP {status}"),
+            Self::Interrupted(error) => write!(f, "the download broke off: {error:#}"),
+            Self::Refused(status) => write!(f, "HTTP {status}"),
+            Self::Mismatch { received } => write!(
+                f,
+                "the file did not match its size and checksum ({received} bytes received)"
+            ),
+            Self::Disk(error) => write!(f, "writing the file: {error}"),
+        }
+    }
+}
+
+/// Why a model couldn't be downloaded: what went wrong at each source that
+/// was tried, in order.
+#[derive(Debug)]
+pub struct DownloadFailure {
+    pub attempts: Vec<(&'static str, DownloadError)>,
+}
+
+impl std::fmt::Display for DownloadFailure {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        for (index, (source, error)) in self.attempts.iter().enumerate() {
+            if index > 0 {
+                write!(f, "; ")?;
+            }
+            write!(f, "{source}: {error}")?;
+        }
+        Ok(())
+    }
+}
+
+impl std::error::Error for DownloadFailure {}
+
+impl DownloadFailure {
+    /// The message shown to the user, in the interface's language.
+    pub fn message(&self) -> String {
+        self.message_in(util::i18n::is_chinese())
+    }
+
+    /// The message in Chinese or in English.
+    pub fn message_in(&self, chinese: bool) -> String {
+        let prefix = if chinese {
+            "识别模型下载失败："
+        } else {
+            "Couldn't download the recognition model: "
+        };
+        let Some((last_source, last_error)) = self.attempts.last() else {
+            return if chinese {
+                "识别模型下载失败".to_string()
+            } else {
+                "Couldn't download the recognition model".to_string()
+            };
+        };
+        let reason = match (last_error, chinese) {
+            (DownloadError::Mismatch { .. }, true) => {
+                "下载的文件和校验值不一致，已删除。再试一次。".to_string()
+            }
+            (DownloadError::Mismatch { .. }, false) => {
+                "the downloaded file didn't match its checksum and was deleted. Try again."
+                    .to_string()
+            }
+            (DownloadError::Disk(error), true) => {
+                format!("写不进磁盘（{error}）。检查磁盘空间后再试一次。")
+            }
+            (DownloadError::Disk(error), false) => format!(
+                "it couldn't be written to disk ({error}). Check the free space and try again."
+            ),
+            (DownloadError::Refused(status), true) => {
+                format!("{last_source} 返回 HTTP {status}。")
+            }
+            (DownloadError::Refused(status), false) => {
+                format!("{last_source} answered HTTP {status}.")
+            }
+            _ => self.network_reason(chinese),
+        };
+        format!("{prefix}{reason}")
+    }
+
+    /// What went wrong when every source tried failed on the network.
+    fn network_reason(&self, chinese: bool) -> String {
+        let all_unreachable = self
+            .attempts
+            .iter()
+            .all(|(_, error)| matches!(error, DownloadError::Unreachable(_)));
+        let advice = if chinese {
+            "检查网络或代理后再试一次。"
+        } else {
+            "Check the network or proxy and try again."
+        };
+        if all_unreachable {
+            let sources: Vec<&str> = self.attempts.iter().map(|(source, _)| *source).collect();
+            return if chinese {
+                format!("连不上 {}。{advice}", sources.join(" 和 "))
+            } else {
+                format!("couldn't reach {}. {advice}", sources.join(" or "))
+            };
+        }
+        let parts: Vec<String> = self
+            .attempts
+            .iter()
+            .map(|(source, error)| match (error, chinese) {
+                (DownloadError::Unreachable(_), true) => format!("连不上 {source}"),
+                (DownloadError::Unreachable(_), false) => format!("couldn't reach {source}"),
+                (DownloadError::ServerError(status), true) => {
+                    format!("{source} 出错（HTTP {status}）")
+                }
+                (DownloadError::ServerError(status), false) => {
+                    format!("{source} had an error (HTTP {status})")
+                }
+                (_, true) => format!("从 {source} 下载中断"),
+                (_, false) => format!("the download from {source} broke off"),
+            })
+            .collect();
+        if chinese {
+            format!("{}。{advice}", parts.join("，"))
+        } else {
+            format!("{}. {advice}", parts.join(", "))
+        }
+    }
+}
+
+/// Downloads `model` into `directory`, trying [`MODEL_SOURCES`] in order and
+/// the next one only when a source can't be reached, has an error or breaks
+/// off. `progress` gets the bytes received so far, and 0 when the download
+/// starts over from the next source.
+///
+/// Dropping the future cancels the download without trying another source.
 pub async fn download_model(
     client: Arc<dyn HttpClient>,
     model: &ModelInfo,
     directory: &Path,
-    url: &str,
     mut progress: impl FnMut(u64),
-) -> Result<PathBuf> {
+) -> Result<PathBuf, DownloadFailure> {
+    let mut attempts = Vec::new();
+    for (index, source) in MODEL_SOURCES.into_iter().enumerate() {
+        if index > 0 {
+            progress(0);
+        }
+        let url = model.url(source);
+        match download_from(client.clone(), model, directory, &url, &mut progress).await {
+            Ok(path) => {
+                if index > 0 {
+                    log::info!("downloaded the voice model {} from {source}", model.id);
+                }
+                return Ok(path);
+            }
+            Err(error) => {
+                let next = MODEL_SOURCES.get(index + 1);
+                let try_next = error.tries_next_source() && next.is_some();
+                if let Some(next) = next.filter(|_| try_next) {
+                    log::warn!(
+                        "downloading the voice model {} from {source} failed, trying {next}: {error}",
+                        model.id
+                    );
+                }
+                attempts.push((source, error));
+                if !try_next {
+                    break;
+                }
+            }
+        }
+    }
+    Err(DownloadFailure { attempts })
+}
+
+/// Downloads `model` from `url` into `directory`. The bytes go to a `.part`
+/// file that is hashed on the way and only renamed to the final name when its
+/// size and SHA-256 match.
+async fn download_from(
+    client: Arc<dyn HttpClient>,
+    model: &ModelInfo,
+    directory: &Path,
+    url: &str,
+    progress: &mut impl FnMut(u64),
+) -> Result<PathBuf, DownloadError> {
     let target = model.path(directory);
     let folder = target
         .parent()
-        .context("the model path has no folder")?
-        .to_path_buf();
-    std::fs::create_dir_all(&folder)?;
+        .map(Path::to_path_buf)
+        .unwrap_or_else(|| directory.to_path_buf());
+    std::fs::create_dir_all(&folder).map_err(DownloadError::Disk)?;
     let partial = target.with_extension("gguf.part");
 
     let mut response = client
         .get(url, AsyncBody::empty(), true)
         .await
-        .context("requesting the model")?;
-    if !response.status().is_success() {
-        bail!("downloading {}: HTTP {}", model.label, response.status());
+        .map_err(DownloadError::Unreachable)?;
+    let status = response.status();
+    if status.is_server_error() {
+        return Err(DownloadError::ServerError(status.as_u16()));
+    }
+    if !status.is_success() {
+        return Err(DownloadError::Refused(status.as_u16()));
     }
 
     let mut guard = PartialFile(Some(partial.clone()));
-    let mut file = std::fs::File::create(&partial)?;
+    let mut file = std::fs::File::create(&partial).map_err(DownloadError::Disk)?;
     let mut hasher = Sha256::new();
     let mut received = 0u64;
     let mut buffer = vec![0u8; 256 * 1024];
-    let result: Result<()> = async {
-        loop {
-            let count = response.body_mut().read(&mut buffer).await?;
-            if count == 0 {
-                break;
-            }
-            let chunk = buffer.get(..count).context("short read")?;
-            received += count as u64;
-            if received > model.size_bytes {
-                bail!("{} is bigger than it should be", model.label);
-            }
-            hasher.update(chunk);
-            file.write_all(chunk)?;
-            progress(received);
+    loop {
+        let count = response
+            .body_mut()
+            .read(&mut buffer)
+            .await
+            .map_err(|error| DownloadError::Interrupted(error.into()))?;
+        if count == 0 {
+            break;
         }
-        file.flush()?;
-        Ok(())
+        let Some(chunk) = buffer.get(..count) else {
+            break;
+        };
+        received += count as u64;
+        if received > model.size_bytes {
+            return Err(DownloadError::Mismatch { received });
+        }
+        hasher.update(chunk);
+        file.write_all(chunk).map_err(DownloadError::Disk)?;
+        progress(received);
     }
-    .await;
+    file.flush().map_err(DownloadError::Disk)?;
     drop(file);
-    if let Err(error) = result {
-        return Err(error.context(format!("downloading {}", model.label)));
-    }
 
     let digest = format!("{:x}", hasher.finalize());
     if received != model.size_bytes || digest != model.sha256 {
-        bail!(
-            "{} did not match its checksum ({received} bytes received)",
-            model.label
-        );
+        return Err(DownloadError::Mismatch { received });
     }
-    std::fs::rename(&partial, &target)?;
+    std::fs::rename(&partial, &target).map_err(DownloadError::Disk)?;
     guard.0 = None;
     Ok(target)
 }
@@ -231,6 +438,7 @@ pub async fn download_model(
 mod tests {
     use super::*;
     use http_client::FakeHttpClient;
+    use parking_lot::Mutex;
 
     fn test_model(bytes: &[u8]) -> &'static ModelInfo {
         let digest: &'static str =
@@ -247,83 +455,95 @@ mod tests {
         }))
     }
 
-    fn serving(bytes: &'static [u8]) -> Arc<dyn HttpClient> {
-        FakeHttpClient::create(move |_| async move {
-            Ok(http_client::Response::builder()
-                .status(200)
-                .body(AsyncBody::from(bytes.to_vec()))?)
-        })
+    /// What a source does with a request.
+    #[derive(Clone, Copy)]
+    enum Serves {
+        /// The file, whole.
+        File(&'static [u8]),
+        /// No connection.
+        Nothing,
+        /// An HTTP status with no body.
+        Status(u16),
+        /// The first bytes of the file, then the connection breaks.
+        BreaksAfter(&'static [u8], usize),
+        /// The first bytes, then nothing more ever comes.
+        Stalls,
     }
 
-    #[test]
-    fn test_catalog_has_the_three_models_with_hashes() {
-        assert_eq!(MODELS.len(), 3);
-        for model in MODELS {
-            assert_eq!(model.sha256.len(), 64, "{}", model.id);
-            assert!(
-                model
-                    .url()
-                    .starts_with("https://huggingface.co/handy-computer/")
-            );
-            assert!(model.url().contains(model.revision));
+    /// A client whose answers depend on the host asked, and that writes
+    /// down the hosts in the order they were asked.
+    fn sources(first: Serves, mirror: Serves) -> (Arc<dyn HttpClient>, Arc<Mutex<Vec<String>>>) {
+        let hosts: Arc<Mutex<Vec<String>>> = Arc::default();
+        let client: Arc<dyn HttpClient> = FakeHttpClient::create({
+            let hosts = hosts.clone();
+            move |request| {
+                let host = request.uri().host().unwrap_or_default().to_string();
+                hosts.lock().push(host.clone());
+                let serves = if host == MODEL_SOURCES[0] {
+                    first
+                } else {
+                    assert_eq!(host, MODEL_SOURCES[1], "only the two sources are asked");
+                    mirror
+                };
+                async move {
+                    let builder = http_client::Response::builder();
+                    Ok(match serves {
+                        Serves::File(bytes) => {
+                            builder.status(200).body(AsyncBody::from(bytes.to_vec()))?
+                        }
+                        Serves::Nothing => {
+                            anyhow::bail!(
+                                "error sending request for url (https://{host}/...): client error (Connect): operation timed out"
+                            )
+                        }
+                        Serves::Status(status) => builder.status(status).body(AsyncBody::empty())?,
+                        Serves::BreaksAfter(bytes, count) => builder
+                            .status(200)
+                            .body(AsyncBody::from_reader(Breaks(bytes[..count].to_vec())))?,
+                        Serves::Stalls => builder
+                            .status(200)
+                            .body(AsyncBody::from_reader(Stalls(false)))?,
+                    })
+                }
+            }
+        });
+        (client, hosts)
+    }
+
+    fn download(
+        client: Arc<dyn HttpClient>,
+        model: &ModelInfo,
+        directory: &Path,
+    ) -> (Result<PathBuf, DownloadFailure>, Vec<u64>) {
+        let mut progress = Vec::new();
+        let result =
+            futures::executor::block_on(download_model(client, model, directory, |received| {
+                progress.push(received)
+            }));
+        (result, progress)
+    }
+
+    /// Sends its bytes, then fails as a connection that was reset.
+    struct Breaks(Vec<u8>);
+
+    impl futures::AsyncRead for Breaks {
+        fn poll_read(
+            mut self: std::pin::Pin<&mut Self>,
+            _: &mut std::task::Context<'_>,
+            buffer: &mut [u8],
+        ) -> std::task::Poll<std::io::Result<usize>> {
+            if self.0.is_empty() {
+                return std::task::Poll::Ready(Err(std::io::Error::new(
+                    std::io::ErrorKind::ConnectionReset,
+                    "connection reset",
+                )));
+            }
+            let count = self.0.len().min(buffer.len());
+            buffer[..count].copy_from_slice(&self.0[..count]);
+            let rest = self.0.split_off(count);
+            self.0 = rest;
+            std::task::Poll::Ready(Ok(count))
         }
-        assert_eq!(SENSE_VOICE_SMALL.size_text(), "253 MB");
-        assert_eq!(WHISPER_LARGE_V3_TURBO.size_text(), "886 MB");
-        assert_eq!(WHISPER_TINY.size_text(), "46 MB");
-    }
-
-    #[test]
-    fn test_download_checks_the_hash_and_reports_progress() {
-        let directory = tempfile_directory("download-ok");
-        let bytes: &'static [u8] = b"model bytes for the test";
-        let model = test_model(bytes);
-        let mut last = 0;
-        let path = futures::executor::block_on(download_model(
-            serving(bytes),
-            model,
-            &directory,
-            "https://example.test/model",
-            |received| last = received,
-        ))
-        .expect("download");
-        assert_eq!(last, bytes.len() as u64);
-        assert_eq!(std::fs::read(&path).expect("read"), bytes);
-        assert!(model.is_downloaded(&directory));
-        assert!(!path.with_extension("gguf.part").exists());
-        delete_model(model, &directory).expect("delete");
-        assert!(!model.is_downloaded(&directory));
-    }
-
-    #[test]
-    fn test_download_with_a_wrong_hash_keeps_nothing() {
-        let directory = tempfile_directory("download-bad");
-        let model = test_model(b"the expected bytes");
-        let result = futures::executor::block_on(download_model(
-            serving(b"the wrong bytes!!!"),
-            model,
-            &directory,
-            "https://example.test/model",
-            |_| {},
-        ));
-        assert!(result.is_err());
-        assert!(!model.is_downloaded(&directory));
-        assert!(!model.path(&directory).exists());
-        assert!(!model.path(&directory).with_extension("gguf.part").exists());
-    }
-
-    #[test]
-    fn test_a_file_bigger_than_it_should_be_is_refused_at_once() {
-        let directory = tempfile_directory("download-big");
-        let model = test_model(b"short");
-        let result = futures::executor::block_on(download_model(
-            serving(b"much longer than the model"),
-            model,
-            &directory,
-            "https://example.test/model",
-            |_| {},
-        ));
-        assert!(result.is_err());
-        assert!(!model.path(&directory).with_extension("gguf.part").exists());
     }
 
     struct Stalls(bool);
@@ -343,43 +563,269 @@ mod tests {
         }
     }
 
-    #[test]
-    fn test_cancelling_a_download_removes_the_partial_file() {
-        use futures::FutureExt as _;
+    const BYTES: &[u8] = b"model bytes for the test";
 
-        let directory = tempfile_directory("download-cancel");
-        let model = test_model(b"the whole model, which never arrives");
-        let client: Arc<dyn HttpClient> = FakeHttpClient::create(|_| async {
-            Ok(http_client::Response::builder()
-                .status(200)
-                .body(AsyncBody::from_reader(Stalls(false)))?)
-        });
-        let download = download_model(
-            client,
-            model,
-            &directory,
-            "https://example.test/model",
-            |_| {},
+    #[test]
+    fn test_catalog_has_the_three_models_with_hashes() {
+        assert_eq!(MODELS.len(), 3);
+        assert_eq!(MODEL_SOURCES, ["huggingface.co", "hf-mirror.com"]);
+        for model in MODELS {
+            assert_eq!(model.sha256.len(), 64, "{}", model.id);
+            assert!(
+                model
+                    .url(MODEL_SOURCES[0])
+                    .starts_with("https://huggingface.co/handy-computer/")
+            );
+            assert!(
+                model
+                    .url(MODEL_SOURCES[1])
+                    .starts_with("https://hf-mirror.com/handy-computer/")
+            );
+            assert!(model.url(MODEL_SOURCES[1]).contains(model.revision));
+            // The answers already in `downloads.allowed` keep applying.
+            assert_eq!(model.component_id(), format!("voice-model-{}", model.id));
+        }
+        assert_eq!(
+            SENSE_VOICE_SMALL.url(MODEL_SOURCES[1]),
+            "https://hf-mirror.com/handy-computer/SenseVoiceSmall-gguf/resolve/4a08b8e900b38a977e32eb08d5d0697d6e72ba04/SenseVoiceSmall-Q8_0.gguf?download=true"
         );
-        // Polled until it waits for more bytes, then dropped, as cancelling does.
-        assert!(download.now_or_never().is_none());
-        assert!(!model.path(&directory).with_extension("gguf.part").exists());
+        assert_eq!(
+            SENSE_VOICE_SMALL.component().source.as_deref(),
+            Some("huggingface.co / hf-mirror.com")
+        );
+        assert_eq!(SENSE_VOICE_SMALL.size_text(), "253 MB");
+        assert_eq!(WHISPER_LARGE_V3_TURBO.size_text(), "886 MB");
+        assert_eq!(WHISPER_TINY.size_text(), "46 MB");
+    }
+
+    #[test]
+    fn test_download_checks_the_hash_and_reports_progress() {
+        let directory = tempfile_directory("download-ok");
+        let model = test_model(BYTES);
+        let (client, hosts) = sources(Serves::File(BYTES), Serves::File(BYTES));
+        let (result, progress) = download(client, model, &directory);
+        let path = result.expect("download");
+        assert_eq!(progress.last(), Some(&(BYTES.len() as u64)));
+        assert_eq!(std::fs::read(&path).expect("read"), BYTES);
+        assert!(model.is_downloaded(&directory));
+        assert!(!path.with_extension("gguf.part").exists());
+        assert_eq!(
+            *hosts.lock(),
+            vec!["huggingface.co"],
+            "the mirror isn't asked when the first source works"
+        );
+        delete_model(model, &directory).expect("delete");
         assert!(!model.is_downloaded(&directory));
     }
 
     #[test]
-    fn test_download_of_a_missing_file_fails() {
+    fn test_an_unreachable_source_falls_back_to_the_mirror() {
+        let directory = tempfile_directory("download-fallback");
+        let model = test_model(BYTES);
+        let (client, hosts) = sources(Serves::Nothing, Serves::File(BYTES));
+        let (result, progress) = download(client, model, &directory);
+        let path = result.expect("downloaded from the mirror");
+        assert_eq!(*hosts.lock(), vec!["huggingface.co", "hf-mirror.com"]);
+        assert_eq!(std::fs::read(&path).expect("read"), BYTES);
+        assert!(model.is_downloaded(&directory));
+        assert_eq!(progress.first(), Some(&0));
+        assert_eq!(progress.last(), Some(&(BYTES.len() as u64)));
+    }
+
+    #[test]
+    fn test_a_server_error_falls_back_to_the_mirror() {
+        let directory = tempfile_directory("download-5xx");
+        let model = test_model(BYTES);
+        let (client, hosts) = sources(Serves::Status(503), Serves::File(BYTES));
+        let (result, _) = download(client, model, &directory);
+        result.expect("downloaded from the mirror");
+        assert_eq!(*hosts.lock(), vec!["huggingface.co", "hf-mirror.com"]);
+        assert!(model.is_downloaded(&directory));
+    }
+
+    #[test]
+    fn test_a_download_that_breaks_off_starts_over_from_the_mirror() {
+        let directory = tempfile_directory("download-broken");
+        let model = test_model(BYTES);
+        let (client, hosts) = sources(Serves::BreaksAfter(BYTES, 10), Serves::File(BYTES));
+        let (result, progress) = download(client, model, &directory);
+        let path = result.expect("downloaded from the mirror");
+        assert_eq!(*hosts.lock(), vec!["huggingface.co", "hf-mirror.com"]);
+        assert_eq!(std::fs::read(&path).expect("read"), BYTES);
+        // 10 bytes from the first source, then back to 0 and the whole file.
+        assert_eq!(progress, vec![10, 0, BYTES.len() as u64]);
+    }
+
+    #[test]
+    fn test_a_refused_file_is_not_asked_of_the_mirror() {
         let directory = tempfile_directory("download-404");
-        let model = test_model(b"x");
-        let client: Arc<dyn HttpClient> = FakeHttpClient::with_404_response();
-        let result = futures::executor::block_on(download_model(
-            client,
-            model,
-            &directory,
-            "https://example.test/model",
-            |_| {},
+        let model = test_model(BYTES);
+        let (client, hosts) = sources(Serves::Status(404), Serves::File(BYTES));
+        let (result, _) = download(client, model, &directory);
+        let failure = result.expect_err("404 fails");
+        assert_eq!(*hosts.lock(), vec!["huggingface.co"]);
+        assert!(matches!(
+            failure.attempts.as_slice(),
+            [("huggingface.co", DownloadError::Refused(404))]
         ));
-        assert!(result.is_err());
+        assert_eq!(
+            failure.message_in(true),
+            "识别模型下载失败：huggingface.co 返回 HTTP 404。"
+        );
+        assert_eq!(
+            failure.message_in(false),
+            "Couldn't download the recognition model: huggingface.co answered HTTP 404."
+        );
+        assert!(!model.is_downloaded(&directory));
+    }
+
+    #[test]
+    fn test_download_with_a_wrong_hash_keeps_nothing() {
+        let directory = tempfile_directory("download-bad");
+        let model = test_model(b"the expected bytes");
+        let (client, hosts) = sources(
+            Serves::File(b"the wrong bytes!!!"),
+            Serves::File(b"the expected bytes"),
+        );
+        let (result, _) = download(client, model, &directory);
+        let failure = result.expect_err("wrong hash");
+        assert_eq!(
+            *hosts.lock(),
+            vec!["huggingface.co"],
+            "a file that arrived wrong is not a network problem"
+        );
+        assert!(!model.is_downloaded(&directory));
+        assert!(!model.path(&directory).exists());
+        assert!(!model.path(&directory).with_extension("gguf.part").exists());
+        assert_eq!(
+            failure.message_in(true),
+            "识别模型下载失败：下载的文件和校验值不一致，已删除。再试一次。"
+        );
+        assert_eq!(
+            failure.message_in(false),
+            "Couldn't download the recognition model: the downloaded file didn't match its checksum and was deleted. Try again."
+        );
+    }
+
+    #[test]
+    fn test_a_wrong_file_from_the_mirror_keeps_nothing() {
+        let directory = tempfile_directory("download-bad-mirror");
+        let model = test_model(b"the expected bytes");
+        let (client, _) = sources(Serves::Nothing, Serves::File(b"the wrong bytes!!!"));
+        let (result, _) = download(client, model, &directory);
+        let failure = result.expect_err("wrong hash");
+        assert!(matches!(
+            failure.attempts.as_slice(),
+            [
+                ("huggingface.co", DownloadError::Unreachable(_)),
+                ("hf-mirror.com", DownloadError::Mismatch { .. })
+            ]
+        ));
+        assert!(!model.path(&directory).exists());
+        assert!(!model.path(&directory).with_extension("gguf.part").exists());
+        assert!(failure.message_in(true).contains("校验值不一致"));
+    }
+
+    #[test]
+    fn test_a_file_bigger_than_it_should_be_is_refused_at_once() {
+        let directory = tempfile_directory("download-big");
+        let model = test_model(b"short");
+        let (client, _) = sources(Serves::File(b"much longer than the model"), Serves::Nothing);
+        let (result, _) = download(client, model, &directory);
+        let failure = result.expect_err("too big");
+        assert!(matches!(
+            failure.attempts.as_slice(),
+            [(_, DownloadError::Mismatch { .. })]
+        ));
+        assert!(!model.path(&directory).with_extension("gguf.part").exists());
+    }
+
+    #[test]
+    fn test_when_neither_source_can_be_reached_the_message_names_both() {
+        let directory = tempfile_directory("download-none");
+        let model = test_model(BYTES);
+        let (client, hosts) = sources(Serves::Nothing, Serves::Nothing);
+        let (result, _) = download(client, model, &directory);
+        let failure = result.expect_err("no source");
+        assert_eq!(*hosts.lock(), vec!["huggingface.co", "hf-mirror.com"]);
+        assert_eq!(
+            failure.message_in(true),
+            "识别模型下载失败：连不上 huggingface.co 和 hf-mirror.com。检查网络或代理后再试一次。"
+        );
+        assert_eq!(
+            failure.message_in(false),
+            "Couldn't download the recognition model: couldn't reach huggingface.co or hf-mirror.com. Check the network or proxy and try again."
+        );
+        assert!(
+            failure.to_string().contains("operation timed out"),
+            "{failure}"
+        );
+        assert!(!model.path(&directory).with_extension("gguf.part").exists());
+    }
+
+    #[test]
+    fn test_when_both_sources_fail_differently_the_message_says_how() {
+        let directory = tempfile_directory("download-mixed");
+        let model = test_model(BYTES);
+        let (client, _) = sources(Serves::Status(502), Serves::BreaksAfter(BYTES, 4));
+        let (result, _) = download(client, model, &directory);
+        let failure = result.expect_err("both failed");
+        assert_eq!(
+            failure.message_in(true),
+            "识别模型下载失败：huggingface.co 出错（HTTP 502），从 hf-mirror.com 下载中断。检查网络或代理后再试一次。"
+        );
+        assert_eq!(
+            failure.message_in(false),
+            "Couldn't download the recognition model: huggingface.co had an error (HTTP 502), the download from hf-mirror.com broke off. Check the network or proxy and try again."
+        );
+    }
+
+    #[test]
+    fn test_a_disk_that_cannot_take_the_file_says_so() {
+        let directory = tempfile_directory("download-disk");
+        let model = test_model(BYTES);
+        // A file where the model's folder should go.
+        std::fs::write(directory.join(model.id), b"in the way").expect("blocker");
+        let (client, hosts) = sources(Serves::File(BYTES), Serves::File(BYTES));
+        let (result, _) = download(client, model, &directory);
+        let failure = result.expect_err("disk");
+        assert!(matches!(
+            failure.attempts.as_slice(),
+            [(_, DownloadError::Disk(_))]
+        ));
+        assert!(
+            hosts.lock().is_empty(),
+            "nothing is asked for that can't be kept"
+        );
+        assert!(
+            failure
+                .message_in(true)
+                .starts_with("识别模型下载失败：写不进磁盘（"),
+            "{}",
+            failure.message_in(true)
+        );
+        assert!(
+            failure.message_in(false).starts_with(
+                "Couldn't download the recognition model: it couldn't be written to disk ("
+            ),
+            "{}",
+            failure.message_in(false)
+        );
+    }
+
+    #[test]
+    fn test_cancelling_a_download_removes_the_partial_file_and_tries_no_other_source() {
+        use futures::FutureExt as _;
+
+        let directory = tempfile_directory("download-cancel");
+        let model = test_model(b"the whole model, which never arrives");
+        let (client, hosts) = sources(Serves::Stalls, Serves::File(BYTES));
+        let download = download_model(client, model, &directory, |_| {});
+        // Polled until it waits for more bytes, then dropped, as cancelling does.
+        assert!(download.now_or_never().is_none());
+        assert!(!model.path(&directory).with_extension("gguf.part").exists());
+        assert!(!model.is_downloaded(&directory));
+        assert_eq!(*hosts.lock(), vec!["huggingface.co"]);
     }
 
     fn tempfile_directory(name: &str) -> PathBuf {

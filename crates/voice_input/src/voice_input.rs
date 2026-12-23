@@ -23,6 +23,7 @@ use futures::{StreamExt as _, channel::mpsc};
 use gpui::{
     App, AppContext as _, Context, Entity, EntityId, Global, KeyUpEvent, Task, Window, actions,
 };
+use http_client::HttpClient;
 use parking_lot::Mutex;
 use settings::{RegisterSetting, Settings, SettingsStore, update_settings_file};
 use util::{ResultExt as _, i18n::tr};
@@ -32,8 +33,9 @@ pub use engine::transcribe_loader;
 pub use engine::{LoadRecognizer, Recognizer, missing_loader};
 pub use hotkey::{Effect, Event, HOLD_THRESHOLD, Hotkey};
 pub use models::{
-    MODELS, ModelInfo, SENSE_VOICE_SMALL, WHISPER_LARGE_V3_TURBO, WHISPER_TINY, delete_model,
-    download_model, megabytes, model_by_id, models_directory,
+    DownloadError, DownloadFailure, MODEL_SOURCES, MODELS, ModelInfo, SENSE_VOICE_SMALL,
+    WHISPER_LARGE_V3_TURBO, WHISPER_TINY, delete_model, download_model, megabytes, model_by_id,
+    models_directory,
 };
 pub use recorder::{
     Downsampler, InputDevice, MAX_RECORDING, RecordError, Recorder, SAMPLE_RATE,
@@ -208,6 +210,43 @@ pub fn download_rules() -> DownloadRules {
     Arc::new(|model| net_guard::global().decision(&model.component(), false, true))
 }
 
+/// The HTTP client a model download uses, made when the download starts.
+pub type DownloadClient = Arc<dyn Fn(&mut App) -> Arc<dyn HttpClient>>;
+
+/// Solo's HTTP client when it has a proxy (from the `proxy` setting or the
+/// environment). Without one, a client made for this download: the HTTP
+/// client reads the system proxy only when it is made, so Solo's own one
+/// doesn't see a system proxy turned on after Solo started. Only the model
+/// download gets the new client; Solo's own one stays as it is.
+pub fn fresh_download_client() -> DownloadClient {
+    Arc::new(|cx| {
+        let solo_client = cx.http_client();
+        if solo_client.proxy().is_some() {
+            return solo_client;
+        }
+        let user_agent = solo_client
+            .user_agent()
+            .and_then(|agent| agent.to_str().ok())
+            .unwrap_or("Solo")
+            .to_string();
+        let made = {
+            let _tokio = gpui_tokio::Tokio::handle(cx).enter();
+            reqwest_client::ReqwestClient::proxy_and_user_agent(None, &user_agent)
+        };
+        match made {
+            Ok(client) => {
+                let client: Arc<dyn HttpClient> =
+                    Arc::new(net_guard::OfflineHttpClient::new(Arc::new(client)));
+                client
+            }
+            Err(error) => {
+                log::warn!("voice input: making an HTTP client for the model download: {error:#}");
+                solo_client
+            }
+        }
+    })
+}
+
 struct LoadedEngine {
     model_id: &'static str,
     recognizer: Box<dyn Recognizer>,
@@ -232,6 +271,7 @@ pub struct VoiceInput {
     load_recognizer: LoadRecognizer,
     open_capture: OpenCapture,
     download_rules: DownloadRules,
+    download_client: DownloadClient,
     remember_download: RememberDownload,
     forget_download: RememberDownload,
     models_directory: PathBuf,
@@ -255,6 +295,7 @@ pub struct Parts {
     pub load_recognizer: LoadRecognizer,
     pub open_capture: OpenCapture,
     pub download_rules: DownloadRules,
+    pub download_client: DownloadClient,
     pub remember_download: RememberDownload,
     pub forget_download: RememberDownload,
     pub models_directory: PathBuf,
@@ -270,6 +311,7 @@ impl Parts {
             load_recognizer,
             open_capture: open_microphone(),
             download_rules: download_rules(),
+            download_client: fresh_download_client(),
             remember_download: remember_in_settings(),
             forget_download: forget_in_settings(),
             models_directory: models_directory(),
@@ -385,6 +427,7 @@ impl VoiceInput {
             load_recognizer: parts.load_recognizer,
             open_capture: parts.open_capture,
             download_rules: parts.download_rules,
+            download_client: parts.download_client,
             remember_download: parts.remember_download,
             forget_download: parts.forget_download,
             models_directory: parts.models_directory,
@@ -598,11 +641,12 @@ impl VoiceInput {
             },
             cx,
         );
-        let client = cx.http_client();
+        let client = (self.download_client.clone())(cx);
         let directory = self.models_directory.clone();
         let (progress_sender, mut progress) = mpsc::unbounded::<u64>();
+        // Tries huggingface.co, then hf-mirror.com when it can't be reached.
         let download = cx.background_spawn(async move {
-            download_model(client, model, &directory, &model.url(), move |received| {
+            download_model(client, model, &directory, move |received| {
                 progress_sender.unbounded_send(received).ok();
             })
             .await
@@ -642,18 +686,14 @@ impl VoiceInput {
                         this.hotkey.handle(Event::Release, now);
                         this.start_listening(cx);
                     }
-                    Err(error) => {
-                        log::error!("downloading the voice model failed: {error:#}");
-                        this.fail(
-                            Notice::Failed(
-                                tr(
-                                    "Couldn't download the recognition model",
-                                    "识别模型下载失败",
-                                )
-                                .to_string(),
-                            ),
-                            cx,
-                        );
+                    Err(failure) => {
+                        log::error!("downloading the voice model failed: {failure}");
+                        let notice = match net_guard::ensure_online(model.label) {
+                            // Offline mode came on during the download.
+                            Err(blocked) => Notice::DownloadBlocked(blocked.to_string()),
+                            Ok(()) => Notice::Failed(failure.message()),
+                        };
+                        this.fail(notice, cx);
                     }
                 }
             })
@@ -921,6 +961,7 @@ pub mod test_support {
                 load_recognizer: Arc::new(move |_| Ok(Box::new(Says(spoken)))),
                 open_capture: Arc::new(|_| Ok(Box::new(Silence))),
                 download_rules: Arc::new(|_| net_guard::Decision::Allow),
+                download_client: Arc::new(|cx| cx.http_client()),
                 remember_download: Arc::new(|_, _| {}),
                 forget_download: Arc::new(|_, _| {}),
                 models_directory: directory,
