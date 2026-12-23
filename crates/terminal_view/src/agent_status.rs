@@ -737,7 +737,16 @@ impl TerminalView {
             ),
             _ => {}
         }
-        activity.background_tasks = hook.background_tasks.clone();
+        // Claude Code says it's idle a minute after its stop, listing
+        // nothing: what the stop listed still explains how the turn ended,
+        // until the next report of another kind (a prompt starts a turn).
+        let last_kind = activity.hook.map(|last| last.kind);
+        let keeps_the_stops_list = hook.kind == AgentHookKind::Idle
+            && hook.background_tasks.is_none()
+            && matches!(last_kind, Some(AgentHookKind::Stopped | AgentHookKind::Idle));
+        if !keeps_the_stops_list {
+            activity.background_tasks = hook.background_tasks.clone();
+        }
         activity.hook = Some(HookReport {
             kind: hook.kind,
             received_at: Instant::now(),
@@ -1248,7 +1257,8 @@ impl TerminalView {
                         .map(AgentBackgroundTasks::summary),
                     output_counts: hook.wait_counts_output,
                 }),
-                AgentHookKind::Stopped => {
+                // An idle report after a stop keeps the stop's list.
+                AgentHookKind::Stopped | AgentHookKind::Idle => {
                     activity
                         .background_tasks
                         .as_ref()
@@ -2942,6 +2952,23 @@ mod tests {
                 text.contains("后台任务都已结束，不算在等：subagent:completed"),
                 "{text}"
             );
+
+            // A minute later it says it's idle, listing nothing: "why" still
+            // says what the stop listed.
+            report(&terminal, &["idle;3"], cx);
+            let text = why(&view, true, cx);
+            assert!(text.contains("最后一次 hook 上报：空闲"), "{text}");
+            assert!(
+                text.contains("后台任务都已结束，不算在等：subagent:completed"),
+                "{text}"
+            );
+            assert_eq!(notifications(&view, cx), 1);
+
+            // The next prompt starts a turn: the list is the last turn's.
+            report(&terminal, &["prompt;4"], cx);
+            assert_eq!(status(&view, cx), Some(AgentStatus::Working));
+            let text = why(&view, true, cx);
+            assert!(!text.contains("后台任务"), "{text}");
         }
 
         /// SOLO: a wait from an older hook, without the list: as before,

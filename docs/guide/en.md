@@ -183,9 +183,14 @@ When Claude Code answers while work it started in the background (a
 background command, a subagent) goes on, the turn isn't over: the tab keeps
 showing working until that work is done and Claude has answered again.
 Tasks Claude Code lists as already ended (a subagent that completed) don't
-count. 10 minutes after Claude said it waits (a dev server left running never
-ends), the turn counts as ended, without a notification; while it waits for a
-background command or monitor, that's 10 minutes without output instead.
+count. If that work never ends (a dev server left running), the turn counts
+as ended after a while, without a notification: when it waits only for
+subagents, 10 minutes after Claude said it waits; otherwise after 10 minutes
+without output in the terminal. That covers waiting for a background command,
+a monitor or another kind of task (such as a workflow or a teammate), more
+than 20 tasks in the background (not all of them listed), and a report from
+Claude without the list of tasks (as when Solo's hook program is missing and
+a fallback script reports instead).
 `solo-cli agent why` shows what it waits for, such as
 `subagent:running,shell:completed`.
 Commands that don't run a session, such as `codex login`, `claude doctor` or

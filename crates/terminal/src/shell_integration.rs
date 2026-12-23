@@ -1686,9 +1686,19 @@ pub const ENDED_TASK_STATUSES: [&str; 6] = [
 
 /// SOLO: The types of background task that start a new turn, reported by a
 /// prompt (`UserPromptSubmit`), when they wake Claude Code: per its hooks
-/// documentation, a background subagent reporting back. For others
-/// (commands, monitors, workflows, ...) that isn't documented, so a wait for
-/// them also goes by the agent's output.
+/// documentation, a background subagent reporting back. A wait for others
+/// (commands, monitors, workflows, ...) also goes by the agent's output.
+///
+/// A command or monitor that ends wakes Claude Code with a task
+/// notification too, and one such wake was seen reported as a prompt; but
+/// it isn't documented for them, and guessing wrong costs more one way than
+/// the other. Listed here without that report, a command running longer
+/// than 10 minutes would show idle while Claude waits for it, and the turn
+/// it wakes for would show neither working nor a notification. Left out
+/// while it has that report, the wait just ends later: 10 minutes after
+/// Claude's last output (the summary it shows when you come back, the keys
+/// you type) instead of after its report. So they're left out until it's
+/// seen that each wake of theirs is reported.
 pub const TASKS_WAKING_WITH_A_PROMPT: [&str; 1] = ["subagent"];
 
 /// SOLO: The most tasks a background-tasks report lists.
@@ -2500,6 +2510,62 @@ mod tests {
                 "stop",
                 r#"{"hook_event_name":"Stop","background_tasks":[{"id":"a1","type":"subagent","status":"completed"},{"id":"b1","type":"shell"}]}"#,
                 "wait",
+            ),
+            // Task by task, as the program reads them: a task without a
+            // status goes on, even next to one with an ended status; a
+            // status is trimmed, and a later one replaces an earlier one;
+            // text in other fields, nested objects and lists elsewhere don't
+            // count. A list cut short (which the program can't read at all)
+            // is a wait here.
+            (
+                "stop",
+                r#"{"hook_event_name":"Stop","background_tasks":[{"status":"completed"},{"type":"shell"}]}"#,
+                "wait",
+            ),
+            (
+                "stop",
+                r#"{"hook_event_name":"Stop","background_tasks":[{"type":"shell","status":"  Completed "}]}"#,
+                "stop",
+            ),
+            (
+                "stop",
+                r#"{"hook_event_name":"Stop","background_tasks":[{"type":"shell","status":null}]}"#,
+                "wait",
+            ),
+            (
+                "stop",
+                r#"{"hook_event_name":"Stop","background_tasks":["t1"]}"#,
+                "wait",
+            ),
+            (
+                "stop",
+                r#"{"hook_event_name":"Stop","background_tasks":[{"type":"shell","command":"echo \"}]{\\\"status\\\":\\\"completed\\\"\"","status":"running"}]}"#,
+                "wait",
+            ),
+            (
+                "stop",
+                r#"{"hook_event_name":"Stop","background_tasks":[{"type":"shell","description":"a ] b } c","status":"failed","meta":{"status":"running"}}]}"#,
+                "stop",
+            ),
+            (
+                "stop",
+                r#"{"hook_event_name":"Stop","background_tasks":[{"type":"shell","status":"completed","status":7}]}"#,
+                "wait",
+            ),
+            (
+                "stop",
+                r#"{"hook_event_name":"Stop","tool_input":{"background_tasks":[{"status":"running"}]},"background_tasks":[]}"#,
+                "stop",
+            ),
+            (
+                "stop",
+                r#"{"hook_event_name":"Stop","background_tasks":[{"type":"shell","status":"running""#,
+                "wait",
+            ),
+            (
+                "stop",
+                "{\n  \"hook_event_name\": \"Stop\",\n  \"background_tasks\": [\n    { \"type\": \"subagent\", \"status\": \"Cancelled\" },\n    { \"type\": \"monitor\", \"status\": \"stopped\" }\n  ]\n}",
+                "stop",
             ),
             ("stop", r#"{"hook_event_name":"Stop"}"#, "stop"),
             ("stop", "not JSON", "stop"),

@@ -137,8 +137,9 @@ it in `solo-cli agent why` and writes it to its log. A wait whose tasks still
 going on are all subagents, which start Claude Code again with a `prompt`
 report (its `UserPromptSubmit` hook runs for a background subagent reporting
 back), ends 10 minutes after the report whatever Claude prints meanwhile;
-for other tasks (background commands, monitors), and a wait without the
-list, output puts the end off as before. An older Solo ignores the `tasks`
+for other tasks (background commands, monitors, workflows and other types),
+a wait listing more than 20 tasks (not all of them listed), and a wait
+without the list, output puts the end off as before. An older Solo ignores the `tasks`
 report.
 
 ## How fast the model answers
