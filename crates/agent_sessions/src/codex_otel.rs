@@ -490,8 +490,13 @@ fn random_token() -> String {
 /// Serves one connection's requests until it closes.
 fn serve(stream: TcpStream, token: &str, telemetry: &Mutex<CodexTelemetry>) -> std::io::Result<()> {
     stream.set_read_timeout(Some(IDLE_TIMEOUT))?;
-    let mut writer = stream.try_clone()?;
-    let mut reader = BufReader::new(stream);
+    // SOLO: read and written through the one socket. A copy of it
+    // (`try_clone`) can be inherited by every program Solo starts while the
+    // connection is open, even though it's made not to be
+    // (rust-lang/rust#70719 on Windows): it then stays open in that program
+    // after it's closed here, and is reset when that program ends.
+    let mut writer = &stream;
+    let mut reader = BufReader::new(&stream);
     loop {
         let Some(request) = read_request(&mut reader)? else {
             return Ok(());
@@ -918,6 +923,56 @@ mod tests {
             }
             assert!(response.starts_with(b"HTTP/1.1 200 OK"));
         }
+    }
+
+    /// A program Solo starts while Codex is connected doesn't get a copy of
+    /// the connection: once a request asks for it to close, it's closed then,
+    /// not when that program ends (and reset, as the release 2.5.10's CI run
+    /// saw while a test ran `cmd`).
+    #[cfg(windows)]
+    #[test]
+    fn test_programs_started_meanwhile_dont_keep_connections() {
+        let receiver = Receiver::start().unwrap();
+        let body = serde_json::to_vec(&session()).unwrap();
+        let head = |connection: &str| {
+            format!(
+                "POST {LOGS_PATH} HTTP/1.1\r\nHost: 127.0.0.1\r\n{TOKEN_HEADER}: {}\r\nContent-Length: {}\r\nConnection: {connection}\r\n\r\n",
+                receiver.token,
+                body.len()
+            )
+        };
+        let mut stream = TcpStream::connect(("127.0.0.1", receiver.port)).unwrap();
+        // Kept open after the first request, as Codex keeps its connections.
+        stream.write_all(head("keep-alive").as_bytes()).unwrap();
+        stream.write_all(&body).unwrap();
+        let mut response = Vec::new();
+        while !response.ends_with(b"{}") {
+            let mut byte = [0u8; 1];
+            stream.read_exact(&mut byte).unwrap();
+            response.push(byte[0]);
+        }
+        assert!(response.starts_with(b"HTTP/1.1 200 OK"));
+
+        // A program that runs for a minute, started the way Solo starts them.
+        let mut program = util::command::new_command("ping")
+            .args(["-n", "60", "127.0.0.1"])
+            .stdin(std::process::Stdio::null())
+            .stdout(std::process::Stdio::null())
+            .stderr(std::process::Stdio::null())
+            .kill_on_drop(true)
+            .spawn()
+            .unwrap();
+        stream.write_all(head("close").as_bytes()).unwrap();
+        stream.write_all(&body).unwrap();
+        stream
+            .set_read_timeout(Some(Duration::from_secs(10)))
+            .unwrap();
+        let mut response = Vec::new();
+        let read = stream.read_to_end(&mut response);
+        program.kill().ok();
+        read.expect("the connection closed while the program ran");
+        assert!(response.starts_with(b"HTTP/1.1 200 OK"));
+        assert!(response.ends_with(b"\r\n\r\n{}"));
     }
 
     #[test]

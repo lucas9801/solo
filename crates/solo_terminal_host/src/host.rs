@@ -828,14 +828,36 @@ fn serve(spec: Spec, console: Arc<Console>, pipes: Pipes, log: Arc<Log>) {
 mod tests {
     use super::*;
 
+    /// Counted, not from the clock: the tests run at once, and two of them
+    /// could read the same time (it goes in steps of 100 ns), and then the
+    /// second couldn't make its pipes, the first's having the name.
     fn unique_pipe_name() -> String {
-        let nanos = std::time::SystemTime::now()
-            .duration_since(std::time::UNIX_EPOCH)
-            .map_or(0, |elapsed| elapsed.as_nanos());
+        static NEXT: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
         format!(
-            r"\\.\pipe\solo-terminal-host-test-{}-{nanos}",
-            std::process::id()
+            r"\\.\pipe\solo-terminal-host-test-{}-{}",
+            std::process::id(),
+            NEXT.fetch_add(1, std::sync::atomic::Ordering::Relaxed)
         )
+    }
+
+    #[test]
+    fn test_pipe_names_differ_between_tests() {
+        let start = Arc::new(std::sync::Barrier::new(4));
+        let threads = (0..4)
+            .map(|_| {
+                let start = start.clone();
+                thread::spawn(move || {
+                    start.wait();
+                    (0..1000).map(|_| unique_pipe_name()).collect::<Vec<_>>()
+                })
+            })
+            .collect::<Vec<_>>();
+        let names = threads
+            .into_iter()
+            .flat_map(|thread| thread.join().unwrap())
+            .collect::<Vec<_>>();
+        let different = names.iter().collect::<HashSet<_>>();
+        assert_eq!(different.len(), names.len());
     }
 
     #[test]
