@@ -2182,6 +2182,7 @@ mod tests {
                 kind: AgentHookKind::PromptSubmitted,
                 received_at: Instant::now(),
                 sent_at_ms: None,
+                wait_counts_output: false,
             }),
             ..Default::default()
         };
