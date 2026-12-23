@@ -755,9 +755,11 @@ where you were typing. It never presses Enter for you.
   offers to continue its session (for example `claude --resume <session id>`).
   Claude Code, Codex and Copilot CLI continue the session their hooks reported
   in that terminal, so several in one folder each get their own, and it
-  follows `/clear` or a switch to another session. A session nothing was sent
-  in yet offers only Dismiss. One saved before this, or with no hook report,
-  continues the folder's most recent session as before.
+  follows `/clear` or a switch to another session (`/resume`, `--continue`). A
+  session nothing was sent in yet offers only Dismiss; so does Codex started
+  with Solo's hooks before its first prompt, since it reports nothing until
+  then. One saved before this, or with no hook report, continues the folder's
+  most recent session as before.
 - Closing the last terminal keeps the terminal column open, with buttons for a
   new terminal (Ctrl+Shift+`), one for each of the first four agents installed
   (in the order Claude Code, Codex, Gemini CLI, Copilot CLI, OpenCode, Qwen

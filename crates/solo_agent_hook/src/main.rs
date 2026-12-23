@@ -120,6 +120,14 @@ fn main() {
             format!("\x1b]6973;agent;nonce={nonce};{kind};{sent_at_ms};{session_id}\x07")
         }
     };
+    // SOLO: after a session start that continues a session, the report
+    // that says so (G88).
+    let resumed = if kind == "start" {
+        resumed_report(&input, &nonce, &sent_at_ms, &session_id, agent).unwrap_or_default()
+    } else {
+        String::new()
+    };
+    let sequence = format!("{sequence}{resumed}");
     if let Err(error) = write_to_terminal(sequence.as_bytes()) {
         eprintln!("solo-agent-hook: failed to write to the terminal: {error}");
     }
@@ -413,6 +421,31 @@ fn model_sequence(
         "\x1b]6973;agent;nonce={nonce};model;{sent_at_ms};{session_id};{};{model}\x07",
         agent.unwrap_or_default()
     ))
+}
+
+/// SOLO: The `resumed` report for a SessionStart hook's input whose session
+/// continues one with its conversation: Claude Code's and Codex's `source`
+/// `resume` (`--resume`, `--continue`, `/resume`, `codex resume`) or `fork`,
+/// unlike `startup` and `clear`. It tells Solo the session has a prompt in
+/// it, to resume it by its id after a restart; Solo versions that don't know
+/// the report ignore it (G88).
+fn resumed_report(
+    input: &str,
+    nonce: &str,
+    sent_at_ms: &str,
+    session_id: &str,
+    agent: Option<&str>,
+) -> Option<String> {
+    let event = serde_json::from_str::<serde_json::Value>(input).ok()?;
+    let field = |name: &str| event.get(name).and_then(|value| value.as_str());
+    let resumed = field("hook_event_name") == Some("SessionStart")
+        && matches!(field("source"), Some("resume" | "fork"));
+    (resumed && !session_id.is_empty()).then(|| {
+        format!(
+            "\x1b]6973;agent;nonce={nonce};resumed;{sent_at_ms};{session_id};{}\x07",
+            agent.unwrap_or_default()
+        )
+    })
 }
 
 /// SOLO: Whether Claude Code's Stop input lists work still going on in the
@@ -1486,6 +1519,56 @@ mod tests {
         assert_eq!(
             session_id_of(r#"{"hook_event_name":"SessionStart","session_id":"a1b2-c3"}"#),
             Some("a1b2-c3".to_string())
+        );
+    }
+
+    /// SOLO: a session start that continues a session comes with a
+    /// `resumed` report; a new or cleared one doesn't (G88).
+    #[test]
+    fn resumed_sessions_are_reported() {
+        let id = "0f6ed4b2-755b-4e18-8bd1-f60252548036";
+        let report = |source: &str, agent: Option<&str>| {
+            let input = format!(
+                r#"{{"hook_event_name":"SessionStart","source":"{source}","session_id":"{id}"}}"#
+            );
+            resumed_report(&input, "n", "7", id, agent)
+        };
+        assert_eq!(
+            report("resume", None).as_deref(),
+            Some(format!("\x1b]6973;agent;nonce=n;resumed;7;{id};\x07").as_str())
+        );
+        assert_eq!(
+            report("fork", Some("codex")).as_deref(),
+            Some(format!("\x1b]6973;agent;nonce=n;resumed;7;{id};codex\x07").as_str())
+        );
+        assert_eq!(report("startup", None), None);
+        assert_eq!(report("clear", None), None);
+        assert_eq!(report("compact", None), None);
+        // Not a session start, or no session id.
+        assert_eq!(
+            resumed_report(
+                r#"{"hook_event_name":"UserPromptSubmit","source":"resume"}"#,
+                "n",
+                "7",
+                id,
+                None
+            ),
+            None
+        );
+        assert_eq!(
+            resumed_report(
+                r#"{"hook_event_name":"SessionStart","source":"resume"}"#,
+                "n",
+                "7",
+                "",
+                None
+            ),
+            None
+        );
+        // The session start itself is still reported, as before.
+        assert_eq!(
+            kind_of(r#"{"hook_event_name":"SessionStart","source":"resume"}"#, None),
+            Some("start")
         );
     }
 

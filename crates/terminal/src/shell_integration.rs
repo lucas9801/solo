@@ -1552,6 +1552,27 @@ pub fn parse_agent_edit(params: &[String]) -> Option<PathBuf> {
         .filter(|path| path.is_absolute() && !is_network_path(path))
 }
 
+/// SOLO: The kind of an agent report that the session the agent started in
+/// continues one with its conversation (Claude Code's or Codex's
+/// SessionStart with `source` `resume` or `fork`): `OSC 6973 ; agent ;
+/// nonce=<nonce> ; resumed ; <order> ; <session id> [; <agent>]`, after that
+/// session's `start` report. Solo versions that don't know it ignore it
+/// (G88).
+pub const AGENT_RESUMED_REPORT: &str = "resumed";
+
+/// SOLO: The session an agent report (the parameters after its nonce) says
+/// the agent resumed, if it's a resumed report.
+pub fn parse_agent_resumed(params: &[String]) -> Option<String> {
+    let (kind, rest) = params.split_first()?;
+    if kind.trim() != AGENT_RESUMED_REPORT {
+        return None;
+    }
+    rest.get(1)
+        .map(|id| id.trim())
+        .filter(|id| is_session_id(id))
+        .map(str::to_string)
+}
+
 /// SOLO: The kind of an agent report on how fast the model answered one
 /// request: `OSC 6973 ; agent ; nonce=<nonce> ; response ; <order> ;
 /// <session id> ; <agent> ; <measurements>`, the measurements
@@ -1851,7 +1872,10 @@ impl AgentSessionId {
         let text = text.trim();
         let groups: Vec<&str> = text.split('-').collect();
         let lengths: Vec<usize> = groups.iter().map(|group| group.len()).collect();
-        if lengths != [8, 4, 4, 4, 12] {
+        // SOLO: hex digits only: `from_str_radix` also takes a leading `+`
+        // (G88).
+        let hex = text.chars().all(|c| c == '-' || c.is_ascii_hexdigit());
+        if lengths != [8, 4, 4, 4, 12] || !hex {
             return None;
         }
         u128::from_str_radix(&groups.concat(), 16).ok().map(Self)
@@ -3599,6 +3623,21 @@ mod tests {
                 .to_string(),
             "00000000-0000-0000-0000-00000000000a"
         );
+        // SOLO: hex digits only (G88).
+        for bad in [
+            "+f6ed4b2-755b-4e18-8bd1-f60252548036",
+            "0f6ed4b2-+55b-4e18-8bd1-f60252548036",
+            "0f6ed4b2-755b-4e18-8bd1-f6025254803g",
+        ] {
+            assert_eq!(AgentSessionId::parse(bad), None, "{bad}");
+        }
+        // SOLO: a session the agent resumed (G88), which isn't another hook.
+        let resumed = params(&["resumed", "1", session_id, "codex"]);
+        assert_eq!(parse_agent_resumed(&resumed).as_deref(), Some(session_id));
+        assert_eq!(AgentHook::parse(&resumed), None);
+        assert_eq!(parse_agent_resumed(&params(&["start", "1", session_id])), None);
+        assert_eq!(parse_agent_resumed(&params(&["resumed", "1", "a;b"])), None);
+        assert_eq!(parse_agent_resumed(&params(&["resumed", "1"])), None);
         assert_eq!(
             AgentHook::parse(&params(&["input"])).map(|hook| hook.kind),
             Some(AgentHookKind::NeedsInput)

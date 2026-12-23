@@ -121,7 +121,13 @@ Solo's own hook for Claude Code, Codex and Copilot CLI sends
 with the directory from the hook's `cwd`, which is the same format. For
 Claude Code's `Stop` with a non-empty `background_tasks` list (background
 commands, subagents, monitors), it sends `wait` instead of `stop`; scheduled
-prompts (`session_crons`) don't count.
+prompts (`session_crons`) don't count. After a `SessionStart` whose `source`
+is `resume` or `fork` (Claude Code's `--continue`, `--resume`, `/resume`;
+Codex's `resume`, `fork`), it also sends
+`ESC ] 6973 ; agent ; nonce=<nonce> ; resumed ; <order> ; <session id> ; <agent> BEL`:
+that session has a conversation in it, so Solo continues it by its id after
+a restart even before a new prompt. Solo versions that don't know `resumed`
+ignore it.
 
 ## How fast the model answers
 

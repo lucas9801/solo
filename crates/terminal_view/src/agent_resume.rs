@@ -13,7 +13,7 @@ use serde::{Deserialize, Serialize};
 use settings::Settings as _;
 use terminal::{
     Modes,
-    shell_integration::{AgentHookKind, AgentSessionId},
+    shell_integration::AgentHookKind,
     terminal_settings::TerminalSettings,
 };
 use ui::{Button, ButtonStyle, prelude::*};
@@ -59,25 +59,55 @@ impl AgentSession {
     /// keeps the id for agents that resume by it. Returns whether what's
     /// saved changed.
     fn session_reported(&mut self, session_id: &str, kind: AgentHookKind) -> bool {
+        // A prompt was sent in it: a turn started or ended.
+        let has_conversation = matches!(
+            kind,
+            AgentHookKind::PromptSubmitted | AgentHookKind::Stopped | AgentHookKind::BackgroundWait
+        );
+        self.session_followed(session_id, has_conversation)
+    }
+
+    /// SOLO: The agent's hook reported the session it started in, session
+    /// `session_id`, continues one with its conversation: Claude Code's
+    /// `--continue`, `/resume` or `--resume` picker, Codex's `resume` or
+    /// `fork` (see `terminal::shell_integration::AGENT_RESUMED_REPORT`).
+    /// Returns whether what's saved changed.
+    fn session_resumed(&mut self, session_id: &str) -> bool {
+        self.session_followed(session_id, true)
+    }
+
+    /// SOLO: The agent is in session `session_id`, which `has_conversation`
+    /// if a prompt is known to have been sent in it.
+    fn session_followed(&mut self, session_id: &str, has_conversation: bool) -> bool {
         let Some((_, name)) = program(&self.command) else {
             return false;
         };
         if !RESUME_BY_ID.iter().any(|(agent, _)| *agent == name) {
             return false;
         }
+        let after_a_prompt = RESUME_AFTER_A_PROMPT.contains(&name.as_str());
+        // SOLO: it'd go into the command typed to continue: not one the agent
+        // would take for an option (`--dangerously-skip-permissions`), which
+        // anything run in the terminal could report. For the agents that
+        // resume after a prompt the agent's now in a session that can't be
+        // named, and the most recent one may be another terminal's: nothing
+        // to continue rather than maybe the wrong one (G88).
+        if !is_typable_session_id(&name, session_id) {
+            if !after_a_prompt || (self.session_id.is_none() && self.no_conversation) {
+                return false;
+            }
+            self.session_id = None;
+            self.no_conversation = true;
+            return true;
+        }
         let saved = self.session_id.as_deref() == Some(session_id);
-        if !RESUME_AFTER_A_PROMPT.contains(&name.as_str()) {
+        if !after_a_prompt {
             if saved {
                 return false;
             }
             self.session_id = Some(session_id.to_string());
             return true;
         }
-        // A prompt was sent in it: a turn started or ended.
-        let has_conversation = matches!(
-            kind,
-            AgentHookKind::PromptSubmitted | AgentHookKind::Stopped | AgentHookKind::BackgroundWait
-        );
         if has_conversation {
             if saved && !self.no_conversation {
                 return false;
@@ -179,31 +209,64 @@ const RESUME_BY_ID: &[(&str, &str)] = &[
 /// don't say, so they're taken the same way.
 const RESUME_AFTER_A_PROMPT: &[&str] = &["claude", "codex", "copilot"];
 
-/// SOLO: The session `command` resumes by its id, as Solo types it for
-/// agents of [`RESUME_AFTER_A_PROMPT`]: one with a prompt in it, since the
-/// agent found it. Claude Code's `--fork-session` starts another.
+/// SOLO: The session `command` resumes by its id, for agents of
+/// [`RESUME_AFTER_A_PROMPT`]: one with a prompt in it, since the agent found
+/// it. Claude Code takes `--resume <id>`, `--resume=<id>` or `-r <id>`; Codex
+/// `resume <id>`; Copilot CLI `--resume=<id>` (its value is optional, so
+/// only after `=`). Claude Code's `--fork-session` starts another session.
 fn resumed_session_id(command: &str) -> Option<String> {
     let (_, name) = program(command)?;
-    if !RESUME_AFTER_A_PROMPT.contains(&name.as_str()) {
-        return None;
-    }
-    let (_, flag) = RESUME_BY_ID.iter().find(|(agent, _)| *agent == name)?;
+    let (spaced, joined): (&[&str], &[&str]) = match name.as_str() {
+        "claude" => (&["--resume", "-r"], &["--resume="]),
+        "codex" => (&["resume"], &[]),
+        "copilot" => (&[], &["--resume="]),
+        _ => return None,
+    };
     let arguments: Vec<&str> = command.split_whitespace().skip(1).collect();
     if arguments.contains(&"--fork-session") {
         return None;
     }
-    let flag = *flag;
-    let id = if flag.ends_with('=') {
-        arguments
-            .iter()
-            .find_map(|argument| argument.strip_prefix(flag))
+    let id = arguments.iter().enumerate().find_map(|(ix, argument)| {
+        if spaced.contains(argument) {
+            arguments.get(ix + 1).copied()
+        } else {
+            joined.iter().find_map(|flag| argument.strip_prefix(flag))
+        }
+    })?;
+    is_uuid(id).then(|| id.to_string())
+}
+
+/// SOLO: Whether `id` is a UUID as the agents write them, 8-4-4-4-12 hex
+/// digits, and nothing more (G88).
+fn is_uuid(id: &str) -> bool {
+    id.len() == 36
+        && id.bytes().enumerate().all(|(ix, byte)| {
+            if matches!(ix, 8 | 13 | 18 | 23) {
+                byte == b'-'
+            } else {
+                byte.is_ascii_hexdigit()
+            }
+        })
+}
+
+/// SOLO: Whether the session id agent `name`'s hook reported can go into the
+/// command that resumes it: for the agents of [`RESUME_AFTER_A_PROMPT`] a
+/// UUID, as their ids are; for the others one of their ids that a program
+/// wouldn't take for an option (no leading `-` or `+`) (G88).
+fn is_typable_session_id(name: &str, id: &str) -> bool {
+    if RESUME_AFTER_A_PROMPT.contains(&name) {
+        is_uuid(id)
     } else {
-        arguments
-            .iter()
-            .position(|argument| *argument == flag)
-            .and_then(|ix| arguments.get(ix + 1).copied())
-    }?;
-    AgentSessionId::parse(id).map(|_| id.to_string())
+        terminal::shell_integration::is_session_id(id) && !id.starts_with(['-', '+'])
+    }
+}
+
+/// SOLO: Whether `command` runs Codex through the shell's wrapper that gives
+/// it Solo's hooks: it's typed by its name only (a path, or `codex.exe`,
+/// skips the wrapper).
+fn is_wrapped_codex(command: &str) -> bool {
+    program(command)
+        .is_some_and(|(program, _)| program.eq_ignore_ascii_case("codex"))
 }
 
 /// The program of `command` as typed, and its name, lowercase.
@@ -250,8 +313,17 @@ pub(crate) fn resume_command(command: &str, session_id: Option<&str>) -> Option<
     if !is_plain_program(program) {
         return None;
     }
+    // SOLO: an id that can't be typed safely (see `is_typable_session_id`):
+    // for the agents that resume after a prompt, nothing to continue rather
+    // than the most recent session, which may be another terminal's (G88).
+    if let Some(id) = session_id
+        && !is_typable_session_id(&name, id)
+        && RESUME_AFTER_A_PROMPT.contains(&name.as_str())
+    {
+        return None;
+    }
     let by_id = session_id
-        .filter(|id| terminal::shell_integration::is_session_id(id))
+        .filter(|id| is_typable_session_id(&name, id))
         .and_then(|id| {
             RESUME_BY_ID
                 .iter()
@@ -275,7 +347,8 @@ impl TerminalView {
     /// A command started: saves it if it's an agent, to offer continuing it
     /// should Solo quit while it runs.
     pub(crate) fn record_agent_session(&mut self, cx: &mut Context<Self>) {
-        let extra = &TerminalSettings::get_global(cx).agent_commands;
+        let settings = TerminalSettings::get_global(cx);
+        let extra = &settings.agent_commands;
         let terminal = self.terminal.read(cx);
         if terminal.task().is_some() {
             return;
@@ -298,15 +371,24 @@ impl TerminalView {
         if self.agent_resume.recorded == block.started_at {
             return;
         }
+        // SOLO: resuming one by its id, that one until another's reported.
+        let session_id = resumed_session_id(command);
+        // SOLO: Codex runs its SessionStart hook with its first turn, so it
+        // reports nothing until a prompt is sent: started with Solo's hooks,
+        // until it does there's nothing to continue, rather than its most
+        // recent session, which may be another terminal's (G88).
+        let no_conversation = session_id.is_none()
+            && is_wrapped_codex(command)
+            && settings.codex_hooks
+            && terminal.shell_integration().is_integrated();
         let session = AgentSession {
             command: command.trim().to_string(),
             working_directory: block
                 .working_directory
                 .clone()
                 .or_else(|| terminal.working_directory()),
-            // SOLO: resuming one by its id, that one until another's reported.
-            session_id: resumed_session_id(command),
-            no_conversation: false,
+            session_id,
+            no_conversation,
         };
         self.agent_resume.recorded = block.started_at;
         self.agent_resume.current = Some(session.clone());
@@ -383,6 +465,23 @@ impl TerminalView {
             return;
         };
         if !session.session_reported(session_id, kind) {
+            return;
+        }
+        let session = session.clone();
+        self.save_agent_session(Some(session), cx);
+    }
+
+    /// SOLO: The running agent's hook reported the session it started in
+    /// continues one, with its conversation (G88).
+    pub(crate) fn agent_resume_session_resumed(
+        &mut self,
+        session_id: &str,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(session) = self.agent_resume.current.as_mut() else {
+            return;
+        };
+        if !session.session_resumed(session_id) {
             return;
         }
         let session = session.clone();
@@ -635,23 +734,16 @@ mod tests {
                 "{command}"
             );
         }
-        // No id, or one that isn't: the most recent session.
+        // No id: the most recent session.
         assert_eq!(
             resume_command("claude", None).as_deref(),
             Some("claude --continue")
         );
-        assert_eq!(
-            resume_command("claude", Some("x; calc")).as_deref(),
-            Some("claude --continue")
-        );
-        assert_eq!(
-            resume_command("codex", Some("")).as_deref(),
-            Some("codex resume --last")
-        );
-        assert_eq!(
-            resume_command("copilot", Some("a b")).as_deref(),
-            Some("copilot --continue")
-        );
+        // One that isn't a UUID: nothing, not the most recent session,
+        // which may be another terminal's.
+        assert_eq!(resume_command("claude", Some("x; calc")), None);
+        assert_eq!(resume_command("codex", Some("")), None);
+        assert_eq!(resume_command("copilot", Some("a b")), None);
         // Still not one a shell would take for more.
         assert_eq!(resume_command("claude&calc", Some(id)), None);
         // Agents that resume by id only when listed.
@@ -769,12 +861,23 @@ mod tests {
             resumed_session_id(&format!("copilot --resume={a}")).as_deref(),
             Some(a)
         );
+        // Claude Code's other ways to write it.
+        assert_eq!(
+            resumed_session_id(&format!("claude -r {a}")).as_deref(),
+            Some(a)
+        );
+        assert_eq!(
+            resumed_session_id(&format!("claude --model opus --resume={a}")).as_deref(),
+            Some(a)
+        );
         // Another session, or not an id.
         assert_eq!(
             resumed_session_id(&format!("claude --resume {a} --fork-session")),
             None
         );
         assert_eq!(resumed_session_id("claude --resume auth-refactor"), None);
+        assert_eq!(resumed_session_id("claude -r"), None);
+        assert_eq!(resumed_session_id("claude --resume --model opus"), None);
         assert_eq!(resumed_session_id("claude --continue"), None);
         assert_eq!(resumed_session_id("codex resume --last"), None);
         assert_eq!(resumed_session_id(&format!("copilot --resume {a}")), None);
@@ -786,6 +889,94 @@ mod tests {
                 .resume_command()
                 .as_deref(),
             Some(format!("claude --resume {a}").as_str())
+        );
+    }
+
+    /// SOLO: a session the agent continued (`--continue`, `/resume`, the
+    /// `--resume` picker, `codex resume`) has a prompt in it: offered by its
+    /// id before a new prompt; a new or cleared one isn't (G88).
+    #[test]
+    fn test_resumed_session_is_offered() {
+        use AgentHookKind::*;
+        let a = "0f6ed4b2-755b-4e18-8bd1-f60252548036";
+        let b = "7c5dcf5d-1111-4e18-8bd1-f60252548036";
+        let mut session = hook_reports("claude --continue", &[(SessionStarted, a)]);
+        assert_eq!(session.resume_command(), None);
+        session.session_resumed(a);
+        assert_eq!(
+            session.resume_command().as_deref(),
+            Some(format!("claude --resume {a}").as_str())
+        );
+        // `/resume` to another one.
+        session.session_reported(b, SessionStarted);
+        session.session_resumed(b);
+        assert_eq!(
+            session.resume_command().as_deref(),
+            Some(format!("claude --resume {b}").as_str())
+        );
+        // Then `/clear`: a new one, nothing in it yet.
+        session.session_reported(a, SessionStarted);
+        assert_eq!(session.resume_command(), None);
+        let mut session = hook_reports("codex resume", &[]);
+        session.session_reported(a, SessionStarted);
+        session.session_resumed(a);
+        session.session_reported(a, PromptSubmitted);
+        assert_eq!(
+            session.resume_command().as_deref(),
+            Some(format!("codex resume {a}").as_str())
+        );
+    }
+
+    /// SOLO: an id that a program would take for an option, which anything
+    /// run in the terminal can report (`solo-agent-hook report --session`),
+    /// never goes into the command typed to continue (G88).
+    #[test]
+    fn test_reported_options_are_not_typed() {
+        use AgentHookKind::*;
+        let a = "0f6ed4b2-755b-4e18-8bd1-f60252548036";
+        let plus = "+f6ed4b2-755b-4e18-8bd1-f60252548036";
+        for (command, id) in [
+            ("claude", "--dangerously-skip-permissions"),
+            ("codex", "--dangerously-bypass-approvals-and-sandbox"),
+            ("copilot", "--allow-all-tools"),
+            ("claude", plus),
+        ] {
+            // Reported alone, after a real session, or as resumed: nothing
+            // to continue, not the most recent session.
+            for reports in [
+                vec![(PromptSubmitted, id)],
+                vec![(PromptSubmitted, a), (Stopped, a), (PromptSubmitted, id)],
+            ] {
+                let session = hook_reports(command, &reports);
+                assert_eq!(session.resume_command(), None, "{command} {id}");
+            }
+            let mut session = hook_reports(command, &[]);
+            session.session_resumed(id);
+            assert_eq!(session.resume_command(), None, "{command} {id}");
+            // Saved by an earlier build.
+            assert_eq!(resume_command(command, Some(id)), None, "{command} {id}");
+        }
+        assert_eq!(resumed_session_id(&format!("claude --resume {plus}")), None);
+        assert_eq!(resumed_session_id("claude --resume --dangerously-skip-permissions"), None);
+        // The other agents' ids: never one starting `-` or `+`; their most
+        // recent session, as for any id that isn't one.
+        for id in ["--yolo", "-x", "+1"] {
+            let session = hook_reports("opencode", &[(PromptSubmitted, id)]);
+            assert_eq!(session.session_id, None, "{id}");
+            assert_eq!(
+                resume_command("opencode", Some(id)).as_deref(),
+                Some("opencode --continue")
+            );
+            assert_eq!(
+                resume_command("gemini", Some(id)).as_deref(),
+                Some("gemini --resume")
+            );
+        }
+        assert_eq!(
+            hook_reports("opencode", &[(PromptSubmitted, "ses_1-x")])
+                .resume_command()
+                .as_deref(),
+            Some("opencode --session ses_1-x")
         );
     }
 
@@ -913,7 +1104,7 @@ mod tests {
         // Before the restart, and after it.
         let mut before = Vec::new();
         let mut after = Vec::new();
-        for _ in 0..4 {
+        for _ in 0..7 {
             let (_, terminal, view) = add_display_only_terminal(&project, window, false, false, cx);
             before.push((terminal, view));
             let (_, terminal, view) = add_display_only_terminal(&project, window, false, false, cx);
@@ -928,7 +1119,15 @@ mod tests {
                 });
             })
         });
-        let agents = ["claude", "claude", "claude", "codex"];
+        let agents = [
+            "claude",
+            "claude",
+            "claude",
+            "codex",
+            "codex",
+            "claude --continue",
+            "claude",
+        ];
         for ((terminal, view), agent) in before.iter().zip(agents) {
             terminal.update(cx, |terminal, _| terminal.set_shell_nonce("n"));
             view.update(cx, |view, _| view.workspace_id = Some(workspace_id));
@@ -959,6 +1158,17 @@ mod tests {
         let terminal = &before[3].0;
         report(terminal, "start", 1, d, "codex", cx);
         report(terminal, "prompt", 2, d, "codex", cx);
+        // Codex, nothing sent: it reports nothing before its first turn.
+        // `claude --continue`: the session it continued.
+        let e = "5e6f7081-755b-4e18-8bd1-f60252548036";
+        let terminal = &before[5].0;
+        report(terminal, "start", 1, e, "", cx);
+        report(terminal, "resumed", 1, e, "", cx);
+        // An option reported as the session id, after a real session.
+        let terminal = &before[6].0;
+        report(terminal, "start", 1, a, "", cx);
+        report(terminal, "prompt", 2, a, "", cx);
+        report(terminal, "prompt", 3, "--dangerously-skip-permissions", "", cx);
         cx.run_until_parked();
 
         let expected = [
@@ -966,6 +1176,9 @@ mod tests {
             format!("claude --resume {b2}"),
             String::new(),
             format!("codex resume {d}"),
+            String::new(),
+            format!("claude --resume {e}"),
+            String::new(),
         ];
         for ((before, after), expected) in before.iter().zip(&after).zip(expected) {
             let item_id = before.1.entity_id().as_u64();
