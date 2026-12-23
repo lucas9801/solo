@@ -1,7 +1,7 @@
 # herdr_agent_detection
 
 Agent screen-detection rules from [Herdr](https://github.com/herdrdev/herdr),
-commit `ee5bfb5041bb3e4a49d591c72308aae3c81ecdde`, directory
+commit `fc0f99a5c54e40e60270c4f91c20ebaef03bb924`, directory
 `distribution/agent-detection/` (`index.toml` plus one TOML manifest per
 agent). Apache-2.0 licensed, see `LICENSE`.
 

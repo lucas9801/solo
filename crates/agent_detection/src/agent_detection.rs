@@ -4,9 +4,10 @@
 //! waiting for the user (blocked) or idle.
 //!
 //! The rules are Herdr's (vendor/herdr_agent_detection, Apache-2.0,
-//! https://github.com/herdrdev/herdr at ee5bfb5041bb3e4a49d591c72308aae3c81ecdde),
-//! and so is how they're evaluated: this is a port of Herdr's
-//! `src/detect/manifest.rs` (Copyright Herdr contributors, Apache License 2.0),
+//! https://github.com/herdrdev/herdr at the commit in its `REVISION`), and so
+//! is how they're evaluated: this is a port of Herdr's
+//! `src/detect/manifest.rs` at ee5bfb5041bb3e4a49d591c72308aae3c81ecdde, the
+//! same through fc0f99a5c54e (Copyright Herdr contributors, Apache License 2.0),
 //! changed to fit Solo: no fetching rules from Herdr's server; rules a user
 //! puts in a folder replace the bundled ones.
 
