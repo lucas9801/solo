@@ -1642,7 +1642,7 @@ async fn test_language_server_not_started_when_working_directory_is_missing(
         .unwrap();
     cx.run_until_parked();
     assert!(
-        fake_servers.try_next().is_err(),
+        fake_servers.try_recv().is_err(),
         "no language server should start in a folder that doesn't exist"
     );
     gone_buffer.read_with(cx, |buffer, _| {
