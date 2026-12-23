@@ -1634,12 +1634,15 @@ async fn test_language_server_not_started_when_working_directory_is_missing(
 
     // A file in a folder that no longer exists, as when the tab of a deleted
     // temporary file comes back with its unsaved text.
-    let (gone_buffer, _gone_handle) = project
+    let gone_buffer = project
         .update(cx, |project, cx| {
-            project.open_local_buffer_with_lsp(path!("/gone/main.rs"), cx)
+            project.open_local_buffer(path!("/gone/main.rs"), cx)
         })
         .await
         .unwrap();
+    let _gone_handle = project.update(cx, |project, cx| {
+        project.register_buffer_with_language_servers(&gone_buffer, cx)
+    });
     cx.run_until_parked();
     assert!(
         fake_servers.try_recv().is_err(),
@@ -1650,12 +1653,15 @@ async fn test_language_server_not_started_when_working_directory_is_missing(
     });
 
     // The same server starts for a file whose folder exists.
-    let (_buffer, _handle) = project
+    let buffer = project
         .update(cx, |project, cx| {
-            project.open_local_buffer_with_lsp(path!("/present/main.rs"), cx)
+            project.open_local_buffer(path!("/present/main.rs"), cx)
         })
         .await
         .unwrap();
+    let _handle = project.update(cx, |project, cx| {
+        project.register_buffer_with_language_servers(&buffer, cx)
+    });
     fake_servers.next().await.unwrap();
 }
 
