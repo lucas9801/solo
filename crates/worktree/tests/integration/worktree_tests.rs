@@ -6633,18 +6633,20 @@ async fn single_file_worktree_for_real_file(
     (dir, file_path, fs, tree, deleted)
 }
 
+/// Waits up to 30 seconds for the worktree to report its root deleted, and
+/// returns whether it did.
 #[cfg(target_os = "windows")]
-async fn wait_for_deleted_event(cx: &mut TestAppContext, deleted: &Cell<bool>) {
+async fn wait_for_deleted_event(cx: &mut TestAppContext, deleted: &Cell<bool>) -> bool {
     let deadline = std::time::Instant::now() + std::time::Duration::from_secs(30);
     while !deleted.get() {
-        assert!(
-            std::time::Instant::now() < deadline,
-            "the worktree didn't report its root as deleted"
-        );
+        if std::time::Instant::now() >= deadline {
+            return false;
+        }
         cx.background_executor
             .timer(std::time::Duration::from_millis(10))
             .await;
     }
+    true
 }
 
 #[cfg(target_os = "windows")]
@@ -6655,7 +6657,10 @@ async fn test_real_fs_single_file_worktree_deleted(cx: &mut TestAppContext) {
 
     // What `del` in a terminal does.
     std::fs::remove_file(&file_path).unwrap();
-    wait_for_deleted_event(cx, &deleted).await;
+    assert!(
+        wait_for_deleted_event(cx, &deleted).await,
+        "the worktree didn't report its root as deleted"
+    );
 
     tree.read_with(cx, |tree, _| {
         assert_eq!(tree.abs_path(), abs_path_before);
@@ -6665,26 +6670,73 @@ async fn test_real_fs_single_file_worktree_deleted(cx: &mut TestAppContext) {
     });
 }
 
+/// Deletes the test's own file from the Recycle Bin when dropped, also when
+/// the test fails: the `$R<id>` file the file became and the `$I<id>` record
+/// next to it. Nothing else in the Recycle Bin is touched.
+#[cfg(target_os = "windows")]
+struct RecycledFileCleanup(Option<PathBuf>);
+
+#[cfg(target_os = "windows")]
+impl Drop for RecycledFileCleanup {
+    fn drop(&mut self) {
+        let Some(recycled) = self.0.take() else {
+            return;
+        };
+        let Some(name) = recycled.file_name().and_then(|name| name.to_str()) else {
+            return;
+        };
+        let Some(id) = name.strip_prefix("$R") else {
+            return;
+        };
+        if !fs::is_recycle_bin_path(&recycled) {
+            return;
+        }
+        let record = recycled.with_file_name(format!("$I{id}"));
+        std::fs::remove_file(&recycled).ok();
+        std::fs::remove_file(&record).ok();
+    }
+}
+
+// Moves a temporary file to the real Recycle Bin (and deletes it from there
+// afterwards), so it only runs with SOLO_TEST_RECYCLE_BIN set.
 #[cfg(target_os = "windows")]
 #[gpui::test]
 async fn test_real_fs_single_file_worktree_moved_to_recycle_bin(cx: &mut TestAppContext) {
+    if std::env::var_os("SOLO_TEST_RECYCLE_BIN").is_none() {
+        eprintln!("skipped: set SOLO_TEST_RECYCLE_BIN=1 to run it");
+        return;
+    }
     let (_dir, file_path, fs, tree, deleted) = single_file_worktree_for_real_file(cx).await;
     let abs_path_before = tree.read_with(cx, |tree, _| tree.abs_path());
+    // A handle of the test's own, to find the file in the Recycle Bin.
+    let handle = fs.open_handle(&file_path).await.unwrap();
+    let mut cleanup = RecycledFileCleanup(None);
 
     // What Explorer's Delete does.
-    let trash_id = fs.trash(&file_path, Default::default()).await.unwrap();
-    wait_for_deleted_event(cx, &deleted).await;
+    fs.trash(&file_path, Default::default()).await.unwrap();
+    let dyn_fs: Arc<dyn Fs> = fs;
+    cleanup.0 = handle.current_path(&dyn_fs).ok();
+    let recycled = cleanup.0.clone();
+    let reported = wait_for_deleted_event(cx, &deleted).await;
 
+    assert!(
+        recycled
+            .as_deref()
+            .is_some_and(|recycled| fs::is_recycle_bin_path(recycled)),
+        "the file wasn't found in the Recycle Bin: {recycled:?}"
+    );
+    assert!(reported, "the worktree didn't report its root as deleted");
     tree.read_with(cx, |tree, _| {
         assert_eq!(tree.abs_path(), abs_path_before);
         assert!(!fs::is_recycle_bin_path(&tree.abs_path()));
         assert_eq!(tree.root_name().as_unix_str(), "main.cpp");
         assert!(tree.root_entry().is_none());
     });
-
-    // Leave nothing of the test in the Recycle Bin.
-    fs.restore(trash_id).await.ok();
-    std::fs::remove_file(&file_path).ok();
+    drop(cleanup);
+    assert!(
+        recycled.is_some_and(|recycled| !recycled.exists()),
+        "the test's file is still in the Recycle Bin"
+    );
 }
 
 #[gpui::test]
