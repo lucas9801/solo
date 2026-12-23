@@ -80,7 +80,8 @@ impl CommandHistory {
         }
     }
 
-    /// All entries, newest first.
+    /// All entries, newest first. Only the tests read them so.
+    #[cfg(test)]
     pub fn newest_first(&self) -> impl Iterator<Item = &str> {
         self.entries.iter().rev().map(String::as_str)
     }
