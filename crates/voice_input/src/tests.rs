@@ -927,3 +927,219 @@ fn test_cancelling_the_download_does_not_try_the_mirror(cx: &mut TestAppContext)
     assert!(!partial.exists());
     assert!(!fixture.model.is_downloaded(&fixture.directory));
 }
+
+/// A response body the test feeds: it waits for bytes until they are pushed
+/// or it is closed.
+#[derive(Clone, Default)]
+struct Feed(Arc<Mutex<FeedState>>);
+
+#[derive(Default)]
+struct FeedState {
+    chunks: std::collections::VecDeque<Vec<u8>>,
+    closed: bool,
+    waker: Option<std::task::Waker>,
+}
+
+impl Feed {
+    fn push(&self, bytes: &[u8]) {
+        let mut state = self.0.lock();
+        state.chunks.push_back(bytes.to_vec());
+        if let Some(waker) = state.waker.take() {
+            waker.wake();
+        }
+    }
+
+    fn close(&self) {
+        let mut state = self.0.lock();
+        state.closed = true;
+        if let Some(waker) = state.waker.take() {
+            waker.wake();
+        }
+    }
+}
+
+impl futures::AsyncRead for Feed {
+    fn poll_read(
+        self: std::pin::Pin<&mut Self>,
+        cx: &mut std::task::Context<'_>,
+        buffer: &mut [u8],
+    ) -> std::task::Poll<std::io::Result<usize>> {
+        let mut state = self.0.lock();
+        if let Some(chunk) = state.chunks.pop_front() {
+            let count = chunk.len().min(buffer.len());
+            buffer[..count].copy_from_slice(&chunk[..count]);
+            if count < chunk.len() {
+                state.chunks.push_front(chunk[count..].to_vec());
+            }
+            return std::task::Poll::Ready(Ok(count));
+        }
+        if state.closed {
+            return std::task::Poll::Ready(Ok(0));
+        }
+        state.waker = Some(cx.waker().clone());
+        std::task::Poll::Pending
+    }
+}
+
+/// huggingface.co answers with `first` as the body, hf-mirror.com with the
+/// whole model. Returns the hosts asked, in order.
+fn serve_feed_then_mirror(first: Feed, cx: &mut TestAppContext) -> Arc<Mutex<Vec<String>>> {
+    let hosts: Arc<Mutex<Vec<String>>> = Arc::default();
+    cx.update(|cx| {
+        cx.set_http_client(FakeHttpClient::create({
+            let hosts = hosts.clone();
+            move |request| {
+                let host = request.uri().host().unwrap_or_default().to_string();
+                hosts.lock().push(host.clone());
+                let first = first.clone();
+                async move {
+                    let builder = http_client::Response::builder().status(200);
+                    Ok(if host == "huggingface.co" {
+                        builder.body(AsyncBody::from_reader(first))?
+                    } else {
+                        builder.body(AsyncBody::from(MODEL_BYTES.to_vec()))?
+                    })
+                }
+            }
+        }))
+    });
+    hosts
+}
+
+/// The progress the download card shows, every time it changes.
+fn record_progress(fixture: &Fixture, cx: &mut TestAppContext) -> Rc<RefCell<Vec<u64>>> {
+    let shown: Rc<RefCell<Vec<u64>>> = Rc::default();
+    cx.update(|cx| {
+        let shown = shown.clone();
+        cx.observe(&fixture.voice_input, move |voice_input, cx| {
+            if let Phase::Downloading { received, .. } = voice_input.read(cx).phase() {
+                let mut shown = shown.borrow_mut();
+                if shown.last() != Some(received) {
+                    shown.push(*received);
+                }
+            }
+        })
+        .detach();
+    });
+    shown
+}
+
+#[gpui::test]
+fn test_a_download_that_goes_quiet_moves_to_the_mirror(cx: &mut TestAppContext) {
+    let fixture = fixture(
+        Options {
+            model_present: false,
+            rules: Decision::Allow,
+            ..Options::default()
+        },
+        cx,
+    );
+    let feed = Feed::default();
+    // The connection is made and a little comes, then nothing more.
+    feed.push(&MODEL_BYTES[..10]);
+    let hosts = serve_feed_then_mirror(feed, cx);
+    let shown = record_progress(&fixture, cx);
+    fixture.press(Instant::now(), cx);
+
+    assert_eq!(
+        fixture.phase(cx),
+        Phase::Downloading {
+            received: 10,
+            total: MODEL_BYTES.len() as u64
+        }
+    );
+    cx.executor()
+        .advance_clock(STALL_TIMEOUT - Duration::from_secs(1));
+    cx.run_until_parked();
+    assert_eq!(*hosts.lock(), vec!["huggingface.co"], "not yet");
+
+    cx.executor().advance_clock(Duration::from_secs(2));
+    cx.run_until_parked();
+    assert_eq!(*hosts.lock(), vec!["huggingface.co", "hf-mirror.com"]);
+    assert!(fixture.model.is_downloaded(&fixture.directory));
+    assert!(matches!(fixture.phase(cx), Phase::Listening { .. }));
+    // The mirror's download started over from 0.
+    assert_eq!(*shown.borrow(), vec![0, 10, 0, MODEL_BYTES.len() as u64]);
+}
+
+#[gpui::test]
+fn test_a_slow_download_that_keeps_coming_is_not_cut_off(cx: &mut TestAppContext) {
+    let fixture = fixture(
+        Options {
+            model_present: false,
+            rules: Decision::Allow,
+            ..Options::default()
+        },
+        cx,
+    );
+    let feed = Feed::default();
+    let hosts = serve_feed_then_mirror(feed.clone(), cx);
+    fixture.press(Instant::now(), cx);
+    // A few bytes every 20 seconds: much longer than the stall timeout in
+    // all, but never quiet for that long.
+    for chunk in MODEL_BYTES.chunks(4) {
+        cx.executor().advance_clock(Duration::from_secs(20));
+        cx.run_until_parked();
+        feed.push(chunk);
+        cx.run_until_parked();
+    }
+    feed.close();
+    cx.run_until_parked();
+
+    assert_eq!(*hosts.lock(), vec!["huggingface.co"]);
+    assert!(fixture.model.is_downloaded(&fixture.directory));
+    assert!(matches!(fixture.phase(cx), Phase::Listening { .. }));
+}
+
+#[gpui::test]
+fn test_when_the_mirror_goes_quiet_too_the_notice_says_it_broke_off(cx: &mut TestAppContext) {
+    let fixture = fixture(
+        Options {
+            model_present: false,
+            rules: Decision::Allow,
+            ..Options::default()
+        },
+        cx,
+    );
+    let hosts: Arc<Mutex<Vec<String>>> = Arc::default();
+    cx.update(|cx| {
+        cx.set_http_client(FakeHttpClient::create({
+            let hosts = hosts.clone();
+            move |request| {
+                hosts
+                    .lock()
+                    .push(request.uri().host().unwrap_or_default().to_string());
+                let feed = Feed::default();
+                feed.push(&MODEL_BYTES[..5]);
+                async move {
+                    Ok(http_client::Response::builder()
+                        .status(200)
+                        .body(AsyncBody::from_reader(feed))?)
+                }
+            }
+        }))
+    });
+    fixture.press(Instant::now(), cx);
+    cx.executor()
+        .advance_clock(STALL_TIMEOUT + Duration::from_secs(1));
+    cx.run_until_parked();
+    cx.executor()
+        .advance_clock(STALL_TIMEOUT + Duration::from_secs(1));
+    cx.run_until_parked();
+
+    assert_eq!(*hosts.lock(), vec!["huggingface.co", "hf-mirror.com"]);
+    let Phase::Notice(Notice::Failed(message)) = fixture.phase(cx) else {
+        panic!("expected the failure notice, got {:?}", fixture.phase(cx));
+    };
+    let expected = if util::i18n::is_chinese() {
+        "识别模型下载失败：从 huggingface.co 下载中断，从 hf-mirror.com 下载中断。检查网络或代理后再试一次。"
+    } else {
+        "Couldn't download the recognition model: the download from huggingface.co broke off, the download from hf-mirror.com broke off. Check the network or proxy and try again."
+    };
+    assert_eq!(message, expected);
+    let partial = fixture
+        .model
+        .path(&fixture.directory)
+        .with_extension("gguf.part");
+    assert!(!partial.exists());
+}

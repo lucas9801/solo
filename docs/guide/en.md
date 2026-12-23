@@ -723,7 +723,8 @@ where you were typing. It never presses Enter for you.
   Japanese, Korean, Cantonese; the default), Whisper large-v3-turbo (886 MB)
   or Whisper tiny (46 MB), from `huggingface.co`, or from the mirror
   `hf-mirror.com` when `huggingface.co` can't be reached, answers with a
-  server error or the download breaks off (cancelling doesn't switch),
+  server error, or the download breaks off or receives nothing for 30
+  seconds (cancelling doesn't switch),
   checked against a pinned SHA-256 either way. Without a proxy in the
   settings or the environment, each download uses the Windows system proxy
   set by hand as it is at that moment (a PAC script isn't read). It is

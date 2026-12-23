@@ -34,8 +34,8 @@ pub use engine::{LoadRecognizer, Recognizer, missing_loader};
 pub use hotkey::{Effect, Event, HOLD_THRESHOLD, Hotkey};
 pub use models::{
     DownloadError, DownloadFailure, MODEL_SOURCES, MODELS, ModelInfo, SENSE_VOICE_SMALL,
-    WHISPER_LARGE_V3_TURBO, WHISPER_TINY, delete_model, download_model, megabytes, model_by_id,
-    models_directory,
+    STALL_TIMEOUT, WHISPER_LARGE_V3_TURBO, WHISPER_TINY, delete_model, download_model, megabytes,
+    model_by_id, models_directory,
 };
 pub use recorder::{
     Downsampler, InputDevice, MAX_RECORDING, RecordError, Recorder, SAMPLE_RATE,
@@ -644,11 +644,19 @@ impl VoiceInput {
         let client = (self.download_client.clone())(cx);
         let directory = self.models_directory.clone();
         let (progress_sender, mut progress) = mpsc::unbounded::<u64>();
-        // Tries huggingface.co, then hf-mirror.com when it can't be reached.
+        let executor = cx.background_executor().clone();
+        // Tries huggingface.co, then hf-mirror.com when it can't be reached
+        // or the download breaks off or goes quiet.
         let download = cx.background_spawn(async move {
-            download_model(client, model, &directory, move |received| {
-                progress_sender.unbounded_send(received).ok();
-            })
+            download_model(
+                client,
+                model,
+                &directory,
+                move || executor.timer(STALL_TIMEOUT),
+                move |received| {
+                    progress_sender.unbounded_send(received).ok();
+                },
+            )
             .await
         });
         let task = cx.spawn(async move |this, cx| {

@@ -5,11 +5,13 @@ use std::{
     io::Write as _,
     path::{Path, PathBuf},
     sync::Arc,
+    task::Poll,
+    time::Duration,
 };
 
 use anyhow::{Context as _, Result};
-use futures::AsyncReadExt as _;
-use http_client::{AsyncBody, HttpClient};
+use futures::{AsyncReadExt as _, future::Either};
+use http_client::{AsyncBody, HttpClient, http::header::CONTENT_LENGTH};
 use sha2::{Digest as _, Sha256};
 use util::{ResultExt as _, i18n::tr};
 
@@ -67,6 +69,12 @@ pub const MODELS: [&ModelInfo; 3] = [&SENSE_VOICE_SMALL, &WHISPER_LARGE_V3_TURBO
 /// mainland China); it serves the same files, and the size and SHA-256 are
 /// checked whichever one they come from.
 pub const MODEL_SOURCES: [&str; 2] = ["huggingface.co", "hf-mirror.com"];
+
+/// How long a download may go without receiving anything before it counts
+/// as broken off (and the next source is tried). Only a silence this long
+/// counts: a slow download that keeps receiving goes on however long it
+/// takes.
+pub const STALL_TIMEOUT: Duration = Duration::from_secs(30);
 
 impl ModelInfo {
     /// The address of the file at `source`, one of [`MODEL_SOURCES`].
@@ -328,11 +336,16 @@ impl DownloadFailure {
 /// off. `progress` gets the bytes received so far, and 0 when the download
 /// starts over from the next source.
 ///
+/// `stalled` makes a future that finishes after [`STALL_TIMEOUT`] (a timer of
+/// the caller's executor): while waiting for more of the file, a download
+/// that hears nothing before it finishes counts as broken off.
+///
 /// Dropping the future cancels the download without trying another source.
-pub async fn download_model(
+pub async fn download_model<Stalled: Future<Output = ()>>(
     client: Arc<dyn HttpClient>,
     model: &ModelInfo,
     directory: &Path,
+    stalled: impl Fn() -> Stalled,
     mut progress: impl FnMut(u64),
 ) -> Result<PathBuf, DownloadFailure> {
     let mut attempts = Vec::new();
@@ -341,7 +354,16 @@ pub async fn download_model(
             progress(0);
         }
         let url = model.url(source);
-        match download_from(client.clone(), model, directory, &url, &mut progress).await {
+        match download_from(
+            client.clone(),
+            model,
+            directory,
+            &url,
+            &stalled,
+            &mut progress,
+        )
+        .await
+        {
             Ok(path) => {
                 if index > 0 {
                     log::info!("downloaded the voice model {} from {source}", model.id);
@@ -370,11 +392,12 @@ pub async fn download_model(
 /// Downloads `model` from `url` into `directory`. The bytes go to a `.part`
 /// file that is hashed on the way and only renamed to the final name when its
 /// size and SHA-256 match.
-async fn download_from(
+async fn download_from<Stalled: Future<Output = ()>>(
     client: Arc<dyn HttpClient>,
     model: &ModelInfo,
     directory: &Path,
     url: &str,
+    stalled: &impl Fn() -> Stalled,
     progress: &mut impl FnMut(u64),
 ) -> Result<PathBuf, DownloadError> {
     let target = model.path(directory);
@@ -396,6 +419,11 @@ async fn download_from(
     if !status.is_success() {
         return Err(DownloadError::Refused(status.as_u16()));
     }
+    let announced_length = response
+        .headers()
+        .get(CONTENT_LENGTH)
+        .and_then(|length| length.to_str().ok())
+        .and_then(|length| length.trim().parse::<u64>().ok());
 
     let mut guard = PartialFile(Some(partial.clone()));
     let mut file = std::fs::File::create(&partial).map_err(DownloadError::Disk)?;
@@ -403,11 +431,7 @@ async fn download_from(
     let mut received = 0u64;
     let mut buffer = vec![0u8; 256 * 1024];
     loop {
-        let count = response
-            .body_mut()
-            .read(&mut buffer)
-            .await
-            .map_err(|error| DownloadError::Interrupted(error.into()))?;
+        let count = read_or_stall(response.body_mut(), &mut buffer, stalled).await?;
         if count == 0 {
             break;
         }
@@ -425,6 +449,15 @@ async fn download_from(
     file.flush().map_err(DownloadError::Disk)?;
     drop(file);
 
+    if received < model.size_bytes && announced_length != Some(received) {
+        // The connection closed before the whole file came: broken off, not
+        // a wrong file (a server that announced this length sent all of
+        // what it meant to, and that is checked below).
+        return Err(DownloadError::Interrupted(anyhow::anyhow!(
+            "the connection closed after {received} of {} bytes",
+            model.size_bytes
+        )));
+    }
     let digest = format!("{:x}", hasher.finalize());
     if received != model.size_bytes || digest != model.sha256 {
         return Err(DownloadError::Mismatch { received });
@@ -432,6 +465,32 @@ async fn download_from(
     std::fs::rename(&partial, &target).map_err(DownloadError::Disk)?;
     guard.0 = None;
     Ok(target)
+}
+
+/// Reads the next bytes of `body`. Waiting longer than `stalled` takes for
+/// any counts as the download breaking off.
+async fn read_or_stall<Stalled: Future<Output = ()>>(
+    body: &mut AsyncBody,
+    buffer: &mut [u8],
+    stalled: &impl Fn() -> Stalled,
+) -> Result<usize, DownloadError> {
+    let mut read = body.read(buffer);
+    let result = match futures::poll!(&mut read) {
+        Poll::Ready(result) => result,
+        Poll::Pending => {
+            let timer = std::pin::pin!(stalled());
+            match futures::future::select(read, timer).await {
+                Either::Left((result, _)) => result,
+                Either::Right(((), _)) => {
+                    return Err(DownloadError::Interrupted(anyhow::anyhow!(
+                        "nothing came for {} s",
+                        STALL_TIMEOUT.as_secs()
+                    )));
+                }
+            }
+        }
+    };
+    result.map_err(|error| DownloadError::Interrupted(error.into()))
 }
 
 #[cfg(test)]
@@ -468,6 +527,9 @@ mod tests {
         BreaksAfter(&'static [u8], usize),
         /// The first bytes, then nothing more ever comes.
         Stalls,
+        /// The first bytes of the file, then the connection closes cleanly;
+        /// with the Content-Length of what was sent when `announced`.
+        ClosesAfter(&'static [u8], usize, bool),
     }
 
     /// A client whose answers depend on the host asked, and that writes
@@ -500,6 +562,16 @@ mod tests {
                         Serves::BreaksAfter(bytes, count) => builder
                             .status(200)
                             .body(AsyncBody::from_reader(Breaks(bytes[..count].to_vec())))?,
+                        Serves::ClosesAfter(bytes, count, announced) => {
+                            let builder = if announced {
+                                builder.header("Content-Length", count.to_string())
+                            } else {
+                                builder
+                            };
+                            builder
+                                .status(200)
+                                .body(AsyncBody::from(bytes[..count].to_vec()))?
+                        }
                         Serves::Stalls => builder
                             .status(200)
                             .body(AsyncBody::from_reader(Stalls(false)))?,
@@ -516,10 +588,14 @@ mod tests {
         directory: &Path,
     ) -> (Result<PathBuf, DownloadFailure>, Vec<u64>) {
         let mut progress = Vec::new();
-        let result =
-            futures::executor::block_on(download_model(client, model, directory, |received| {
-                progress.push(received)
-            }));
+        // These sources never go quiet: they answer at once or not at all.
+        let result = futures::executor::block_on(download_model(
+            client,
+            model,
+            directory,
+            futures::future::pending::<()>,
+            |received| progress.push(received),
+        ));
         (result, progress)
     }
 
@@ -820,12 +896,71 @@ mod tests {
         let directory = tempfile_directory("download-cancel");
         let model = test_model(b"the whole model, which never arrives");
         let (client, hosts) = sources(Serves::Stalls, Serves::File(BYTES));
-        let download = download_model(client, model, &directory, |_| {});
+        let download = download_model(
+            client,
+            model,
+            &directory,
+            futures::future::pending::<()>,
+            |_| {},
+        );
         // Polled until it waits for more bytes, then dropped, as cancelling does.
         assert!(download.now_or_never().is_none());
         assert!(!model.path(&directory).with_extension("gguf.part").exists());
         assert!(!model.is_downloaded(&directory));
         assert_eq!(*hosts.lock(), vec!["huggingface.co"]);
+    }
+
+    #[test]
+    fn test_a_connection_closed_early_starts_over_from_the_mirror() {
+        let directory = tempfile_directory("download-closed-early");
+        let model = test_model(BYTES);
+        let (client, hosts) = sources(Serves::ClosesAfter(BYTES, 10, false), Serves::File(BYTES));
+        let (result, progress) = download(client, model, &directory);
+        let path = result.expect("downloaded from the mirror");
+        assert_eq!(*hosts.lock(), vec!["huggingface.co", "hf-mirror.com"]);
+        assert_eq!(std::fs::read(&path).expect("read"), BYTES);
+        assert_eq!(progress, vec![10, 0, BYTES.len() as u64]);
+        assert!(!path.with_extension("gguf.part").exists());
+    }
+
+    #[test]
+    fn test_when_both_sources_close_early_the_message_says_it_broke_off() {
+        let directory = tempfile_directory("download-closed-early-twice");
+        let model = test_model(BYTES);
+        let (client, _) = sources(
+            Serves::ClosesAfter(BYTES, 10, false),
+            Serves::ClosesAfter(BYTES, 4, false),
+        );
+        let (result, _) = download(client, model, &directory);
+        let failure = result.expect_err("both closed early");
+        assert!(matches!(
+            failure.attempts.as_slice(),
+            [
+                ("huggingface.co", DownloadError::Interrupted(_)),
+                ("hf-mirror.com", DownloadError::Interrupted(_))
+            ]
+        ));
+        assert_eq!(
+            failure.message_in(true),
+            "识别模型下载失败：从 huggingface.co 下载中断，从 hf-mirror.com 下载中断。检查网络或代理后再试一次。"
+        );
+        assert!(!model.path(&directory).exists());
+        assert!(!model.path(&directory).with_extension("gguf.part").exists());
+    }
+
+    #[test]
+    fn test_a_short_file_that_announced_its_length_is_a_wrong_file() {
+        let directory = tempfile_directory("download-short-announced");
+        let model = test_model(BYTES);
+        let (client, hosts) = sources(Serves::ClosesAfter(BYTES, 10, true), Serves::File(BYTES));
+        let (result, _) = download(client, model, &directory);
+        let failure = result.expect_err("a different, shorter file");
+        assert_eq!(*hosts.lock(), vec!["huggingface.co"]);
+        assert!(matches!(
+            failure.attempts.as_slice(),
+            [(_, DownloadError::Mismatch { received: 10 })]
+        ));
+        assert!(!model.path(&directory).with_extension("gguf.part").exists());
     }
 
     fn tempfile_directory(name: &str) -> PathBuf {
