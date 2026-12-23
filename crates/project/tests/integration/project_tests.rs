@@ -1617,6 +1617,102 @@ async fn test_single_file_worktree_is_not_an_lsp_workspace_folder(cx: &mut gpui:
     assert_eq!(fake_server.server.workspace_folders(), BTreeSet::new());
 }
 
+// SOLO: a language server for a file whose folder is gone isn't started.
+#[gpui::test]
+async fn test_language_server_not_started_when_working_directory_is_missing(
+    cx: &mut gpui::TestAppContext,
+) {
+    init_test(cx);
+    let fs = FakeFs::new(cx.executor());
+    fs.insert_tree(path!("/present"), json!({ "main.rs": "fn main() {}" }))
+        .await;
+
+    let project = Project::test(fs.clone(), [], cx).await;
+    let language_registry = project.read_with(cx, |project, _| project.languages().clone());
+    let mut fake_servers = language_registry.register_fake_lsp("Rust", FakeLspAdapter::default());
+    language_registry.add(rust_lang());
+
+    // A file in a folder that no longer exists, as when the tab of a deleted
+    // temporary file comes back with its unsaved text.
+    let (gone_buffer, _gone_handle) = project
+        .update(cx, |project, cx| {
+            project.open_local_buffer_with_lsp(path!("/gone/main.rs"), cx)
+        })
+        .await
+        .unwrap();
+    cx.run_until_parked();
+    assert!(
+        fake_servers.try_next().is_err(),
+        "no language server should start in a folder that doesn't exist"
+    );
+    gone_buffer.read_with(cx, |buffer, _| {
+        assert_eq!(buffer.language().map(|l| l.name()), Some("Rust".into()));
+    });
+
+    // The same server starts for a file whose folder exists.
+    let (_buffer, _handle) = project
+        .update(cx, |project, cx| {
+            project.open_local_buffer_with_lsp(path!("/present/main.rs"), cx)
+        })
+        .await
+        .unwrap();
+    fake_servers.next().await.unwrap();
+}
+
+// SOLO: when the file of a single-file worktree (a file opened on its own,
+// e.g. from a terminal link) is deleted, its buffer keeps its name and
+// unsaved text and is marked deleted; saving writes the file again.
+#[gpui::test]
+async fn test_single_file_worktree_buffer_after_its_file_is_deleted(cx: &mut gpui::TestAppContext) {
+    init_test(cx);
+    let fs = FakeFs::new(cx.executor());
+    fs.insert_tree(path!("/tmp"), json!({ "scratch.cpp": "int main() {}\n" }))
+        .await;
+    let project = Project::test(fs.clone(), [], cx).await;
+    let buffer = project
+        .update(cx, |project, cx| {
+            project.open_local_buffer(path!("/tmp/scratch.cpp"), cx)
+        })
+        .await
+        .unwrap();
+    buffer.update(cx, |buffer, cx| {
+        buffer.edit([(0..0, "// note\n")], None, cx)
+    });
+
+    fs.remove_file(Path::new(path!("/tmp/scratch.cpp")), Default::default())
+        .await
+        .unwrap();
+    cx.run_until_parked();
+    cx.executor().advance_clock(Duration::from_secs(1));
+    cx.run_until_parked();
+
+    buffer.read_with(cx, |buffer, cx| {
+        let file = buffer.file().unwrap();
+        assert!(file.disk_state().is_deleted());
+        assert_eq!(file.file_name(cx), "scratch.cpp");
+        assert_eq!(
+            file.as_local().unwrap().abs_path(cx),
+            Path::new(path!("/tmp/scratch.cpp"))
+        );
+        assert_eq!(buffer.text(), "// note\nint main() {}\n");
+        assert!(buffer.is_dirty());
+    });
+
+    project
+        .update(cx, |project, cx| project.save_buffer(buffer.clone(), cx))
+        .await
+        .unwrap();
+    cx.run_until_parked();
+    assert_eq!(
+        fs.load(Path::new(path!("/tmp/scratch.cpp"))).await.unwrap(),
+        "// note\nint main() {}\n"
+    );
+    buffer.read_with(cx, |buffer, _| {
+        assert!(!buffer.file().unwrap().disk_state().is_deleted());
+        assert!(!buffer.is_dirty());
+    });
+}
+
 #[gpui::test]
 async fn test_running_multiple_instances_of_a_single_server_in_one_worktree(
     cx: &mut gpui::TestAppContext,

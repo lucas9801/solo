@@ -6572,6 +6572,119 @@ async fn test_single_file_worktree_deleted(cx: &mut TestAppContext) {
         deleted_event_received.get(),
         "Should receive Deleted event when single-file worktree root is deleted"
     );
+    // SOLO: the root entry goes too, so the file's buffer is marked deleted.
+    tree.read_with(cx, |tree, _| {
+        assert_eq!(tree.abs_path().as_ref(), Path::new("/root/test.txt"));
+        assert!(tree.root_entry().is_none());
+    });
+}
+
+// SOLO: real Windows file system. A file deleted while a handle to it is
+// open is reported by that handle under `$Extend\$Deleted`, and Explorer's
+// Delete moves it to `$Recycle.Bin`; neither is a new location to follow.
+#[cfg(target_os = "windows")]
+async fn single_file_worktree_for_real_file(
+    cx: &mut TestAppContext,
+) -> (
+    TempTree,
+    PathBuf,
+    Arc<RealFs>,
+    Entity<Worktree>,
+    Rc<Cell<bool>>,
+) {
+    cx.executor().allow_parking();
+    init_test(cx);
+    let dir = TempTree::new(json!({ "main.cpp": "int main() {}\n" }));
+    // A plain `C:\...` path, as Solo opens files (TempTree's has `\\?\`).
+    let file_path = util::paths::SanitizedPath::new(&dir.path().join("main.cpp"))
+        .as_path()
+        .to_path_buf();
+    let fs = RealFs::new(None, cx.executor());
+    let tree = Worktree::local(
+        file_path.as_path(),
+        true,
+        fs.clone(),
+        Default::default(),
+        true,
+        WorktreeId::from_proto(0),
+        &mut cx.to_async(),
+    )
+    .await
+    .unwrap();
+    cx.read(|cx| tree.read(cx).as_local().unwrap().scan_complete())
+        .await;
+    tree.read_with(cx, |tree, _| {
+        assert!(tree.is_single_file());
+        assert!(tree.root_entry().is_some());
+    });
+
+    let deleted = Rc::new(Cell::new(false));
+    cx.update({
+        let deleted = deleted.clone();
+        |cx| {
+            cx.subscribe(&tree, move |_, event, _| {
+                if matches!(event, Event::Deleted) {
+                    deleted.set(true);
+                }
+            })
+            .detach()
+        }
+    });
+    (dir, file_path, fs, tree, deleted)
+}
+
+#[cfg(target_os = "windows")]
+async fn wait_for_deleted_event(cx: &mut TestAppContext, deleted: &Cell<bool>) {
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(30);
+    while !deleted.get() {
+        assert!(
+            std::time::Instant::now() < deadline,
+            "the worktree didn't report its root as deleted"
+        );
+        cx.background_executor
+            .timer(std::time::Duration::from_millis(10))
+            .await;
+    }
+}
+
+#[cfg(target_os = "windows")]
+#[gpui::test]
+async fn test_real_fs_single_file_worktree_deleted(cx: &mut TestAppContext) {
+    let (_dir, file_path, _fs, tree, deleted) = single_file_worktree_for_real_file(cx).await;
+    let abs_path_before = tree.read_with(cx, |tree, _| tree.abs_path());
+
+    // What `del` in a terminal does.
+    std::fs::remove_file(&file_path).unwrap();
+    wait_for_deleted_event(cx, &deleted).await;
+
+    tree.read_with(cx, |tree, _| {
+        assert_eq!(tree.abs_path(), abs_path_before);
+        assert!(!fs::is_ntfs_deleted_file_path(&tree.abs_path()));
+        assert_eq!(tree.root_name().as_unix_str(), "main.cpp");
+        assert!(tree.root_entry().is_none());
+    });
+}
+
+#[cfg(target_os = "windows")]
+#[gpui::test]
+async fn test_real_fs_single_file_worktree_moved_to_recycle_bin(cx: &mut TestAppContext) {
+    let (_dir, file_path, fs, tree, deleted) = single_file_worktree_for_real_file(cx).await;
+    let abs_path_before = tree.read_with(cx, |tree, _| tree.abs_path());
+
+    // What Explorer's Delete does.
+    let trash_id = fs.trash(&file_path, Default::default()).await.unwrap();
+    wait_for_deleted_event(cx, &deleted).await;
+
+    tree.read_with(cx, |tree, _| {
+        assert_eq!(tree.abs_path(), abs_path_before);
+        assert!(!fs::is_recycle_bin_path(&tree.abs_path()));
+        assert_eq!(tree.root_name().as_unix_str(), "main.cpp");
+        assert!(tree.root_entry().is_none());
+    });
+
+    // Leave nothing of the test in the Recycle Bin.
+    fs.restore(trash_id).await.ok();
+    std::fs::remove_file(&file_path).ok();
 }
 
 #[gpui::test]

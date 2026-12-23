@@ -4823,7 +4823,19 @@ impl BackgroundScanner {
                 }
             })
             .map(|path| SanitizedPath::new_arc(&path))
-            .filter(|new_path| new_path != root_path);
+            .filter(|new_path| new_path != root_path)
+            // SOLO: Explorer's Delete moves a file to the Recycle Bin. For an
+            // opened file that is a deletion, not a new location to follow.
+            .filter(|new_path| {
+                let recycled = self.is_single_file && fs::is_recycle_bin_path(new_path.as_path());
+                if recycled {
+                    log::info!(
+                        "single-file worktree root {:?} was moved to the Recycle Bin",
+                        root_path.as_path()
+                    );
+                }
+                !recycled
+            });
 
         if let Some(new_path) = new_path {
             log::info!(
@@ -4844,6 +4856,31 @@ impl BackgroundScanner {
                     "single-file worktree root {:?} no longer exists, marking as deleted",
                     root_path.as_path()
                 );
+                // SOLO: drop the root entry, so the file's buffer is marked
+                // deleted (keeping its name and contents) like a file deleted
+                // from a folder.
+                let root_entry_removed = {
+                    let mut state = self.state.lock().await;
+                    if state.snapshot.root_entry().is_some() {
+                        state.snapshot.scan_id += 1;
+                        state.remove_path_from_snapshot(RelPath::empty(), true);
+                        state.snapshot.completed_scan_id = state.snapshot.scan_id;
+                        true
+                    } else {
+                        false
+                    }
+                };
+                if root_entry_removed {
+                    self.send_status_update(
+                        false,
+                        SmallVec::new(),
+                        &[EventRoot {
+                            path: RelPath::empty_arc(),
+                            was_rescanned: false,
+                        }],
+                    )
+                    .await;
+                }
                 self.status_updates_tx
                     .unbounded_send(ScanState::RootDeleted)
                     .ok();
