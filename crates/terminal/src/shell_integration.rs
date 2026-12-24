@@ -3953,7 +3953,7 @@ mod tests {
         let other = AgentHook::parse(&params(&["wait", "18", "s1"])).unwrap();
         assert_eq!(other.explained_by(Some(tasks.clone())).background_tasks, None);
         let prompt = AgentHook::parse(&params(&["prompt", "17", "s1"])).unwrap();
-        assert_eq!(prompt.explained_by(Some(tasks.clone())).background_tasks, None);
+        assert_eq!(prompt.explained_by(Some(tasks)).background_tasks, None);
         // The older format: a wait alone.
         assert_eq!(wait.explained_by(None).background_tasks, None);
     }
