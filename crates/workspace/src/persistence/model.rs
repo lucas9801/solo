@@ -386,7 +386,14 @@ impl SerializedPane {
 
         let mut items = Vec::new();
         for item_handle in futures::future::join_all(item_tasks).await {
-            let item_handle = item_handle.log_err();
+            let item_handle = match item_handle {
+                // SOLO: left out on purpose, not a failure.
+                Err(error) if error.is::<crate::item::ItemNotRestored>() => {
+                    log::info!("not restoring an item: {error}");
+                    None
+                }
+                item_handle => item_handle.log_err(),
+            };
             items.push(item_handle.clone());
 
             if let Some(item_handle) = item_handle {

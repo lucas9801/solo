@@ -1327,57 +1327,82 @@ impl SerializableItem for Editor {
             "Deserialized editor {item_id:?} in workspace {workspace_id:?}, {serialized_editor:?}"
         );
 
+        // SOLO: a path in `$Extend\$Deleted` is where a file deleted while it
+        // was open went (older versions followed it there and saved it). Its
+        // unsaved contents come back as a new file without a path.
+        let serialized_editor = match serialized_editor {
+            SerializedEditor {
+                abs_path: Some(abs_path),
+                contents,
+                language,
+                ..
+            } if fs::is_ntfs_deleted_file_path(&abs_path) => {
+                if contents.is_none() {
+                    return not_restored(
+                        item_id,
+                        workspace_id,
+                        "the file was deleted while it was open".to_string(),
+                        cx,
+                    );
+                }
+                SerializedEditor {
+                    abs_path: None,
+                    contents,
+                    language,
+                    mtime: None,
+                }
+            }
+            serialized_editor => serialized_editor,
+        };
+
         match serialized_editor {
             SerializedEditor {
                 abs_path: None,
                 contents: Some(contents),
                 language,
                 ..
-            } => window.spawn(cx, {
-                let project = project.clone();
-                async move |cx| {
-                    let content_language_detection_enabled = language.is_none();
-                    let language_registry =
-                        project.read_with(cx, |project, _| project.languages().clone());
+            } => window.spawn(cx, async move |cx| {
+                let content_language_detection_enabled = language.is_none();
+                let language_registry =
+                    project.read_with(cx, |project, _| project.languages().clone());
 
-                    let language = if let Some(language_name) = language {
-                        // We don't fail here, because we'd rather not set the language if the name changed
-                        // than fail to restore the buffer.
-                        language_registry
-                            .language_for_name(&language_name)
-                            .await
-                            .ok()
-                    } else {
-                        None
-                    };
-
-                    // First create the empty buffer
-                    let buffer = project
-                        .update(cx, |project, cx| project.create_buffer(language, true, cx))
+                let language = if let Some(language_name) = language {
+                    // We don't fail here, because we'd rather not set the language if the name changed
+                    // than fail to restore the buffer.
+                    language_registry
+                        .language_for_name(&language_name)
                         .await
-                        .context("Failed to create buffer while deserializing editor")?;
+                        .ok()
+                } else {
+                    None
+                };
 
-                    // Then set the text so that the dirty bit is set correctly
-                    buffer.update(cx, |buffer, cx| {
-                        if content_language_detection_enabled {
-                            buffer.set_content_language_detection_enabled(true);
-                        }
-                        buffer.set_language_registry(language_registry);
-                        buffer.set_text(contents, cx);
-                        if let Some(entry) = buffer.peek_undo_stack() {
-                            buffer.forget_transaction(entry.transaction_id());
-                        }
-                    });
+                // First create the empty buffer
+                let buffer = project
+                    .update(cx, |project, cx| project.create_buffer(language, true, cx))
+                    .await
+                    .context("Failed to create buffer while deserializing editor")?;
 
-                    cx.update(|window, cx| {
-                        cx.new(|cx| {
-                            let mut editor = Editor::for_buffer(buffer, Some(project), window, cx);
+                // Then set the text so that the dirty bit is set correctly
+                buffer.update(cx, |buffer, cx| {
+                    if content_language_detection_enabled {
+                        buffer.set_content_language_detection_enabled(true);
+                    }
+                    buffer.set_language_registry(language_registry);
+                    buffer.set_text(contents, cx);
+                    if let Some(entry) = buffer.peek_undo_stack() {
+                        buffer.forget_transaction(entry.transaction_id());
+                    }
+                });
 
-                            editor.read_metadata_from_db(item_id, workspace_id, window, cx);
-                            editor
-                        })
+                cx.update(|window, cx| {
+                    cx.new(|cx| {
+                        let mut editor = Editor::for_buffer(buffer, Some(project), window, cx);
+
+                        editor.read_metadata_from_db(item_id, workspace_id, window, cx);
+                        editor
                     })
-                }
+                })
             }),
             SerializedEditor {
                 abs_path: Some(abs_path),
@@ -1385,68 +1410,66 @@ impl SerializableItem for Editor {
                 mtime,
                 ..
             } => {
-                let opened_buffer = project.update(cx, |project, cx| {
-                    let (worktree, path) = project.find_worktree(&abs_path, cx)?;
-                    let project_path = ProjectPath {
-                        worktree_id: worktree.read(cx).id(),
-                        path: path,
-                    };
-                    Some(project.open_path(project_path, cx))
-                });
-
-                match opened_buffer {
-                    Some(opened_buffer) => window.spawn(cx, async move |cx| {
-                        let (_, buffer) = opened_buffer
+                // SOLO: a tab without unsaved changes isn't restored when its
+                // file was deleted. Only local files are checked, and a drive
+                // or share that can't be reached now doesn't count as deleted.
+                let local_fs = (contents.is_none() && project.read(cx).is_local())
+                    .then(|| project.read(cx).fs().clone());
+                let db = EditorDb::global(cx);
+                window.spawn(cx, async move |cx| {
+                    if let Some(fs) = local_fs
+                        && local_file_is_gone(fs.as_ref(), &abs_path).await
+                    {
+                        db.delete_serialized_editor(item_id, workspace_id)
                             .await
-                            .context("Failed to open path in project")?;
+                            .log_err();
+                        return Err(workspace::item::ItemNotRestored(format!(
+                            "{abs_path:?} no longer exists"
+                        ))
+                        .into());
+                    }
 
-                        if let Some(contents) = contents {
-                            buffer.update(cx, |buffer, cx| {
-                                restore_serialized_buffer_contents(buffer, contents, mtime, cx);
-                            });
+                    let opened_buffer = project.update(cx, |project, cx| {
+                        let (worktree, path) = project.find_worktree(&abs_path, cx)?;
+                        let project_path = ProjectPath {
+                            worktree_id: worktree.read(cx).id(),
+                            path: path,
+                        };
+                        Some(project.open_path(project_path, cx))
+                    });
+
+                    let buffer = match opened_buffer {
+                        Some(opened_buffer) => {
+                            let (_, buffer) = opened_buffer
+                                .await
+                                .context("Failed to open path in project")?;
+                            buffer
                         }
-
-                        cx.update(|window, cx| {
-                            cx.new(|cx| {
-                                let mut editor =
-                                    Editor::for_buffer(buffer, Some(project), window, cx);
-
-                                editor.read_metadata_from_db(item_id, workspace_id, window, cx);
-                                editor
-                            })
-                        })
-                    }),
-                    None => {
                         // File is not in any worktree (e.g., opened as a standalone file).
                         // Open the buffer directly via the project rather than through
                         // workspace.open_abs_path(), which has the side effect of adding
                         // the item to a pane. The caller (deserialize_to) will add the
                         // returned item to the correct pane.
-                        window.spawn(cx, async move |cx| {
-                            let buffer = project
-                                .update(cx, |project, cx| project.open_local_buffer(&abs_path, cx))
-                                .await
-                                .with_context(|| {
-                                    format!("Failed to open buffer for {abs_path:?}")
-                                })?;
+                        None => project
+                            .update(cx, |project, cx| project.open_local_buffer(&abs_path, cx))
+                            .await
+                            .with_context(|| format!("Failed to open buffer for {abs_path:?}"))?,
+                    };
 
-                            if let Some(contents) = contents {
-                                buffer.update(cx, |buffer, cx| {
-                                    restore_serialized_buffer_contents(buffer, contents, mtime, cx);
-                                });
-                            }
-
-                            cx.update(|window, cx| {
-                                cx.new(|cx| {
-                                    let mut editor =
-                                        Editor::for_buffer(buffer, Some(project), window, cx);
-                                    editor.read_metadata_from_db(item_id, workspace_id, window, cx);
-                                    editor
-                                })
-                            })
-                        })
+                    if let Some(contents) = contents {
+                        buffer.update(cx, |buffer, cx| {
+                            restore_serialized_buffer_contents(buffer, contents, mtime, cx);
+                        });
                     }
-                }
+
+                    cx.update(|window, cx| {
+                        cx.new(|cx| {
+                            let mut editor = Editor::for_buffer(buffer, Some(project), window, cx);
+                            editor.read_metadata_from_db(item_id, workspace_id, window, cx);
+                            editor
+                        })
+                    })
+                })
             }
             SerializedEditor {
                 abs_path: None,
@@ -2437,6 +2460,36 @@ fn path_for_file<'a>(
     }
 }
 
+// SOLO: tabs of deleted files aren't restored.
+/// Forgets a serialized editor that won't be restored and tells the workspace
+/// to skip it.
+fn not_restored(
+    item_id: ItemId,
+    workspace_id: WorkspaceId,
+    reason: String,
+    cx: &mut App,
+) -> Task<Result<Entity<Editor>>> {
+    let db = EditorDb::global(cx);
+    cx.spawn(async move |_| {
+        db.delete_serialized_editor(item_id, workspace_id)
+            .await
+            .log_err();
+        Err(workspace::item::ItemNotRestored(reason).into())
+    })
+}
+
+/// Whether a local file is gone: it isn't there, and the drive (or network
+/// share) it was on can be read, so it isn't just offline for now.
+async fn local_file_is_gone(fs: &dyn fs::Fs, abs_path: &Path) -> bool {
+    if !matches!(fs.metadata(abs_path).await, Ok(None)) {
+        return false;
+    }
+    let Some(volume_root) = abs_path.ancestors().last() else {
+        return false;
+    };
+    matches!(fs.metadata(volume_root).await, Ok(Some(metadata)) if metadata.is_dir)
+}
+
 /// Restores serialized buffer contents by overwriting the buffer with saved text.
 /// This is somewhat wasteful since we load the whole buffer from disk then overwrite it,
 /// but keeps implementation simple as we don't need to persist all metadata from loading
@@ -3200,6 +3253,189 @@ mod tests {
                 assert!(buffer.file().is_some());
             });
         }
+    }
+
+    /// Saves a tab for `abs_path` (with unsaved `contents`, if any) and
+    /// restores it, returning the result and whether its record is still in
+    /// the database afterwards.
+    async fn restore_tab(
+        workspace: &Entity<Workspace>,
+        workspace_id: WorkspaceId,
+        item_id: ItemId,
+        abs_path: &str,
+        contents: Option<&str>,
+        cx: &mut VisualTestContext,
+    ) -> (Result<Entity<Editor>>, bool) {
+        let editor_db = cx.update(|_, cx| EditorDb::global(cx));
+        let project = workspace.read_with(cx, |workspace, _| workspace.project().clone());
+        editor_db
+            .save_serialized_editor(
+                item_id,
+                workspace_id,
+                SerializedEditor {
+                    abs_path: Some(PathBuf::from(abs_path)),
+                    contents: contents.map(str::to_string),
+                    language: contents.map(|_| "Rust".to_string()),
+                    mtime: None,
+                },
+            )
+            .await
+            .unwrap();
+        let result = workspace
+            .update_in(cx, |workspace, window, cx| {
+                let pane = workspace.active_pane();
+                pane.update(cx, |_, cx| {
+                    Editor::deserialize(
+                        project,
+                        workspace.weak_handle(),
+                        workspace_id,
+                        item_id,
+                        window,
+                        cx,
+                    )
+                })
+            })
+            .await;
+        let record_kept = editor_db
+            .get_serialized_editor(item_id, workspace_id)
+            .unwrap()
+            .is_some();
+        (result, record_kept)
+    }
+
+    // SOLO: tabs of files that were deleted.
+    #[gpui::test]
+    async fn test_deserialize_deleted_files(cx: &mut gpui::TestAppContext) {
+        init_test(cx, |_| {});
+
+        let fs = FakeFs::new(cx.executor());
+        fs.insert_file(path!("/present.rs"), "on disk".into()).await;
+        // Opened on its own (as from a terminal link), so in no worktree.
+        let project = Project::test(fs.clone(), [], cx).await;
+        project.read_with(cx, |project, _| {
+            project.languages().add(languages::rust_lang())
+        });
+        let (multi_workspace, cx) =
+            cx.add_window_view(|window, cx| MultiWorkspace::test_new(project.clone(), window, cx));
+        let workspace = multi_workspace.read_with(cx, |mw, _| mw.workspace().clone());
+        let db = cx.update(|_, cx| workspace::WorkspaceDb::global(cx));
+        let workspace_id = db.next_id().await.unwrap();
+
+        let assert_not_restored = |result: Result<Entity<Editor>>| match result {
+            Ok(_) => panic!("the tab was restored"),
+            Err(error) => assert!(
+                error.is::<workspace::item::ItemNotRestored>(),
+                "unexpected error: {error:#}"
+            ),
+        };
+
+        // A file that is gone, with nothing unsaved: not restored, and forgotten.
+        let (result, record_kept) = restore_tab(
+            &workspace,
+            workspace_id,
+            20001,
+            path!("/tmp/deleted.cpp"),
+            None,
+            cx,
+        )
+        .await;
+        assert_not_restored(result);
+        assert!(!record_kept);
+
+        // A file that is gone, with unsaved changes: restored at its path.
+        let (result, record_kept) = restore_tab(
+            &workspace,
+            workspace_id,
+            20002,
+            path!("/tmp/deleted.cpp"),
+            Some("unsaved text"),
+            cx,
+        )
+        .await;
+        assert!(record_kept);
+        result.unwrap().update(cx, |editor, cx| {
+            assert_eq!(editor.text(cx), "unsaved text");
+            assert!(editor.is_dirty(cx));
+            let buffer = editor.buffer().read(cx).as_singleton().unwrap().read(cx);
+            assert_eq!(
+                buffer.file().unwrap().as_local().unwrap().abs_path(cx),
+                Path::new(path!("/tmp/deleted.cpp"))
+            );
+        });
+
+        // A file that is there is restored as before.
+        let (result, _) = restore_tab(
+            &workspace,
+            workspace_id,
+            20003,
+            path!("/present.rs"),
+            None,
+            cx,
+        )
+        .await;
+        result.unwrap().update(cx, |editor, cx| {
+            assert_eq!(editor.text(cx), "on disk");
+        });
+
+        // Paths a file deleted while open had (saved by older versions).
+        let (result, record_kept) = restore_tab(
+            &workspace,
+            workspace_id,
+            20004,
+            r"C:\$Extend\$Deleted\00040000000A03E76F33F6D4",
+            None,
+            cx,
+        )
+        .await;
+        assert_not_restored(result);
+        assert!(!record_kept);
+
+        let (result, _) = restore_tab(
+            &workspace,
+            workspace_id,
+            20005,
+            r"C:\$Extend\$Deleted\00040000000A03E76F33F6D5",
+            Some("unsaved text"),
+            cx,
+        )
+        .await;
+        result.unwrap().update(cx, |editor, cx| {
+            assert_eq!(editor.text(cx), "unsaved text");
+            assert!(editor.is_dirty(cx));
+            let buffer = editor.buffer().read(cx).as_singleton().unwrap().read(cx);
+            assert!(
+                buffer.file().is_none(),
+                "restored as a new file without a path"
+            );
+            assert_eq!(
+                buffer.language().map(|language| language.name()),
+                Some("Rust".into())
+            );
+        });
+    }
+
+    // SOLO: a file on a drive that can't be reached isn't taken as deleted.
+    #[cfg(target_os = "windows")]
+    #[gpui::test]
+    async fn test_local_file_is_gone_on_real_drives(cx: &mut gpui::TestAppContext) {
+        cx.executor().allow_parking();
+        let fs = project::RealFs::new(None, cx.executor());
+        let temp_tree = util::test::TempTree::new(json!({ "present.cpp": "" }));
+        // A plain `C:\...` path, as tabs store them (TempTree's has `\\?\`).
+        let dir = SanitizedPath::new(temp_tree.path());
+        let present = dir.as_path().join("present.cpp");
+
+        assert!(!local_file_is_gone(fs.as_ref(), &present).await);
+        assert!(local_file_is_gone(fs.as_ref(), &dir.as_path().join("deleted.cpp")).await);
+        assert!(local_file_is_gone(fs.as_ref(), &dir.as_path().join(r"gone\deleted.cpp")).await);
+
+        let missing_drive = ('D'..='Z')
+            .rev()
+            .map(|letter| format!(r"{letter}:\"))
+            .find(|root| std::fs::metadata(root).is_err())
+            .expect("a drive letter that isn't in use");
+        let on_missing_drive = Path::new(&missing_drive).join(r"src\main.cpp");
+        assert!(!local_file_is_gone(fs.as_ref(), &on_missing_drive).await);
     }
 
     // Verify that renaming an open file emits EditorEvent::FileHandleChanged so that
