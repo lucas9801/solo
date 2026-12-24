@@ -120,6 +120,18 @@ fn main() {
             format!("\x1b]6973;agent;nonce={nonce};{kind};{sent_at_ms};{session_id}\x07")
         }
     };
+    // SOLO: what Claude Code listed in the background, before the report it
+    // explains, in one write.
+    let sequence = match background_tasks_report(
+        &input,
+        &nonce,
+        &sent_at_ms,
+        &session_id,
+        agent.unwrap_or_default(),
+    ) {
+        Some(tasks) => tasks + &sequence,
+        None => sequence,
+    };
     if let Err(error) = write_to_terminal(sequence.as_bytes()) {
         eprintln!("solo-agent-hook: failed to write to the terminal: {error}");
     }
@@ -354,8 +366,15 @@ fn kind_of(input: &str, argument: Option<&str>) -> Option<&'static str> {
         },
         // SOLO: Claude Code stops after each answer, also while work it
         // started in the background goes on, which starts it again when it
-        // finishes: the turn goes on. Its scheduled prompts don't count.
-        "Stop" if has_background_tasks(event.as_ref()) => Some("wait"),
+        // finishes: the turn goes on. Its scheduled prompts don't count, nor
+        // do tasks it lists that have ended.
+        "Stop"
+            if background_tasks_of(event.as_ref())
+                .iter()
+                .any(BackgroundTask::in_progress) =>
+        {
+            Some("wait")
+        }
         // Codex's Interrupt: the user stopped the turn.
         "Stop" | "StopFailure" | "Interrupt" => Some("stop"),
         // SOLO: Claude Code switched its model (G89).
@@ -415,14 +434,118 @@ fn model_sequence(
     ))
 }
 
-/// SOLO: Whether Claude Code's Stop input lists work still going on in the
-/// background (`background_tasks`: background commands, subagents,
-/// monitors). Without the list, or with one that isn't a list, there's none.
-fn has_background_tasks(event: Option<&serde_json::Value>) -> bool {
-    event
+/// SOLO: One of the tasks Claude Code's Stop input lists in
+/// `background_tasks`: its `type` (`shell`, `subagent`, `monitor`, ...) and
+/// `status`, as given ("" when missing or not a string).
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct BackgroundTask {
+    kind: String,
+    status: String,
+}
+
+/// SOLO: The statuses of a background task that has ended: its agent's task
+/// states (`completed`, `failed`, `killed`) and its notifications'
+/// (`stopped`), and cancelled. Any other, or none, counts as going on: better
+/// to wait longer than to say the turn ended while that work goes on. Kept in
+/// step with `terminal::shell_integration::ENDED_TASK_STATUSES`.
+const ENDED_TASK_STATUSES: [&str; 6] = [
+    "completed",
+    "failed",
+    "killed",
+    "stopped",
+    "cancelled",
+    "canceled",
+];
+
+impl BackgroundTask {
+    /// Whether the task still goes on, as far as its status tells.
+    fn in_progress(&self) -> bool {
+        let status = self.status.trim().to_ascii_lowercase();
+        !ENDED_TASK_STATUSES.contains(&status.as_str())
+    }
+}
+
+/// SOLO: The tasks Claude Code's Stop input lists as in the background
+/// (`background_tasks`: background commands, subagents, monitors); none
+/// without the list, or with one that isn't a list.
+fn background_tasks_of(event: Option<&serde_json::Value>) -> Vec<BackgroundTask> {
+    let Some(tasks) = event
         .and_then(|event| event.get("background_tasks"))
         .and_then(|tasks| tasks.as_array())
-        .is_some_and(|tasks| !tasks.is_empty())
+    else {
+        return Vec::new();
+    };
+    tasks
+        .iter()
+        .map(|task| {
+            let field = |name: &str| {
+                task.get(name)
+                    .and_then(|value| value.as_str())
+                    .unwrap_or_default()
+                    .to_string()
+            };
+            BackgroundTask {
+                kind: field("type"),
+                status: field("status"),
+            }
+        })
+        .collect()
+}
+
+/// SOLO: The most tasks a background-tasks report lists; their number says
+/// how many there were.
+const MAX_LISTED_TASKS: usize = 20;
+
+/// SOLO: The longest type or status a background-tasks report gives.
+const MAX_TASK_FIELD_CHARS: usize = 32;
+
+/// SOLO: The report of what Claude Code's Stop input lists in the
+/// background, for "why this status": each task's type and status, nothing
+/// else (not its description or command), and how many there are.
+/// `OSC 6973 ; agent ; nonce=<nonce> ; tasks ; <order> ; <session id> ;
+/// <agent> ; <count> ; <type>:<status>,...` (parsed by
+/// `terminal::shell_integration::AgentBackgroundTasks`), sent right before
+/// the `wait` or `stop` it explains, with the same order. `None` for any
+/// other hook event, or a Stop without tasks.
+fn background_tasks_report(
+    input: &str,
+    nonce: &str,
+    sent_at_ms: &str,
+    session_id: &str,
+    agent: &str,
+) -> Option<String> {
+    let event = serde_json::from_str::<serde_json::Value>(input).ok()?;
+    if event.get("hook_event_name")?.as_str()? != "Stop" {
+        return None;
+    }
+    let tasks = background_tasks_of(Some(&event));
+    if tasks.is_empty() {
+        return None;
+    }
+    // Into an escape sequence, and a list: nothing that could end either.
+    let clean = |text: &str| {
+        let text: String = text
+            .trim()
+            .chars()
+            .filter(|&c| c.is_ascii_alphanumeric() || matches!(c, ' ' | '-' | '_' | '.'))
+            .take(MAX_TASK_FIELD_CHARS)
+            .collect();
+        if text.is_empty() {
+            "?".to_string()
+        } else {
+            text
+        }
+    };
+    let listed = tasks
+        .iter()
+        .take(MAX_LISTED_TASKS)
+        .map(|task| format!("{}:{}", clean(&task.kind), clean(&task.status)))
+        .collect::<Vec<_>>()
+        .join(",");
+    Some(format!(
+        "\x1b]6973;agent;nonce={nonce};tasks;{sent_at_ms};{session_id};{agent};{};{listed}\x07",
+        tasks.len()
+    ))
 }
 
 /// The session id from the hook's JSON input, if it looks like one: it goes
@@ -1411,6 +1534,96 @@ mod tests {
             Some("stop")
         );
         assert_eq!(kind(r#"{"hook_event_name":"PostToolUse"}"#), None);
+    }
+
+    /// SOLO: only tasks that still go on keep the turn going; a status this
+    /// doesn't know counts as going on (G87).
+    #[test]
+    fn only_background_tasks_still_going_on_are_a_wait() {
+        let stop_with = |tasks: &str| {
+            kind_of(
+                &format!(
+                    r#"{{"session_id":"s1","hook_event_name":"Stop","background_tasks":{tasks},"session_crons":[]}}"#
+                ),
+                Some("stop"),
+            )
+        };
+        // All ended: the foreground subagent that finished, a command that
+        // failed, one stopped or killed, one cancelled.
+        assert_eq!(
+            stop_with(
+                r#"[{"id":"a1","type":"subagent","status":"completed","description":"web-fetch"},{"id":"b1","type":"shell","status":"failed"},{"id":"b2","type":"shell","status":"killed"},{"id":"m1","type":"monitor","status":"stopped"},{"id":"w1","type":"workflow","status":"Cancelled"},{"id":"w2","type":"workflow","status":"canceled"}]"#
+            ),
+            Some("stop")
+        );
+        // Ended and still going on together.
+        assert_eq!(
+            stop_with(
+                r#"[{"id":"a1","type":"subagent","status":"completed"},{"id":"b1","type":"shell","status":"running"}]"#
+            ),
+            Some("wait")
+        );
+        assert_eq!(
+            stop_with(r#"[{"id":"a1","type":"subagent","status":"pending"}]"#),
+            Some("wait")
+        );
+        // A status not known, or none: going on.
+        assert_eq!(
+            stop_with(
+                r#"[{"id":"a1","type":"subagent","status":"completed"},{"id":"t1","type":"teammate","status":"paused"}]"#
+            ),
+            Some("wait")
+        );
+        assert_eq!(stop_with(r#"[{"id":"t1","type":"shell"}]"#), Some("wait"));
+        assert_eq!(
+            stop_with(r#"[{"id":"t1","type":"shell","status":7}]"#),
+            Some("wait")
+        );
+        // None at all.
+        assert_eq!(stop_with("[]"), Some("stop"));
+    }
+
+    /// SOLO: a Stop with tasks in the background is explained by a report of
+    /// their types and statuses, and how many, without their descriptions or
+    /// commands (G87).
+    #[test]
+    fn background_tasks_are_reported_by_type_and_status() {
+        let report = |input: &str| background_tasks_report(input, "abc", "17", "s1", "");
+        assert_eq!(
+            report(
+                r#"{"hook_event_name":"Stop","background_tasks":[{"id":"a1","type":"subagent","status":"completed","description":"secret plan","agent_type":"web-fetch"},{"id":"b1","type":"shell","status":"running","command":"npm run dev; rm -rf /"}]}"#
+            )
+            .as_deref(),
+            Some("\x1b]6973;agent;nonce=abc;tasks;17;s1;;2;subagent:completed,shell:running\x07")
+        );
+        // Types with spaces as Claude Code names them; nothing that could end
+        // the sequence or the list; a missing field is "?".
+        assert_eq!(
+            report(
+                r#"{"hook_event_name":"Stop","background_tasks":[{"type":"cloud session","status":"run;ning\u0007"},{"type":"MCP task,x:y"},{}]}"#
+            )
+            .as_deref(),
+            Some("\x1b]6973;agent;nonce=abc;tasks;17;s1;;3;cloud session:running,MCP taskxy:?,?:?\x07")
+        );
+        // Many: the first ones listed, all counted.
+        let many = format!(
+            r#"{{"hook_event_name":"Stop","background_tasks":[{}]}}"#,
+            vec![r#"{"type":"shell","status":"running"}"#; 25].join(",")
+        );
+        let many = report(&many).expect("no report");
+        assert!(many.contains(";tasks;17;s1;;25;shell:running,"), "{many:?}");
+        assert_eq!(many.matches("shell:running").count(), MAX_LISTED_TASKS);
+        // None for no tasks, another event or input that isn't JSON.
+        assert_eq!(
+            report(r#"{"hook_event_name":"Stop","background_tasks":[]}"#),
+            None
+        );
+        assert_eq!(report(r#"{"hook_event_name":"Stop"}"#), None);
+        assert_eq!(
+            report(r#"{"hook_event_name":"StopFailure","background_tasks":[{"type":"shell"}]}"#),
+            None
+        );
+        assert_eq!(report("not JSON"), None);
     }
 
     #[test]

@@ -798,6 +798,7 @@ mod tests {
                         raw_session_id: None,
                         agent: Some("claude".to_string()),
                         working_directory: Some(PathBuf::from(working_directory)),
+                        background_tasks: None,
                     },
                     window,
                     cx,

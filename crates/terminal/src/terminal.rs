@@ -1364,6 +1364,7 @@ impl TerminalBuilder {
             _host_claim: None,
             replaying_until: None,
             agent_without_hooks: None,
+            agent_background_tasks: None,
             cwd_history: Vec::new(),
             pending_cwd_boundary: None,
             dev_servers: Default::default(),
@@ -1748,6 +1749,7 @@ impl TerminalBuilder {
                 _host_claim: host_claim,
                 replaying_until: reconnected_to_host.then(|| Instant::now() + REPLAY_TIMEOUT),
                 agent_without_hooks: None,
+                agent_background_tasks: None,
                 background_executor,
                 path_style,
                 cwd_history: if is_remote_terminal {
@@ -1995,6 +1997,9 @@ pub struct Terminal {
     /// SOLO: the agent the shell last started without Solo's hooks, as their
     /// files couldn't be written again, and when it said so.
     agent_without_hooks: Option<(String, Instant)>,
+    /// SOLO: the background-tasks report that came last, for the `wait` or
+    /// `stop` right after it, which it explains.
+    agent_background_tasks: Option<shell_integration::AgentBackgroundTasks>,
     cwd_history: Vec<CwdHistoryEntry>,
     pending_cwd_boundary: Option<i32>,
     /// SOLO: local ports the output named, and which of them a process under
@@ -2252,8 +2257,16 @@ impl Terminal {
                     cx.emit(Event::AgentModelSwitched(switch));
                     return;
                 }
+                // SOLO: what Claude Code listed in the background, for the
+                // report that comes right after it.
+                if let Some(tasks) = shell_integration::AgentBackgroundTasks::parse(params) {
+                    self.agent_background_tasks = Some(tasks);
+                    return;
+                }
+                let tasks = self.agent_background_tasks.take();
                 match shell_integration::AgentHook::parse(params) {
                     Some(hook) => {
+                        let hook = hook.explained_by(tasks);
                         log::debug!("agent hook {hook:?}");
                         cx.emit(Event::AgentHook(hook));
                     }
@@ -8077,6 +8090,7 @@ mod tests {
                     raw_session_id: None,
                     agent: None,
                     working_directory: None,
+                    background_tasks: None,
                 },
                 AgentHook {
                     kind: AgentHookKind::NeedsInput,
@@ -8085,6 +8099,7 @@ mod tests {
                     raw_session_id: None,
                     agent: None,
                     working_directory: None,
+                    background_tasks: None,
                 },
                 AgentHook {
                     kind: AgentHookKind::Stopped,
@@ -8093,7 +8108,86 @@ mod tests {
                     raw_session_id: None,
                     agent: None,
                     working_directory: None,
+                    background_tasks: None,
                 },
+            ]
+        );
+    }
+
+    /// SOLO: the background-tasks report goes with the `wait` or `stop` right
+    /// after it, sent with the same order and session; a `wait` without one
+    /// (an older hook) comes as before (G87).
+    #[gpui::test]
+    async fn test_background_tasks_explain_the_report_after_them(cx: &mut TestAppContext) {
+        use crate::shell_integration::{AgentBackgroundTasks, AgentHookKind};
+
+        let (terminal, cx) = init_terminal_test_with_window(cx, b"");
+        let hooks = std::rc::Rc::new(std::cell::RefCell::new(Vec::new()));
+        cx.update(|_, cx| {
+            let hooks = hooks.clone();
+            cx.subscribe(&terminal, move |_, event: &Event, _| {
+                if let Event::AgentHook(hook) = event {
+                    hooks.borrow_mut().push(hook.clone());
+                }
+            })
+            .detach();
+        });
+        terminal.update(cx, |terminal, cx| {
+            terminal.set_shell_nonce("n1");
+            let token = crate::shell_integration::agent_token("n1");
+            let output = [
+                // As Solo's hook writes them.
+                format!("\x1b]6973;agent;nonce={token};tasks;10;s1;;2;subagent:completed,shell:running\x07"),
+                format!("\x1b]6973;agent;nonce={token};wait;10;s1\x07"),
+                // An older hook's wait.
+                format!("\x1b]6973;agent;nonce={token};wait;11;s1\x07"),
+                // A report about another stop isn't this one's.
+                format!("\x1b]6973;agent;nonce={token};tasks;12;s1;;1;subagent:completed\x07"),
+                format!("\x1b]6973;agent;nonce={token};stop;13;s1\x07"),
+                format!("\x1b]6973;agent;nonce={token};tasks;14;s1;;1;subagent:completed\x07"),
+                format!("\x1b]6973;agent;nonce={token};stop;14;s1\x07"),
+                // Without the terminal's key, nothing.
+                "\x1b]6973;agent;nonce=x;tasks;15;s1;;1;shell:running\x07".to_string(),
+                format!("\x1b]6973;agent;nonce={token};wait;15;s1\x07"),
+            ]
+            .concat();
+            terminal.write_raw_output(output.as_bytes(), cx)
+        });
+        cx.run_until_parked();
+        let hooks = hooks.borrow();
+        let reported: Vec<_> = hooks
+            .iter()
+            .map(|hook| (hook.kind, hook.sent_at_ms, hook.background_tasks.clone()))
+            .collect();
+        assert_eq!(
+            reported,
+            vec![
+                (
+                    AgentHookKind::BackgroundWait,
+                    Some(10),
+                    Some(AgentBackgroundTasks {
+                        sent_at_ms: Some(10),
+                        raw_session_id: Some("s1".to_string()),
+                        count: 2,
+                        tasks: vec![
+                            ("subagent".to_string(), "completed".to_string()),
+                            ("shell".to_string(), "running".to_string()),
+                        ],
+                    })
+                ),
+                (AgentHookKind::BackgroundWait, Some(11), None),
+                (AgentHookKind::Stopped, Some(13), None),
+                (
+                    AgentHookKind::Stopped,
+                    Some(14),
+                    Some(AgentBackgroundTasks {
+                        sent_at_ms: Some(14),
+                        raw_session_id: Some("s1".to_string()),
+                        count: 1,
+                        tasks: vec![("subagent".to_string(), "completed".to_string())],
+                    })
+                ),
+                (AgentHookKind::BackgroundWait, Some(15), None),
             ]
         );
     }

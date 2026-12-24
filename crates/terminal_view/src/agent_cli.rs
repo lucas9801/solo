@@ -554,6 +554,9 @@ fn why(id: &str, caller: Option<&str>, json_output: bool, cx: &mut App) -> Agent
             rule: Option<String>,
             /// SOLO: why it seems to run without Solo's hooks.
             hooks_missing: Option<&'static str>,
+            /// SOLO: what the last report listed in the background,
+            /// `<type>:<status>,...` (G87).
+            background_tasks: Option<String>,
             explanation: String,
         }
         use crate::agent_status::{HooksMissing, StatusSource};
@@ -577,6 +580,10 @@ fn why(id: &str, caller: Option<&str>, json_output: bool, cx: &mut App) -> Agent
                 HooksMissing::FilesMissing => "files-missing",
                 HooksMissing::NoReports(_) => "no-reports",
             }),
+            background_tasks: explanation
+                .background_tasks
+                .as_ref()
+                .and_then(|background| background.summary.clone()),
             explanation: explanation.text(false),
         }));
     }

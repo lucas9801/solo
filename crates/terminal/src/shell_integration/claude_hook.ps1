@@ -18,8 +18,14 @@ try {
         $candidate = "$($hookInput.session_id)"
         if ($candidate -match '^[0-9A-Fa-f-]+$') { $sessionId = $candidate }
         # A stop while work goes on in the background, which starts Claude
-        # again when it finishes: the turn goes on.
-        if ($kind -eq 'stop' -and $hookInput.hook_event_name -eq 'Stop' -and $hookInput.background_tasks -is [array] -and $hookInput.background_tasks.Count -gt 0) { $kind = 'wait' }
+        # again when it finishes: the turn goes on. Tasks listed as ended
+        # don't count; a status not known does.
+        if ($kind -eq 'stop' -and $hookInput.hook_event_name -eq 'Stop' -and $hookInput.background_tasks -is [array]) {
+            $ended = @('completed', 'failed', 'killed', 'stopped', 'cancelled', 'canceled')
+            foreach ($task in $hookInput.background_tasks) {
+                if ($ended -notcontains "$($task.status)".Trim().ToLowerInvariant()) { $kind = 'wait' }
+            }
+        }
     } catch {}
 
     $assembly = [AppDomain]::CurrentDomain.DefineDynamicAssembly([Reflection.AssemblyName]::new('SoloClaudeHook'), 'Run')
