@@ -73,6 +73,27 @@ impl Focusable for VoiceCard {
     }
 }
 
+/// The question before the model is downloaded: what it is, where it comes
+/// from (both sources), and that it stays on this computer.
+fn ask_download_text(model: &voice_input::ModelInfo, chinese: bool) -> String {
+    let [first, mirror] = voice_input::MODEL_SOURCES;
+    if chinese {
+        format!(
+            "{}，{}，从 {first} 下载（连不上时改用 {mirror}）。支持{}。下载后不联网也能用，声音不会离开这台电脑。",
+            model.label,
+            model.size_text(),
+            model.languages()
+        )
+    } else {
+        format!(
+            "{}, {}, from {first} (or {mirror} when it can't be reached). Supports {}. It works offline once downloaded, and your voice never leaves this computer.",
+            model.label,
+            model.size_text(),
+            model.languages()
+        )
+    }
+}
+
 struct Card {
     icon: IconName,
     icon_color: Color,
@@ -98,21 +119,7 @@ impl Render for VoiceCard {
                     "语音输入要先下载识别模型",
                 )
                 .to_string(),
-                body: Some(if util::i18n::is_chinese() {
-                    format!(
-                        "{}，{}。支持{}。下载后不联网也能用，声音不会离开这台电脑。",
-                        model.label,
-                        model.size_text(),
-                        model.languages()
-                    )
-                } else {
-                    format!(
-                        "{}, {}. Supports {}. It works offline once downloaded, and your voice never leaves this computer.",
-                        model.label,
-                        model.size_text(),
-                        model.languages()
-                    )
-                }),
+                body: Some(ask_download_text(model, util::i18n::is_chinese())),
                 progress: None,
                 buttons: vec![
                     Button::new("voice-cancel", tr("Cancel", "取消"))
@@ -349,6 +356,23 @@ mod tests {
         assert!(
             holes.iter().any(|hole| hole.size.width == gpui::px(380.)),
             "the card is a hole in the page: {holes:?}"
+        );
+    }
+
+    #[test]
+    fn test_the_download_question_names_both_sources() {
+        let model = &voice_input::SENSE_VOICE_SMALL;
+        assert_eq!(
+            ask_download_text(model, true),
+            "SenseVoice Small，253 MB，从 huggingface.co 下载（连不上时改用 hf-mirror.com）。支持中文、英文、日语、韩语、粤语。下载后不联网也能用，声音不会离开这台电脑。"
+                .replace("中文、英文、日语、韩语、粤语", model.languages())
+        );
+        let english = ask_download_text(model, false);
+        assert!(
+            english.starts_with(
+                "SenseVoice Small, 253 MB, from huggingface.co (or hf-mirror.com when it can't be reached). Supports "
+            ),
+            "{english}"
         );
     }
 }
