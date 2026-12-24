@@ -749,7 +749,8 @@ where you were typing. It never presses Enter for you.
 - When an open file is deleted (`del` in a terminal, or Delete in Explorer,
   which moves it to the Recycle Bin), its tab keeps its name and contents and
   shows the file as deleted; unsaved changes stay, and saving writes the file
-  again. A file that is renamed or moved is followed. When Solo restarts, the
+  again. A file renamed or moved on the same drive is followed; one moved to
+  another drive counts as deleted. When Solo restarts, the
   tab of a file that is gone and had no unsaved changes isn't reopened; one
   with unsaved changes is. A file on a drive or network location that can't be
   reached at the moment keeps its tab.
