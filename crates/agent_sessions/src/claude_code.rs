@@ -12,7 +12,10 @@
 //! - `user`: a prompt (`message.content` a string or text blocks), or tool
 //!   results (`tool_result` blocks). `isMeta` and `isCompactSummary` entries
 //!   and text in tags (`<command-name>`, `<task-notification>`) aren't
-//!   prompts the user typed.
+//!   prompts the user typed. What `/effort` printed,
+//!   `<local-command-stdout>Set effort level to xhigh (saved as your default
+//!   for new sessions): …`, is the effort from then on. Seen, not
+//!   documented.
 //! - `assistant`: one content block of a model response in `message.content`
 //!   (`text`, `thinking` or `tool_use`); a response's blocks come in separate
 //!   entries sharing `message.id`, each with the response's `message.usage`.
@@ -455,6 +458,11 @@ fn parse_user(entry: &Value, sidechain: bool) -> Vec<TranscriptEntry> {
         _ => {}
     }
     let mut prompt = prompt.join("\n");
+    // SOLO: the effort `/effort` set, right away rather than with the next
+    // answer (G89).
+    if !sidechain && let Some(effort) = effort_set(&prompt) {
+        entries.push(TranscriptEntry::Effort(effort));
+    }
     // SOLO: a prompt of only images is one too; images in a tool's result
     // aren't the user's.
     let only_images = prompt.trim().is_empty() && images > 0 && entries.is_empty();
@@ -475,6 +483,55 @@ fn parse_user(entry: &Value, sidechain: bool) -> Vec<TranscriptEntry> {
         );
     }
     entries
+}
+
+/// SOLO: the effort level in what `/effort` printed,
+/// `<local-command-stdout>Set effort level to xhigh (saved as your default
+/// for new sessions): …</local-command-stdout>`, if it's that (G89). The
+/// text isn't documented: anything else, or a level that isn't one word, is
+/// nothing. `auto` (or `unset`) isn't a level: it clears the level saved for
+/// the model, and the next answer's `perTurnEffort` says what runs.
+fn effort_set(text: &str) -> Option<String> {
+    let output = text
+        .trim_start()
+        .strip_prefix("<local-command-stdout>")?
+        .trim_start();
+    let rest = strip_ansi_sgr(output);
+    let rest = rest.strip_prefix("Set effort level to ")?;
+    let level = rest
+        .split(|c: char| c.is_whitespace() || c == '<')
+        .next()?
+        .trim_end_matches([':', '.', ','])
+        .trim_matches('`');
+    if ["auto", "unset"]
+        .iter()
+        .any(|word| level.eq_ignore_ascii_case(word))
+    {
+        return None;
+    }
+    effort_level(level)
+}
+
+/// SOLO: `text` without the color and style escapes (`ESC [ … m`) a
+/// command's output may have.
+fn strip_ansi_sgr(text: &str) -> String {
+    let mut plain = String::with_capacity(text.len());
+    let mut chars = text.chars();
+    while let Some(c) = chars.next() {
+        if c != '\x1b' {
+            plain.push(c);
+            continue;
+        }
+        if chars.next() != Some('[') {
+            continue;
+        }
+        for c in chars.by_ref() {
+            if c == 'm' || !(c.is_ascii_digit() || c == ';') {
+                break;
+            }
+        }
+    }
+    plain
 }
 
 fn parse_assistant(entry: &Value, sidechain: bool) -> Vec<TranscriptEntry> {
@@ -576,6 +633,12 @@ fn parse_assistant(entry: &Value, sidechain: bool) -> Vec<TranscriptEntry> {
                 cache_creation: count("cache_creation_input_tokens"),
             },
             sidechain,
+            request_id: entry
+                .get("requestRef")
+                .and_then(Value::as_str)
+                .filter(|id| !id.is_empty())
+                .map(str::to_string),
+            written_at_ms: timestamp.as_deref().and_then(parse_timestamp_ms),
         });
     }
     entries
@@ -681,6 +744,12 @@ fn context_window(model: &str) -> Option<u64> {
         _ => model,
     };
     match model {
+        // SOLO: Fable 5.2, Opus 5.6, Sonnet 5.6 and Mythos 5.2 take 1M
+        // tokens, per platform.claude.com/docs/en/models/overview (read
+        // 2026-12-22, G89).
+        "claude-fable-5-2" | "claude-opus-5-6" | "claude-sonnet-5-6" | "claude-mythos-5-2" => {
+            Some(MILLION)
+        }
         "claude-fable-5-1" | "claude-mythos-5-1" | "claude-fable-5" | "claude-opus-5-5"
         | "claude-opus-5" | "claude-opus-4-8" | "claude-opus-4-7" | "claude-opus-4-6"
         | "claude-sonnet-5-5" | "claude-sonnet-5" | "claude-sonnet-4-6" | "claude-haiku-5-5" => {
@@ -923,6 +992,15 @@ mod tests {
         assert_eq!(context_window("claude-haiku-4-5-20251001"), Some(200_000));
         assert_eq!(context_window("claude-sonnet-4-5[1m]"), Some(1_000_000));
         assert_eq!(context_window("some-new-model"), None);
+        // SOLO: the models of 2026-12 (G89).
+        for model in [
+            "claude-opus-5-6",
+            "claude-sonnet-5-6",
+            "claude-fable-5-2",
+            "claude-mythos-5-2",
+        ] {
+            assert_eq!(context_window(model), Some(1_000_000), "{model}");
+        }
 
         let usage = UsageSummary {
             context_tokens: Some(170_000),
@@ -947,6 +1025,106 @@ mod tests {
             r#"{"type":"assistant","requestedModel":"sonnet[1m]","message":{"model":"claude-sonnet-4-5-20250929","id":"m2","content":[],"usage":{"input_tokens":1,"output_tokens":1,"cache_read_input_tokens":300000,"cache_creation_input_tokens":0}}}"#,
         ));
         assert_eq!(state.usage.context_window, Some(1_000_000));
+    }
+
+    /// SOLO: what `/effort` printed is the effort right away; the next
+    /// answer's own goes over it, and output that isn't that is nothing (G89).
+    #[test]
+    fn test_effort_command_sets_the_effort() {
+        let mut state = SessionState::new(AgentKind::ClaudeCode);
+        let answer = |id: &str, effort: &str| {
+            format!(
+                r#"{{"type":"assistant","perTurnEffort":"{effort}","message":{{"model":"claude-opus-5-6","id":"{id}","content":[{{"type":"text","text":"ok"}}],"usage":{{"input_tokens":5,"output_tokens":5}}}}}}"#
+            )
+        };
+        let output = |text: &str| {
+            serde_json::json!({
+                "type": "user",
+                "isSidechain": false,
+                "message": {"role": "user", "content": format!("<local-command-stdout>{text}</local-command-stdout>")},
+            })
+            .to_string()
+        };
+        state.apply_all(parse_line(&answer("m1", "high")));
+        assert_eq!(state.effort.as_deref(), Some("high"));
+        state.apply_all(parse_line(
+            r#"{"type":"user","message":{"role":"user","content":"<command-name>/effort</command-name>\n            <command-message>effort</command-message>\n            <command-args>xhigh</command-args>"}}"#,
+        ));
+        assert_eq!(state.effort.as_deref(), Some("high"));
+        state.apply_all(parse_line(&output(
+            "Set effort level to xhigh (saved as your default for new sessions): Deeper reasoning than high",
+        )));
+        assert_eq!(state.effort.as_deref(), Some("xhigh"));
+        // In color, or as text blocks.
+        state.apply_all(parse_line(&output(
+            "Set effort level to \u{1b}[1mmax\u{1b}[22m (saved as your default for new sessions)",
+        )));
+        assert_eq!(state.effort.as_deref(), Some("max"));
+        state.apply_all(parse_line(
+            r#"{"type":"user","message":{"role":"user","content":[{"type":"text","text":"<local-command-stdout>Set effort level to low: Quickest</local-command-stdout>"}]}}"#,
+        ));
+        assert_eq!(state.effort.as_deref(), Some("low"));
+        // Not the output of `/effort`, or a level that isn't one: unchanged.
+        for text in [
+            "Set model to `Opus 5.6` and saved as your default for new sessions",
+            "Effort level set to medium",
+            "Set effort level to  (saved as your default for new sessions)",
+            "Set effort level to a;b (saved as your default for new sessions)",
+            "Set effort level to an-effort-level-far-too-long-to-be-one",
+            "Current effort level: high",
+            // Not a level: the saved one cleared.
+            "Set effort level to auto (cleared your saved level for this model)",
+            "Set effort level to Auto",
+            "Set effort level to unset",
+        ] {
+            state.apply_all(parse_line(&output(text)));
+            assert_eq!(state.effort.as_deref(), Some("low"), "{text}");
+        }
+        // Typed by the user, or a sub-agent's: not the output.
+        state.apply_all(parse_line(
+            r#"{"type":"user","message":{"role":"user","content":"Set effort level to medium"}}"#,
+        ));
+        state.apply_all(parse_line(
+            r#"{"type":"user","isSidechain":true,"message":{"role":"user","content":"<local-command-stdout>Set effort level to medium</local-command-stdout>"}}"#,
+        ));
+        assert_eq!(state.effort.as_deref(), Some("low"));
+        // The next answer says what it ran at.
+        state.apply_all(parse_line(&answer("m2", "medium")));
+        assert_eq!(state.effort.as_deref(), Some("medium"));
+        // Nothing was a prompt but the user's own text.
+        let prompts: Vec<&str> = state
+            .messages
+            .iter()
+            .filter(|message| message.role == Role::User)
+            .map(|message| message.text.as_str())
+            .collect();
+        assert_eq!(prompts, ["Set effort level to medium"]);
+    }
+
+    /// SOLO: a model switch keeps the context and the tokens, in the new
+    /// model's window (G89).
+    #[test]
+    fn test_switch_model() {
+        let mut state = SessionState::new(AgentKind::ClaudeCode);
+        state.apply_all(parse_line(
+            r#"{"type":"assistant","message":{"model":"claude-opus-5-5","id":"m","content":[],"usage":{"input_tokens":1,"output_tokens":1,"cache_read_input_tokens":299999,"cache_creation_input_tokens":0}}}"#,
+        ));
+        let session = state.usage.session;
+        assert_eq!(state.usage.context_fraction(), Some(0.3));
+        state.switch_model("claude-fable-5-2".into());
+        assert_eq!(state.usage.model.as_deref(), Some("claude-fable-5-2"));
+        assert_eq!(state.usage.context_fraction(), Some(0.3));
+        // More context than the model takes: no window rather than a wrong one.
+        state.switch_model("claude-sonnet-4-5".into());
+        assert_eq!(state.usage.model.as_deref(), Some("claude-sonnet-4-5"));
+        assert_eq!(state.usage.context_window, None);
+        assert_eq!(state.usage.context_tokens, Some(300_000));
+        state.switch_model("claude-sonnet-4-5[1m]".into());
+        assert_eq!(state.usage.context_window, Some(1_000_000));
+        // A model not known: no window.
+        state.switch_model("some-new-model".into());
+        assert_eq!(state.usage.context_window, None);
+        assert_eq!(state.usage.session, session);
     }
 
     #[test]

@@ -21,7 +21,7 @@ use gpui::{
     Stateful, Subscription, Task, WeakEntity, Window, actions,
 };
 use picker::{Picker, PickerDelegate};
-use terminal::shell_integration::{AgentResponse, AgentSessionId};
+use terminal::shell_integration::{AgentModelSwitch, AgentResponse, AgentSessionId};
 use ui::{ListItem, ListItemSpacing, prelude::*};
 use workspace::ModalView;
 
@@ -198,6 +198,43 @@ impl TerminalView {
             activity.reported_effort = Some(effort.clone());
         }
         cx.notify();
+    }
+
+    /// SOLO: the agent's hook reported it switched its model (Claude Code's
+    /// `PostModelSwitch`): the session shows it at once, with the same
+    /// context, until its transcript records an answer to a request sent
+    /// after it, or one on the model switched to (G89). As with the agent's
+    /// other hook reports, the session id it names is the session the
+    /// terminal follows from then on, once that session's transcript is
+    /// found; the switch applies to the session the terminal then follows if
+    /// it's the one named, and else is ignored (the named session's
+    /// transcript not found).
+    pub(crate) fn agent_model_switched(
+        &mut self,
+        switch: AgentModelSwitch,
+        cx: &mut Context<Self>,
+    ) {
+        if let Some(session_id) = switch.session_id {
+            self.agent_session_reported(session_id, cx);
+        }
+        let find = self.find_agent_session(cx);
+        cx.spawn(async move |_, cx| {
+            let Some(session) = find.await else {
+                log::debug!("agent model switch without a session, ignored");
+                return;
+            };
+            session.update(cx, |session, cx| {
+                let same_session = switch.raw_session_id.as_deref().is_none_or(|reported| {
+                    reported.eq_ignore_ascii_case(&session.location().session_id)
+                });
+                if same_session {
+                    session.model_switched(switch.model, switch.sent_at_ms, cx);
+                } else {
+                    log::debug!("agent model switch for another session, ignored");
+                }
+            });
+        })
+        .detach();
     }
 
     /// SOLO: while Copilot CLI runs, reads what it appends to the telemetry
@@ -1126,6 +1163,152 @@ mod tests {
             assert!(metrics.turn_time.unwrap() >= Duration::from_secs(10));
             assert!(metrics.session_time.unwrap() >= Duration::from_secs(10));
         });
+    }
+
+    /// SOLO: Claude Code's model switch, as its hook writes it to the
+    /// terminal, and the effort `/effort` set show in the usage bar at once,
+    /// with the same context; the next answer recorded (here with no time,
+    /// as older transcripts have) says what runs (G89).
+    #[gpui::test]
+    async fn test_model_and_effort_switch_show_at_once(cx: &mut gpui::TestAppContext) {
+        use gpui::AppContext as _;
+        use std::io::Write as _;
+
+        let (project, workspace) = crate::tests::init_test(cx).await;
+        let terminal = cx.new(|cx| {
+            let mut terminal = terminal::TerminalBuilder::new_display_only(
+                Default::default(),
+                settings::AlternateScroll::On,
+                None,
+                0,
+                cx.background_executor(),
+                util::paths::PathStyle::local(),
+            )
+            .subscribe(cx);
+            terminal.set_shell_nonce("n");
+            terminal
+        });
+        let (view, cx) = cx.add_window_view(|window, cx| {
+            TerminalView::new(
+                terminal.clone(),
+                workspace.downgrade(),
+                None,
+                project.downgrade(),
+                window,
+                cx,
+            )
+        });
+        let session_id = "0b6f2c1e-8a8e-4c1a-9a51-3c3f2a0d9e11";
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join(format!("{session_id}.jsonl"));
+        let mut transcript = std::fs::File::create(&path).unwrap();
+        let mut record = |line: String, cx: &mut gpui::VisualTestContext| {
+            transcript.write_all(format!("{line}\n").as_bytes()).unwrap();
+            transcript.flush().unwrap();
+            cx.executor().advance_clock(Duration::from_secs(1));
+            cx.run_until_parked();
+        };
+        let answer = |id: &str, model: &str, context: u64, effort: &str| {
+            format!(
+                r#"{{"type":"assistant","perTurnEffort":"{effort}","message":{{"model":"{model}","id":"{id}","content":[{{"type":"text","text":"{id}"}}],"usage":{{"input_tokens":{context},"output_tokens":10}}}}}}"#
+            )
+        };
+        let write = |bytes: String, cx: &mut gpui::VisualTestContext| {
+            terminal.update(cx, |terminal, cx| {
+                terminal.write_raw_output(bytes.as_bytes(), cx)
+            });
+            cx.run_until_parked();
+        };
+        let shown = |cx: &mut gpui::VisualTestContext| {
+            view.read_with(cx, |view, cx| {
+                let session = view.agent_session().expect("a session").read(cx);
+                let bar = UsageBar::new(Some(&session.state().usage), &view.agent_metrics(cx))
+                    .expect("a usage bar");
+                (bar.context.expect("the context"), bar.model.expect("a model"))
+            })
+        };
+        let context = |text: &str, fraction: f64| (text.to_string(), Some(fraction));
+
+        record(answer("m1", "claude-opus-5-5", 150_000, "high"), cx);
+        view.update(cx, |view, cx| {
+            view.set_agent_session(
+                SessionLocation {
+                    agent: AgentKind::ClaudeCode,
+                    session_id: session_id.to_string(),
+                    path: path.clone(),
+                    modified: None,
+                    matched_by: MatchedBy::Reported,
+                },
+                cx,
+            );
+        });
+        cx.run_until_parked();
+        assert_eq!(
+            shown(cx),
+            (context("150k / 1M", 0.15), "opus-5-5 · high".to_string())
+        );
+
+        // `/model` to a model of 200K tokens.
+        write(
+            format!("\x1b]6973;agent;nonce=n;model;2;{session_id};;claude-sonnet-4-5\x07"),
+            cx,
+        );
+        assert_eq!(
+            shown(cx),
+            (context("150k / 200k", 0.75), "sonnet-4-5 · high".to_string())
+        );
+
+        // `/effort`, recorded right away.
+        record(
+            r#"{"type":"user","message":{"role":"user","content":"<command-name>/effort</command-name>"}}"#
+                .to_string(),
+            cx,
+        );
+        record(
+            r#"{"type":"user","message":{"role":"user","content":"<local-command-stdout>Set effort level to max (saved as your default for new sessions): Deepest reasoning</local-command-stdout>"}}"#
+                .to_string(),
+            cx,
+        );
+        assert_eq!(
+            shown(cx),
+            (context("150k / 200k", 0.75), "sonnet-4-5 · max".to_string())
+        );
+
+        // Back to a model of 1M tokens.
+        write(
+            format!("\x1b]6973;agent;nonce=n;model;3;{session_id};;claude-opus-5-6\x07"),
+            cx,
+        );
+        let switched = (context("150k / 1M", 0.15), "opus-5-6 · max".to_string());
+        assert_eq!(shown(cx), switched);
+
+        // A report for a session whose transcript isn't found (the terminal
+        // keeps following its session), without the terminal's nonce, sent
+        // before the last one or without a model changes nothing.
+        for report in [
+            "\x1b]6973;agent;nonce=n;model;4;11111111-2222-3333-4444-555555555555;;claude-haiku-4-5\x07"
+                .to_string(),
+            format!("\x1b]6973;agent;nonce=x;model;5;{session_id};;claude-haiku-4-5\x07"),
+            format!("\x1b]6973;agent;nonce=n;model;1;{session_id};;claude-haiku-4-5\x07"),
+            format!("\x1b]6973;agent;nonce=n;model;6;{session_id};;\x07"),
+        ] {
+            write(report, cx);
+            assert_eq!(shown(cx), switched);
+        }
+        // An effort that isn't one changes nothing.
+        record(
+            r#"{"type":"user","message":{"role":"user","content":"<local-command-stdout>Set effort level to a;b</local-command-stdout>"}}"#
+                .to_string(),
+            cx,
+        );
+        assert_eq!(shown(cx), switched);
+
+        // The next answer, as recorded, is what shows.
+        record(answer("m2", "claude-opus-5-6", 160_000, "medium"), cx);
+        assert_eq!(
+            shown(cx),
+            (context("160k / 1M", 0.16), "opus-5-6 · medium".to_string())
+        );
     }
 
     #[gpui::test]

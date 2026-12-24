@@ -524,6 +524,8 @@ fn parse_line(line: &str) -> Vec<TranscriptEntry> {
                         cache_creation,
                     },
                     sidechain: false,
+                    request_id: None,
+                    written_at_ms: None,
                 });
             }
             entries

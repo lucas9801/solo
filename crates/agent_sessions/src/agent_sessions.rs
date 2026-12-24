@@ -296,6 +296,12 @@ pub enum TranscriptEntry {
         model: Option<String>,
         usage: TokenUsage,
         sidechain: bool,
+        /// SOLO: the request the response answers (Claude Code's
+        /// `requestRef`) and when this record of it was written, in
+        /// milliseconds since the epoch: whether it was sent after a model
+        /// switch (G89).
+        request_id: Option<String>,
+        written_at_ms: Option<i64>,
     },
     Title(String),
     ReportedUsage(ReportedUsage),
@@ -589,6 +595,7 @@ impl SessionState {
                 model,
                 usage,
                 sidechain,
+                ..
             } => self.apply_usage(api_message_id, model, usage, sidechain),
             TranscriptEntry::Title(title) => self.title = Some(title),
             TranscriptEntry::ReportedUsage(reported) => self.reported_usage = Some(reported),
@@ -770,6 +777,30 @@ impl SessionState {
         {
             self.usage.context_window = None;
         }
+    }
+
+    /// SOLO: the agent switched the main conversation to `model` (Claude
+    /// Code's `PostModelSwitch` hook), before any answer from it is recorded
+    /// (G89): the same context, in the new model's window. A context larger
+    /// than the window the model is known to take leaves the window unknown,
+    /// as for an answer.
+    pub fn switch_model(&mut self, model: String) {
+        self.usage.context_window = self
+            .agent
+            .adapter()
+            .context_window(&model)
+            .filter(|window| {
+                self.usage
+                    .context_tokens
+                    .is_none_or(|tokens| tokens <= *window)
+            });
+        self.usage.model = Some(model);
+    }
+
+    /// SOLO: when the request `request_id` was sent, in milliseconds since
+    /// the epoch, as recorded (Claude Code's `api-request`).
+    pub(crate) fn request_sent_at_ms(&self, request_id: &str) -> Option<i64> {
+        self.blocked_requests.get(request_id)?.started_at_ms
     }
 
     /// SOLO: when the user sent the main conversation's first prompt, in
