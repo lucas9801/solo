@@ -4817,6 +4817,12 @@ impl BackgroundScanner {
             .clone()
             .and_then(|handle| match handle.current_path(&self.fs) {
                 Ok(new_path) => Some(new_path),
+                // SOLO: a deleted file's handle has no path any more; for an
+                // opened file that is the expected deletion, not an error.
+                Err(e) if self.is_single_file => {
+                    log::info!("single-file worktree root has no current path: {e:#}");
+                    None
+                }
                 Err(e) => {
                     log::error!("Failed to refresh worktree root path: {e:#}");
                     None
@@ -4847,13 +4853,16 @@ impl BackgroundScanner {
                 .unbounded_send(ScanState::RootUpdated { new_path })
                 .ok();
         } else {
-            log::error!("root path could not be canonicalized: {canonicalize_error:#}");
+            // SOLO: an opened file that was deleted is logged below, as info.
+            if !self.is_single_file {
+                log::error!("root path could not be canonicalized: {canonicalize_error:#}");
+            }
 
             // For single-file worktrees, if we can't canonicalize and the file handle
             // fallback also failed, the file is gone - close the worktree
             if self.is_single_file {
                 log::info!(
-                    "single-file worktree root {:?} no longer exists, marking as deleted",
+                    "single-file worktree root {:?} no longer exists, marking as deleted: {canonicalize_error:#}",
                     root_path.as_path()
                 );
                 // SOLO: drop the root entry, so the file's buffer is marked
