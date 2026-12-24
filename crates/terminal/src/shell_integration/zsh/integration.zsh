@@ -139,6 +139,11 @@ if [[ -n ${SOLO_CODEX_ARGS-} ]] && (( ! ${+functions[codex]} )); then
                 return
                 ;;
         esac
+        # SOLO: Solo's hooks report nothing before Codex's first turn: Solo
+        # is told this one has them.
+        if [[ $'\n'$SOLO_CODEX_ARGS == *$'\n'hooks.SessionStart=* ]]; then
+            printf '\e]6973;agent;nonce=%s;hooked;codex\a' "$__solo_nonce"
+        fi
         command codex "${(@f)SOLO_CODEX_ARGS}" "$@"
     }
 fi

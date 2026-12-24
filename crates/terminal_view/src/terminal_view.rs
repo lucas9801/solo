@@ -1872,6 +1872,9 @@ fn subscribe_for_terminal_events(
                 Event::AgentSessionResumed(session_id) => {
                     terminal_view.agent_resume_session_resumed(session_id, cx)
                 }
+                Event::AgentHooks { agent, hooked } => {
+                    terminal_view.agent_resume_hooks_known(agent, *hooked, cx)
+                }
                 Event::DevServerStarted(server) => {
                     terminal_view.dev_server_started(server.clone(), window, cx)
                 }

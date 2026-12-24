@@ -609,6 +609,16 @@ pub const RESTORE_FILES_REQUEST: &str = "restore-files";
 /// Solo's hooks, as their files couldn't be written again.
 pub const NO_HOOKS_REPORT: &str = "no-hooks";
 
+/// SOLO: The kind of report an integrated shell's Codex wrapper sends
+/// (`OSC 6973 ; agent ; nonce=<nonce> ; hooked ; codex`) when it starts Codex
+/// with Solo's hooks: Codex runs its SessionStart hook with its first turn,
+/// so until a prompt is sent its hooks report nothing, and Solo knows from
+/// this that there's no conversation to continue yet. Without it, as for a
+/// terminal started before Codex's hooks were turned on, a codex of the
+/// user's own or one typed by its path, Solo continues Codex's most recent
+/// session (G88).
+pub const HOOKED_REPORT: &str = "hooked";
+
 /// SOLO: Writes again the files Solo wrote for shells and agents that have
 /// gone missing (a temp or disk cleaner, by hand): the agent wrappers of
 /// terminals already open keep naming them, and without them agents run
@@ -1555,8 +1565,8 @@ pub fn parse_agent_edit(params: &[String]) -> Option<PathBuf> {
 /// SOLO: The kind of an agent report that the session the agent started in
 /// continues one with its conversation (Claude Code's or Codex's
 /// SessionStart with `source` `resume` or `fork`): `OSC 6973 ; agent ;
-/// nonce=<nonce> ; resumed ; <order> ; <session id> [; <agent>]`, after that
-/// session's `start` report. Solo versions that don't know it ignore it
+/// nonce=<nonce> ; resumed ; <order> ; <session id> [; <agent>]`, before
+/// that session's `start` report. Solo versions that don't know it ignore it
 /// (G88).
 pub const AGENT_RESUMED_REPORT: &str = "resumed";
 
@@ -2957,6 +2967,55 @@ mod tests {
         let out = run(&[own, npm]);
         assert!(out.contains("OWN-CMD"), "{out}");
         assert!(!out.contains("NPM-PS1"), "{out}");
+    }
+
+    /// SOLO: the codex wrapper tells Solo when it starts Codex with Solo's
+    /// hooks, which report nothing before its first turn (G88).
+    #[test]
+    #[cfg(windows)]
+    #[allow(clippy::disallowed_methods, reason = "a test running a short script")]
+    fn powershell_codex_wrapper_says_it_has_hooks() {
+        let run = |codex_args: &str, command: &str| -> String {
+            let dir = tempfile::tempdir().unwrap();
+            let bin = dir.path().join("bin");
+            std::fs::create_dir_all(&bin).unwrap();
+            let codex = "Write-Output \"CODEX $args\"\r\n";
+            std::fs::write(bin.join("codex.ps1"), codex).unwrap();
+            let script = dir.path().join("integration.ps1");
+            std::fs::write(&script, POWERSHELL_SCRIPT).unwrap();
+            let system = std::env::var("SystemRoot").unwrap_or_else(|_| r"C:\Windows".to_string());
+            let output = std::process::Command::new("powershell.exe")
+                .args([
+                    "-NoLogo",
+                    "-NoProfile",
+                    "-NonInteractive",
+                    "-ExecutionPolicy",
+                    "Bypass",
+                ])
+                .arg("-Command")
+                .arg(format!(
+                    "{}; {command}",
+                    powershell_load_command(&script.to_string_lossy().replace('\\', "/"))
+                ))
+                .env("PATH", format!(r"{};{system}\System32", bin.display()))
+                .env(SHELL_NONCE_ENV, "n1")
+                .env("SOLO_CODEX_ARGS", codex_args)
+                .output()
+                .unwrap();
+            String::from_utf8_lossy(&output.stdout).into_owned()
+        };
+        let hooked = "\x1b]6973;agent;nonce=n1;hooked;codex\x07";
+        let out = run("-c\nhooks.SessionStart=x", "codex hi");
+        assert!(out.contains(hooked), "{out}");
+        assert!(out.contains("CODEX -c hooks.SessionStart=x hi"), "{out}");
+        // A command that doesn't run a session runs as typed, without them.
+        let out = run("-c\nhooks.SessionStart=x", "codex login");
+        assert!(!out.contains(hooked), "{out}");
+        assert!(out.contains("CODEX login"), "{out}");
+        // Only the solo-cli instructions: no hooks.
+        let out = run("-c\ndeveloper_instructions='x'", "codex hi");
+        assert!(!out.contains(hooked), "{out}");
+        assert!(out.contains("CODEX -c developer_instructions='x' hi"), "{out}");
     }
 
     #[test]

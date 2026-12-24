@@ -192,6 +192,11 @@ if [[ -n "${SOLO_CODEX_ARGS-}" ]] && ! declare -F codex >/dev/null; then
         esac
         local -a hooks
         IFS=$'\n' read -r -d '' -a hooks <<<"$SOLO_CODEX_ARGS" || true
+        # SOLO: Solo's hooks report nothing before Codex's first turn: Solo
+        # is told this one has them.
+        if [[ $'\n'$SOLO_CODEX_ARGS == *$'\n'hooks.SessionStart=* ]]; then
+            printf '\e]6973;agent;nonce=%s;hooked;codex\a' "$__solo_nonce"
+        fi
         command codex "${hooks[@]}" "$@"
     }
 fi

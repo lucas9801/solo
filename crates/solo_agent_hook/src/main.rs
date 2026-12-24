@@ -120,14 +120,16 @@ fn main() {
             format!("\x1b]6973;agent;nonce={nonce};{kind};{sent_at_ms};{session_id}\x07")
         }
     };
-    // SOLO: after a session start that continues a session, the report
-    // that says so (G88).
-    let resumed = if kind == "start" {
-        resumed_report(&input, &nonce, &sent_at_ms, &session_id, agent).unwrap_or_default()
+    // SOLO: with a session start that continues a session, the report that
+    // says so (G88).
+    let sequence = if kind == "start" {
+        with_resumed_first(
+            &sequence,
+            resumed_report(&input, &nonce, &sent_at_ms, &session_id, agent),
+        )
     } else {
-        String::new()
+        sequence
     };
-    let sequence = format!("{sequence}{resumed}");
     if let Err(error) = write_to_terminal(sequence.as_bytes()) {
         eprintln!("solo-agent-hook: failed to write to the terminal: {error}");
     }
@@ -421,6 +423,19 @@ fn model_sequence(
         "\x1b]6973;agent;nonce={nonce};model;{sent_at_ms};{session_id};{};{model}\x07",
         agent.unwrap_or_default()
     ))
+}
+
+/// SOLO: A session start's report, `start`, with the `resumed` report if it
+/// continues a session: that one first. Solo keeps the session's id from
+/// it, and the `start` after it, for the session it keeps, changes nothing.
+/// The other way round Solo would save, one after the other, that the
+/// session has no prompt yet and then that it has, and its saves are on
+/// threads of their own (G88).
+fn with_resumed_first(start: &str, resumed: Option<String>) -> String {
+    match resumed {
+        Some(resumed) => format!("{resumed}{start}"),
+        None => start.to_string(),
+    }
 }
 
 /// SOLO: The `resumed` report for a SessionStart hook's input whose session
@@ -1570,6 +1585,16 @@ mod tests {
             kind_of(r#"{"hook_event_name":"SessionStart","source":"resume"}"#, None),
             Some("start")
         );
+    }
+
+    /// SOLO: the `resumed` report comes before the session start's (G88).
+    #[test]
+    fn resumed_is_reported_before_start() {
+        assert_eq!(
+            with_resumed_first("<start>", Some("<resumed>".to_string())),
+            "<resumed><start>"
+        );
+        assert_eq!(with_resumed_first("<start>", None), "<start>");
     }
 
     #[test]

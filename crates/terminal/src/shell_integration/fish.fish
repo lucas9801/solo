@@ -134,6 +134,11 @@ if set -q SOLO_CODEX_ARGS; and not functions -q codex
         if contains -- "$argv[1]" login logout mcp mcp-server plugin completion update doctor sandbox debug apply app app-server remote-control exec-server cloud features help agents archive delete unarchive migrate-rollouts queue -V
             command codex $argv
         else
+            # SOLO: Solo's hooks report nothing before Codex's first turn:
+            # Solo is told this one has them.
+            if string match -q -- 'hooks.SessionStart=*' (string split \n -- $SOLO_CODEX_ARGS)
+                printf '\e]6973;agent;nonce=%s;hooked;codex\a' "$__solo_nonce"
+            end
             command codex (string split \n -- $SOLO_CODEX_ARGS) $argv
         end
     end

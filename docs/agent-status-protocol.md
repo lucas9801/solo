@@ -121,13 +121,22 @@ Solo's own hook for Claude Code, Codex and Copilot CLI sends
 with the directory from the hook's `cwd`, which is the same format. For
 Claude Code's `Stop` with a non-empty `background_tasks` list (background
 commands, subagents, monitors), it sends `wait` instead of `stop`; scheduled
-prompts (`session_crons`) don't count. After a `SessionStart` whose `source`
+prompts (`session_crons`) don't count. For a `SessionStart` whose `source`
 is `resume` or `fork` (Claude Code's `--continue`, `--resume`, `/resume`;
-Codex's `resume`, `fork`), it also sends
-`ESC ] 6973 ; agent ; nonce=<nonce> ; resumed ; <order> ; <session id> ; <agent> BEL`:
-that session has a conversation in it, so Solo continues it by its id after
-a restart even before a new prompt. Solo versions that don't know `resumed`
-ignore it.
+Codex's `resume`, `fork`), it first sends
+`ESC ] 6973 ; agent ; nonce=<nonce> ; resumed ; <order> ; <session id> ; <agent> BEL`,
+then the `start` report: that session has a conversation in it, so Solo
+continues it by its id after a restart even before a new prompt. Solo
+versions that don't know `resumed` ignore it.
+
+Codex runs its `SessionStart` hook with its first turn, so its hooks report
+nothing before a prompt is sent. The shell's `codex` wrapper, when it starts
+Codex with Solo's hooks, sends
+`ESC ] 6973 ; agent ; nonce=<nonce> ; hooked ; codex BEL`: until a session
+with a prompt is reported, Solo has nothing to continue after a restart.
+Without it (a terminal opened before Codex's hooks were turned on, a `codex`
+function or alias of your own, Codex typed by its path), Solo continues
+Codex's most recent session in that folder (`codex resume --last`).
 
 ## How fast the model answers
 
