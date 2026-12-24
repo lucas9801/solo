@@ -2250,6 +2250,8 @@ impl AgentPanel {
                 | TerminalEvent::AgentEditedFile(_)
                 | TerminalEvent::AgentResponse(_)
                 | TerminalEvent::AgentModelSwitched(_)
+                | TerminalEvent::AgentSessionResumed(_)
+                | TerminalEvent::AgentHooks { .. }
                 | TerminalEvent::DevServerStarted(_) => {}
             },
         );

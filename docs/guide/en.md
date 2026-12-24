@@ -768,7 +768,17 @@ where you were typing. It never presses Enter for you.
 - Closing a terminal or a window while an agent runs asks first
   (`terminal.confirm_close`, `"agents"` by default).
 - After a restart, a terminal that was running an agent and couldn't be kept
-  offers to continue its session (for example `claude --continue`).
+  offers to continue its session (for example `claude --resume <session id>`).
+  Claude Code, Codex and Copilot CLI continue the session their hooks reported
+  in that terminal, so several in one folder each get their own, and it
+  follows `/clear` or a switch to another session (`/resume`, `--continue`). A
+  session nothing was sent in yet offers only Dismiss; so does Codex started
+  with Solo's hooks before its first prompt, since it reports nothing until
+  then. One saved before this, or with no hook report (Codex in a terminal
+  opened before its hooks were turned on, a `codex` function or alias of your
+  own, or Codex typed by its path), continues the folder's most recent
+  session as before. A session id that can't be typed safely (not a UUID)
+  offers only Dismiss.
 - When an open file is deleted (`del` in a terminal, or Delete in Explorer,
   which moves it to the Recycle Bin), its tab keeps its name and contents and
   shows the file as deleted; unsaved changes stay, and saving writes the file
@@ -912,7 +922,7 @@ where the running Solo can't see.
 | Where the status comes from | hooks; exact | hooks (OpenCode: a plugin); exact (Codex: after you trust them once) | its screen, with per-agent rules; may lag a moment | its output |
 | Per-turn review and roll back | yes | yes | yes, turns read from the screen | no |
 | Timeline, session title, token use | yes | Codex: yes (its first prompt as the title); Copilot CLI, OpenCode: no | no | no |
-| Continue the session after a restart | yes (`--continue`) | yes (`codex resume --last`, `copilot --continue`, `opencode --session <id>`) | yes, with each one's resume option (not qwen or amp) | no |
+| Continue the session after a restart | yes (`--resume <id>`) | yes (`codex resume <id>`, `copilot --resume=<id>`, `opencode --session <id>`) | yes, with each one's resume option (not qwen or amp) | no |
 | Agent tasks | the default command | set `agent_task_command` to it | same | same |
 
 For agents without hooks, Solo reads the status from the terminal: a spinner

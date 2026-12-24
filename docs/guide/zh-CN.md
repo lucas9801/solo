@@ -224,7 +224,7 @@ shell 在提示符处等待输入时（需要 shell 集成），命令在终端�
 
 ### 其他
 - 关闭正在运行 agent 的终端或窗口前会先确认（`terminal.confirm_close`，默认 `"agents"`）。
-- 重启后，跑着 agent、但没能保留下来的终端会提示是否继续上次的会话（例如 `claude --continue`）。
+- 重启后，跑着 agent、但没能保留下来的终端会提示是否继续上次的会话（例如 `claude --resume <会话 id>`）。Claude Code、Codex 和 Copilot CLI 按 hooks 报给这个终端的会话 id 接上，同一个目录开着几个也各接各的；`/clear` 或换到别的会话（`/resume`、`--continue`）后跟着换。这个会话里还一条消息都没发过时，只有“忽略”；带着 Solo 的 hooks 启动的 Codex 在发第一条消息前什么都不上报，这时也只有“忽略”。升级前存下的、或者没收到过 hooks 上报的（例如 hooks 打开之前就开着的终端里的 Codex、你自己定义了 codex 函数或别名、或者带路径输入的 Codex），照旧接这个目录最近的一次。上报的会话 id 不能安全输入（不是 UUID）时，只有“忽略”。
 - 打开着的文件被删掉后（在终端里 `del`，或在资源管理器里删除到回收站），它的标签保留原来的名字和内容，显示为已删除，没保存的改动还在，保存会重新写出这个文件。文件在同一个盘里改名或移动时，标签跟过去；移到别的盘按删除处理。重启 Solo 时，文件已经不在、也没有没保存改动的标签不再恢复；有没保存改动的照样恢复。文件所在的盘或网络位置暂时连不上时，标签照常恢复。
 - 关掉最后一个终端后终端栏不收起，显示"新建终端"（Ctrl+Shift+`）、装了的前四个 agent 各一个"新建 X 终端"按钮（顺序：Claude Code、Codex、Gemini CLI、Copilot CLI、OpenCode、Qwen Code，之后是 Pi、oh-my-pi、Kilo Code CLI、Kimi Code CLI、MastraCode；一个都没装时写"没找到 agent"）、"安装 agent…"和"查找文件"按钮。终端栏被收起（Ctrl+`）又没有打开文件时，编辑区显示同样的快捷入口。
 - 终端栏的“拆分窗格”（向右、向左、向上、向下拆分，或 Ctrl+Shift+5）把当前终端移到新窗格，里面跑的 agent 不受影响；窗格里只有它一个时，另一边新开一个终端，目录相同。
@@ -266,7 +266,7 @@ Solo 在后台到 `PATH` 里找它能接状态的 agent（第 7 节的表），�
 | 状态来源 | hooks 上报，准确 | hooks 上报（OpenCode 是插件），准确（Codex 需要先信任一次） | 按各自的规则读屏幕，可能会慢一点 | 从终端输出推断 |
 | 按轮审阅、回滚 | 是 | 是 | 是，按屏幕状态划分轮次 | 否 |
 | 时间线、会话标题、token 用量 | 是 | Codex 是（标题取第一条提示词）；Copilot CLI、OpenCode 否 | 否 | 否 |
-| 重启后继续会话 | 是（`--continue`） | 是（`codex resume --last`、`copilot --continue`、`opencode --session <id>`） | 是（各自的 resume 参数；qwen 和 amp 不支持） | 否 |
+| 重启后继续会话 | 是（`--resume <id>`） | 是（`codex resume <id>`、`copilot --resume=<id>`、`opencode --session <id>`） | 是（各自的 resume 参数；qwen 和 amp 不支持） | 否 |
 | agent 任务 | 默认命令就是 `claude` | 把 `agent_task_command` 改成对应程序即可 | 同左 | 同左 |
 
 没有 hooks 的 agent，Solo 是这样判断状态的：输出里有转圈动画就是在工作，安静 3 秒左右算停止，响铃或发通知（OSC 9/777）就当作需要你输入。

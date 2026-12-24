@@ -176,6 +176,11 @@ if ($env:SOLO_CODEX_ARGS -and -not (Get-Command -Name codex -CommandType Functio
         if (-not $program) {
             $program = $programs[0]
         }
+        # SOLO: Solo's hooks report nothing before Codex's first turn: Solo
+        # is told this one has them.
+        if ($hooks -like 'hooks.SessionStart=*') {
+            [Console]::Write("$([char]27)]6973;agent;nonce=$Global:__SoloNonce;hooked;codex$([char]7)")
+        }
         $Global:LASTEXITCODE = 0
         if ($MyInvocation.ExpectingInput) {
             $input | & $program @hooks @args

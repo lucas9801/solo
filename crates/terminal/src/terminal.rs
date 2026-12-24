@@ -732,6 +732,14 @@ pub enum Event {
     /// SOLO: an AI agent's hook reported the agent switched its model (see
     /// [`shell_integration::AgentModelSwitch`]).
     AgentModelSwitched(shell_integration::AgentModelSwitch),
+    /// SOLO: an AI agent's hook reported the session it started in continues
+    /// this one, with its conversation (see
+    /// [`shell_integration::parse_agent_resumed`]).
+    AgentSessionResumed(String),
+    /// SOLO: the shell's wrapper started AI agent `agent` with Solo's hooks
+    /// (`hooked`), or without them (see [`shell_integration::HOOKED_REPORT`]
+    /// and [`shell_integration::NO_HOOKS_REPORT`]).
+    AgentHooks { agent: String, hooked: bool },
     /// SOLO: a development server started in this terminal listens on this
     /// local port (see [`Terminal::dev_servers`]).
     DevServerStarted(DevServer),
@@ -2239,7 +2247,19 @@ impl Terminal {
                         let agent = params.get(1).map(|agent| agent.trim()).unwrap_or_default();
                         log::warn!("{agent} started without Solo's hooks: their files are missing");
                         self.agent_without_hooks = Some((agent.to_string(), Instant::now()));
+                        cx.emit(Event::AgentHooks {
+                            agent: agent.to_string(),
+                            hooked: false,
+                        });
                         cx.notify();
+                        return;
+                    }
+                    Some(shell_integration::HOOKED_REPORT) => {
+                        let agent = params.get(1).map(|agent| agent.trim()).unwrap_or_default();
+                        cx.emit(Event::AgentHooks {
+                            agent: agent.to_string(),
+                            hooked: true,
+                        });
                         return;
                     }
                     _ => {}
@@ -2261,6 +2281,10 @@ impl Terminal {
                 // report that comes right after it.
                 if let Some(tasks) = shell_integration::AgentBackgroundTasks::parse(params) {
                     self.agent_background_tasks = Some(tasks);
+                    return;
+                }
+                if let Some(session_id) = shell_integration::parse_agent_resumed(params) {
+                    cx.emit(Event::AgentSessionResumed(session_id));
                     return;
                 }
                 let tasks = self.agent_background_tasks.take();
@@ -8217,6 +8241,45 @@ mod tests {
                 Some("claude")
             );
         });
+    }
+
+    /// SOLO: the shell's wrappers say whether they started an agent with
+    /// Solo's hooks (G88).
+    #[gpui::test]
+    async fn test_shell_says_whether_an_agent_has_hooks(cx: &mut TestAppContext) {
+        let (terminal, cx) = init_terminal_test_with_window(cx, b"");
+        let events = std::rc::Rc::new(std::cell::RefCell::new(Vec::new()));
+        cx.update(|_, cx| {
+            let events = events.clone();
+            cx.subscribe(&terminal, move |_, event: &Event, _| {
+                if let Event::AgentHooks { .. } = event {
+                    events.borrow_mut().push(event.clone());
+                }
+            })
+            .detach();
+        });
+        terminal.update(cx, |terminal, cx| {
+            terminal.set_shell_nonce("n1");
+            // Without the nonce, it's anything printed.
+            terminal.write_raw_output(
+                b"\x1b]6973;agent;nonce=n2;hooked;codex\x07\x1b]6973;agent;nonce=n1;hooked;codex\x07\x1b]6973;agent;nonce=n1;no-hooks;codex\x07",
+                cx,
+            );
+        });
+        cx.run_until_parked();
+        assert_eq!(
+            *events.borrow(),
+            vec![
+                Event::AgentHooks {
+                    agent: "codex".to_string(),
+                    hooked: true,
+                },
+                Event::AgentHooks {
+                    agent: "codex".to_string(),
+                    hooked: false,
+                },
+            ]
+        );
     }
 
     #[gpui::test]

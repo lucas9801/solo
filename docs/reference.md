@@ -139,9 +139,9 @@ terminal bell.
 
 | Agent | Status from | Per-turn review | Resume after a restart |
 |---|---|---|---|
-| Claude Code | hooks Solo adds per session, and its screen | yes | the most recent session (`claude --continue`) |
-| Codex | hooks Solo adds per session (`-c hooks...`), and its screen | yes | the most recent session |
-| Copilot CLI | hooks in a plugin Solo loads per session (`--plugin-dir`), and its screen | yes | the most recent session |
+| Claude Code | hooks Solo adds per session, and its screen | yes | its session (`claude --resume <id>`), once a prompt was sent in it |
+| Codex | hooks Solo adds per session (`-c hooks...`), and its screen | yes | its session (`codex resume <id>`), once a prompt was sent in it |
+| Copilot CLI | hooks in a plugin Solo loads per session (`--plugin-dir`), and its screen | yes | its session (`copilot --resume=<id>`), once a prompt was sent in it |
 | Gemini CLI, Cursor CLI | its screen | yes, turns read from the screen | the most recent session |
 | OpenCode | a plugin Solo loads per session (`OPENCODE_CLI_CONFIG_CONTENT` / `OPENCODE_CONFIG_DIR`), and its screen | yes | its session (`opencode --session <id>`) |
 | Amp, Qwen Code, Cline, Kimi, Kiro, Grok, Droid, Devin, Antigravity, Kilo, Letta, Hermes, Pi, Qoder, Maki, Muse | its screen | yes, turns read from the screen | no |
