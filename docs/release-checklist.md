@@ -54,5 +54,6 @@ build after an "update", a crash and a normal quit.
 `script\release-solo.ps1` only checks that Solo CI passed on the commit before
 the version commit. Pushing the version commit starts Solo CI on it too:
 publish the draft only once that run passed as well (both of its jobs), and
-if it failed, find out why before publishing. The script prints the link to
-the runs when it's done.
+if it failed, find out why before publishing. If it was cancelled because
+another push to the same branch followed, run it again with
+`gh run rerun <id>`. The script prints the link to the runs when it's done.

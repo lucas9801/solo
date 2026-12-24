@@ -137,8 +137,11 @@ jobs:
       - name: Cache cargo registry and dependencies
         uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
         with:
-          shared-key: solo-ci-windows-more
-          save-if: ${{ github.ref == 'refs/heads/main' }}
+          # Reads the first job's cache and doesn't save one of its own: a
+          # second full target cache wouldn't fit next to it in the 10 GB a
+          # repository gets, and the two would keep pushing each other out.
+          shared-key: solo-ci-windows
+          save-if: false
 
       - name: Build the tests
         run: cargo test --locked --no-run -p language_tools -p util -p path -p db -p sqlez -p settings_json -p sum_tree -p fs -p git -p git_ui -p worktree -p project -p editor -p cli -p theme_settings -p gpui_windows
