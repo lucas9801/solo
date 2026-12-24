@@ -1143,3 +1143,99 @@ fn test_when_the_mirror_goes_quiet_too_the_notice_says_it_broke_off(cx: &mut Tes
         .with_extension("gguf.part");
     assert!(!partial.exists());
 }
+
+/// huggingface.co takes the request and never answers it; hf-mirror.com
+/// serves the model when `mirror_answers`, and does the same otherwise.
+/// Returns the hosts asked, in order.
+fn serve_no_answer(mirror_answers: bool, cx: &mut TestAppContext) -> Arc<Mutex<Vec<String>>> {
+    let hosts: Arc<Mutex<Vec<String>>> = Arc::default();
+    cx.update(|cx| {
+        cx.set_http_client(FakeHttpClient::create({
+            let hosts = hosts.clone();
+            move |request| {
+                let host = request.uri().host().unwrap_or_default().to_string();
+                hosts.lock().push(host.clone());
+                async move {
+                    if host == "huggingface.co" || !mirror_answers {
+                        return futures::future::pending().await;
+                    }
+                    Ok(http_client::Response::builder()
+                        .status(200)
+                        .body(AsyncBody::from(MODEL_BYTES.to_vec()))?)
+                }
+            }
+        }))
+    });
+    hosts
+}
+
+#[gpui::test]
+fn test_a_source_that_never_answers_moves_to_the_mirror(cx: &mut TestAppContext) {
+    let fixture = fixture(
+        Options {
+            model_present: false,
+            rules: Decision::Allow,
+            ..Options::default()
+        },
+        cx,
+    );
+    let hosts = serve_no_answer(true, cx);
+    fixture.press(Instant::now(), cx);
+    assert_eq!(
+        fixture.phase(cx),
+        Phase::Downloading {
+            received: 0,
+            total: MODEL_BYTES.len() as u64
+        }
+    );
+
+    cx.executor()
+        .advance_clock(STALL_TIMEOUT - Duration::from_secs(1));
+    cx.run_until_parked();
+    assert_eq!(*hosts.lock(), vec!["huggingface.co"], "not yet");
+    assert!(matches!(fixture.phase(cx), Phase::Downloading { .. }));
+
+    cx.executor().advance_clock(Duration::from_secs(2));
+    cx.run_until_parked();
+    assert_eq!(*hosts.lock(), vec!["huggingface.co", "hf-mirror.com"]);
+    assert!(fixture.model.is_downloaded(&fixture.directory));
+    assert!(matches!(fixture.phase(cx), Phase::Listening { .. }));
+}
+
+#[gpui::test]
+fn test_when_neither_source_answers_the_notice_says_it_broke_off(cx: &mut TestAppContext) {
+    let fixture = fixture(
+        Options {
+            model_present: false,
+            rules: Decision::Allow,
+            ..Options::default()
+        },
+        cx,
+    );
+    let hosts = serve_no_answer(false, cx);
+    fixture.press(Instant::now(), cx);
+    cx.executor()
+        .advance_clock(STALL_TIMEOUT + Duration::from_secs(1));
+    cx.run_until_parked();
+    assert_eq!(*hosts.lock(), vec!["huggingface.co", "hf-mirror.com"]);
+    cx.executor()
+        .advance_clock(STALL_TIMEOUT - Duration::from_secs(1));
+    cx.run_until_parked();
+    assert!(
+        matches!(fixture.phase(cx), Phase::Downloading { .. }),
+        "the mirror has its own 30 s"
+    );
+    cx.executor().advance_clock(Duration::from_secs(2));
+    cx.run_until_parked();
+
+    let Phase::Notice(Notice::Failed(message)) = fixture.phase(cx) else {
+        panic!("expected the failure notice, got {:?}", fixture.phase(cx));
+    };
+    let expected = if util::i18n::is_chinese() {
+        "识别模型下载失败：从 huggingface.co 下载中断，从 hf-mirror.com 下载中断。检查网络或代理后再试一次。"
+    } else {
+        "Couldn't download the recognition model: the download from huggingface.co broke off, the download from hf-mirror.com broke off. Check the network or proxy and try again."
+    };
+    assert_eq!(message, expected);
+    assert!(!fixture.model.is_downloaded(&fixture.directory));
+}

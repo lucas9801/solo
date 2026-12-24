@@ -19,9 +19,10 @@ use std::{
 };
 
 use anyhow::Result;
-use futures::{StreamExt as _, channel::mpsc};
+use futures::{StreamExt as _, channel::mpsc, future::BoxFuture};
 use gpui::{
-    App, AppContext as _, Context, Entity, EntityId, Global, KeyUpEvent, Task, Window, actions,
+    App, AppContext as _, BackgroundExecutor, Context, Entity, EntityId, Global, KeyUpEvent, Task,
+    Window, actions,
 };
 use http_client::HttpClient;
 use parking_lot::Mutex;
@@ -33,9 +34,9 @@ pub use engine::transcribe_loader;
 pub use engine::{LoadRecognizer, Recognizer, missing_loader};
 pub use hotkey::{Effect, Event, HOLD_THRESHOLD, Hotkey};
 pub use models::{
-    DownloadError, DownloadFailure, MODEL_SOURCES, MODELS, ModelInfo, SENSE_VOICE_SMALL,
-    STALL_TIMEOUT, WHISPER_LARGE_V3_TURBO, WHISPER_TINY, delete_model, download_model, megabytes,
-    model_by_id, models_directory,
+    DownloadClock, DownloadError, DownloadFailure, MODEL_SOURCES, MODELS, ModelInfo,
+    SENSE_VOICE_SMALL, STALL_TIMEOUT, WHISPER_LARGE_V3_TURBO, WHISPER_TINY, delete_model,
+    download_model, megabytes, model_by_id, models_directory,
 };
 pub use recorder::{
     Downsampler, InputDevice, MAX_RECORDING, RecordError, Recorder, SAMPLE_RATE,
@@ -212,6 +213,20 @@ pub fn download_rules() -> DownloadRules {
 
 /// The HTTP client a model download uses, made when the download starts.
 pub type DownloadClient = Arc<dyn Fn(&mut App) -> Arc<dyn HttpClient>>;
+
+/// The clock a model download measures silence with: the executor's, so
+/// that the tests can move time on.
+struct ExecutorClock(BackgroundExecutor);
+
+impl DownloadClock for ExecutorClock {
+    fn now(&self) -> Instant {
+        self.0.now()
+    }
+
+    fn sleep(&self, duration: Duration) -> BoxFuture<'static, ()> {
+        Box::pin(self.0.timer(duration))
+    }
+}
 
 /// Solo's HTTP client when it has a proxy (from the `proxy` setting or the
 /// environment). Without one, a client made for this download: the HTTP
@@ -644,7 +659,7 @@ impl VoiceInput {
         let client = (self.download_client.clone())(cx);
         let directory = self.models_directory.clone();
         let (progress_sender, mut progress) = mpsc::unbounded::<u64>();
-        let executor = cx.background_executor().clone();
+        let clock = ExecutorClock(cx.background_executor().clone());
         // Tries huggingface.co, then hf-mirror.com when it can't be reached
         // or the download breaks off or goes quiet.
         let download = cx.background_spawn(async move {
@@ -652,7 +667,7 @@ impl VoiceInput {
                 client,
                 model,
                 &directory,
-                move || executor.timer(STALL_TIMEOUT),
+                &clock,
                 move |received| {
                     progress_sender.unbounded_send(received).ok();
                 },

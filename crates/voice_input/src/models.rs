@@ -4,14 +4,20 @@
 use std::{
     io::Write as _,
     path::{Path, PathBuf},
-    sync::Arc,
-    task::Poll,
-    time::Duration,
+    sync::{
+        Arc,
+        atomic::{AtomicBool, Ordering},
+    },
+    time::{Duration, Instant},
 };
 
 use anyhow::{Context as _, Result};
-use futures::{AsyncReadExt as _, future::Either};
+use futures::{
+    AsyncReadExt as _,
+    future::{BoxFuture, Either},
+};
 use http_client::{AsyncBody, HttpClient, http::header::CONTENT_LENGTH};
+use parking_lot::Mutex;
 use sha2::{Digest as _, Sha256};
 use util::{ResultExt as _, i18n::tr};
 
@@ -70,11 +76,20 @@ pub const MODELS: [&ModelInfo; 3] = [&SENSE_VOICE_SMALL, &WHISPER_LARGE_V3_TURBO
 /// checked whichever one they come from.
 pub const MODEL_SOURCES: [&str; 2] = ["huggingface.co", "hf-mirror.com"];
 
-/// How long a download may go without receiving anything before it counts
-/// as broken off (and the next source is tried). Only a silence this long
-/// counts: a slow download that keeps receiving goes on however long it
-/// takes.
+/// How long a download may go without receiving anything (the answer to
+/// the request, or more of the file) before it counts as broken off and the
+/// next source is tried. Only a silence this long counts: a slow download
+/// that keeps receiving goes on however long it takes.
 pub const STALL_TIMEOUT: Duration = Duration::from_secs(30);
+
+/// The clock a download measures silence with. Solo passes its executor's,
+/// so that the tests can move time on.
+pub trait DownloadClock: Send + Sync {
+    /// What time it is.
+    fn now(&self) -> Instant;
+    /// A future that finishes after `duration`.
+    fn sleep(&self, duration: Duration) -> BoxFuture<'static, ()>;
+}
 
 impl ModelInfo {
     /// The address of the file at `source`, one of [`MODEL_SOURCES`].
@@ -336,16 +351,16 @@ impl DownloadFailure {
 /// off. `progress` gets the bytes received so far, and 0 when the download
 /// starts over from the next source.
 ///
-/// `stalled` makes a future that finishes after [`STALL_TIMEOUT`] (a timer of
-/// the caller's executor): while waiting for more of the file, a download
-/// that hears nothing before it finishes counts as broken off.
+/// A source that sends nothing for [`STALL_TIMEOUT`], as measured by
+/// `clock`, counts as broken off: whether it never answers the request or
+/// stops in the middle of the file.
 ///
 /// Dropping the future cancels the download without trying another source.
-pub async fn download_model<Stalled: Future<Output = ()>>(
+pub async fn download_model(
     client: Arc<dyn HttpClient>,
     model: &ModelInfo,
     directory: &Path,
-    stalled: impl Fn() -> Stalled,
+    clock: &dyn DownloadClock,
     mut progress: impl FnMut(u64),
 ) -> Result<PathBuf, DownloadFailure> {
     let mut attempts = Vec::new();
@@ -354,16 +369,8 @@ pub async fn download_model<Stalled: Future<Output = ()>>(
             progress(0);
         }
         let url = model.url(source);
-        match download_from(
-            client.clone(),
-            model,
-            directory,
-            &url,
-            &stalled,
-            &mut progress,
-        )
-        .await
-        {
+        let attempt = download_from(client.clone(), model, directory, &url, clock, &mut progress);
+        match attempt.await {
             Ok(path) => {
                 if index > 0 {
                     log::info!("downloaded the voice model {} from {source}", model.id);
@@ -389,15 +396,73 @@ pub async fn download_model<Stalled: Future<Output = ()>>(
     Err(DownloadFailure { attempts })
 }
 
-/// Downloads `model` from `url` into `directory`. The bytes go to a `.part`
-/// file that is hashed on the way and only renamed to the final name when its
-/// size and SHA-256 match.
-async fn download_from<Stalled: Future<Output = ()>>(
+/// Downloads `model` from `url`, giving up when nothing comes for
+/// [`STALL_TIMEOUT`]: one timer watches the whole download, from the request
+/// to the last byte.
+async fn download_from(
     client: Arc<dyn HttpClient>,
     model: &ModelInfo,
     directory: &Path,
     url: &str,
-    stalled: &impl Fn() -> Stalled,
+    clock: &dyn DownloadClock,
+    progress: &mut impl FnMut(u64),
+) -> Result<PathBuf, DownloadError> {
+    let heard = Heard {
+        last: Mutex::new(clock.now()),
+        answered: AtomicBool::new(false),
+    };
+    let work = fetch(client, model, directory, url, clock, &heard, progress);
+    let work = std::pin::pin!(work);
+    let watchdog = std::pin::pin!(watch_for_silence(clock, &heard));
+    match futures::future::select(work, watchdog).await {
+        Either::Left((result, _)) => result,
+        Either::Right(((), _)) => {
+            let what = if heard.answered.load(Ordering::Relaxed) {
+                "nothing came"
+            } else {
+                "no answer came"
+            };
+            Err(DownloadError::Interrupted(anyhow::anyhow!(
+                "{what} for {} s",
+                STALL_TIMEOUT.as_secs()
+            )))
+        }
+    }
+}
+
+/// What a download has heard from its source so far.
+struct Heard {
+    /// When the answer or the last bytes came (or the request went out).
+    last: Mutex<Instant>,
+    /// Whether the source answered the request.
+    answered: AtomicBool,
+}
+
+/// Finishes once nothing has been heard for [`STALL_TIMEOUT`]: it sleeps
+/// until that much time could have passed since the last bytes, then looks
+/// again, so there is one timer at a time however fast the bytes come.
+async fn watch_for_silence(clock: &dyn DownloadClock, heard: &Heard) {
+    loop {
+        let last = *heard.last.lock();
+        let quiet = clock.now().saturating_duration_since(last);
+        if quiet >= STALL_TIMEOUT {
+            return;
+        }
+        clock.sleep(STALL_TIMEOUT - quiet).await;
+    }
+}
+
+/// Asks for the file at `url` and writes it into `directory`. The bytes go
+/// to a `.part` file that is hashed on the way and only renamed to the final
+/// name when its size and SHA-256 match. The answer and each part of the
+/// file are noted in `heard`.
+async fn fetch(
+    client: Arc<dyn HttpClient>,
+    model: &ModelInfo,
+    directory: &Path,
+    url: &str,
+    clock: &dyn DownloadClock,
+    heard: &Heard,
     progress: &mut impl FnMut(u64),
 ) -> Result<PathBuf, DownloadError> {
     let target = model.path(directory);
@@ -412,6 +477,8 @@ async fn download_from<Stalled: Future<Output = ()>>(
         .get(url, AsyncBody::empty(), true)
         .await
         .map_err(DownloadError::Unreachable)?;
+    heard.answered.store(true, Ordering::Relaxed);
+    *heard.last.lock() = clock.now();
     let status = response.status();
     if status.is_server_error() {
         return Err(DownloadError::ServerError(status.as_u16()));
@@ -431,10 +498,15 @@ async fn download_from<Stalled: Future<Output = ()>>(
     let mut received = 0u64;
     let mut buffer = vec![0u8; 256 * 1024];
     loop {
-        let count = read_or_stall(response.body_mut(), &mut buffer, stalled).await?;
+        let count = response
+            .body_mut()
+            .read(&mut buffer)
+            .await
+            .map_err(|error| DownloadError::Interrupted(error.into()))?;
         if count == 0 {
             break;
         }
+        *heard.last.lock() = clock.now();
         let Some(chunk) = buffer.get(..count) else {
             break;
         };
@@ -465,32 +537,6 @@ async fn download_from<Stalled: Future<Output = ()>>(
     std::fs::rename(&partial, &target).map_err(DownloadError::Disk)?;
     guard.0 = None;
     Ok(target)
-}
-
-/// Reads the next bytes of `body`. Waiting longer than `stalled` takes for
-/// any counts as the download breaking off.
-async fn read_or_stall<Stalled: Future<Output = ()>>(
-    body: &mut AsyncBody,
-    buffer: &mut [u8],
-    stalled: &impl Fn() -> Stalled,
-) -> Result<usize, DownloadError> {
-    let mut read = body.read(buffer);
-    let result = match futures::poll!(&mut read) {
-        Poll::Ready(result) => result,
-        Poll::Pending => {
-            let timer = std::pin::pin!(stalled());
-            match futures::future::select(read, timer).await {
-                Either::Left((result, _)) => result,
-                Either::Right(((), _)) => {
-                    return Err(DownloadError::Interrupted(anyhow::anyhow!(
-                        "nothing came for {} s",
-                        STALL_TIMEOUT.as_secs()
-                    )));
-                }
-            }
-        }
-    };
-    result.map_err(|error| DownloadError::Interrupted(error.into()))
 }
 
 #[cfg(test)]
@@ -530,6 +576,10 @@ mod tests {
         /// The first bytes of the file, then the connection closes cleanly;
         /// with the Content-Length of what was sent when `announced`.
         ClosesAfter(&'static [u8], usize, bool),
+        /// Takes the request and never answers it.
+        NoAnswer,
+        /// The whole file, a byte at a time, waiting before each.
+        Trickles(&'static [u8]),
     }
 
     /// A client whose answers depend on the host asked, and that writes
@@ -575,11 +625,62 @@ mod tests {
                         Serves::Stalls => builder
                             .status(200)
                             .body(AsyncBody::from_reader(Stalls(false)))?,
+                        Serves::NoAnswer => return futures::future::pending().await,
+                        Serves::Trickles(bytes) => builder
+                            .status(200)
+                            .body(AsyncBody::from_reader(Trickle::new(bytes)))?,
                     })
                 }
             }
         });
         (client, hosts)
+    }
+
+    /// A clock whose timers never finish: for sources that answer at once
+    /// or not at all.
+    struct Stopped;
+
+    impl DownloadClock for Stopped {
+        fn now(&self) -> Instant {
+            Instant::now()
+        }
+
+        fn sleep(&self, _: Duration) -> BoxFuture<'static, ()> {
+            Box::pin(futures::future::pending())
+        }
+    }
+
+    /// A clock whose timers finish at once, moving its time on by as much.
+    /// A download that sleeps a hundred times without giving up would never
+    /// give up: that fails the test instead of hanging it.
+    struct Hurried(Mutex<(Instant, usize)>);
+
+    impl DownloadClock for Hurried {
+        fn now(&self) -> Instant {
+            self.0.lock().0
+        }
+
+        fn sleep(&self, duration: Duration) -> BoxFuture<'static, ()> {
+            let mut state = self.0.lock();
+            state.0 += duration;
+            state.1 += 1;
+            assert!(state.1 < 100, "the download never gave up");
+            Box::pin(futures::future::ready(()))
+        }
+    }
+
+    /// A clock whose timers never finish, counting how many were made.
+    struct Counting(Mutex<usize>);
+
+    impl DownloadClock for Counting {
+        fn now(&self) -> Instant {
+            Instant::now()
+        }
+
+        fn sleep(&self, _: Duration) -> BoxFuture<'static, ()> {
+            *self.0.lock() += 1;
+            Box::pin(futures::future::pending())
+        }
     }
 
     fn download(
@@ -588,12 +689,11 @@ mod tests {
         directory: &Path,
     ) -> (Result<PathBuf, DownloadFailure>, Vec<u64>) {
         let mut progress = Vec::new();
-        // These sources never go quiet: they answer at once or not at all.
         let result = futures::executor::block_on(download_model(
             client,
             model,
             directory,
-            futures::future::pending::<()>,
+            &Stopped,
             |received| progress.push(received),
         ));
         (result, progress)
@@ -619,6 +719,42 @@ mod tests {
             let rest = self.0.split_off(count);
             self.0 = rest;
             std::task::Poll::Ready(Ok(count))
+        }
+    }
+
+    /// Sends its bytes one at a time, each after a wait (it wakes itself at
+    /// once, as bytes coming in from the network would).
+    struct Trickle {
+        bytes: Vec<u8>,
+        waited: bool,
+    }
+
+    impl Trickle {
+        fn new(bytes: &[u8]) -> Self {
+            Self {
+                bytes: bytes.to_vec(),
+                waited: false,
+            }
+        }
+    }
+
+    impl futures::AsyncRead for Trickle {
+        fn poll_read(
+            mut self: std::pin::Pin<&mut Self>,
+            cx: &mut std::task::Context<'_>,
+            buffer: &mut [u8],
+        ) -> std::task::Poll<std::io::Result<usize>> {
+            if self.bytes.is_empty() {
+                return std::task::Poll::Ready(Ok(0));
+            }
+            if !self.waited {
+                self.waited = true;
+                cx.waker().wake_by_ref();
+                return std::task::Poll::Pending;
+            }
+            self.waited = false;
+            buffer[0] = self.bytes.remove(0);
+            std::task::Poll::Ready(Ok(1))
         }
     }
 
@@ -896,13 +1032,7 @@ mod tests {
         let directory = tempfile_directory("download-cancel");
         let model = test_model(b"the whole model, which never arrives");
         let (client, hosts) = sources(Serves::Stalls, Serves::File(BYTES));
-        let download = download_model(
-            client,
-            model,
-            &directory,
-            futures::future::pending::<()>,
-            |_| {},
-        );
+        let download = download_model(client, model, &directory, &Stopped, |_| {});
         // Polled until it waits for more bytes, then dropped, as cancelling does.
         assert!(download.now_or_never().is_none());
         assert!(!model.path(&directory).with_extension("gguf.part").exists());
@@ -961,6 +1091,43 @@ mod tests {
             [(_, DownloadError::Mismatch { received: 10 })]
         ));
         assert!(!model.path(&directory).with_extension("gguf.part").exists());
+    }
+
+    #[test]
+    fn test_when_neither_source_answers_the_message_says_it_broke_off() {
+        let directory = tempfile_directory("download-no-answer");
+        let model = test_model(BYTES);
+        let (client, hosts) = sources(Serves::NoAnswer, Serves::NoAnswer);
+        let clock = Hurried(Mutex::new((Instant::now(), 0)));
+        let download = download_model(client, model, &directory, &clock, |_| {});
+        let failure = futures::executor::block_on(download).expect_err("neither answered");
+        assert_eq!(*hosts.lock(), vec!["huggingface.co", "hf-mirror.com"]);
+        assert_eq!(
+            failure.to_string(),
+            "huggingface.co: the download broke off: no answer came for 30 s; \
+             hf-mirror.com: the download broke off: no answer came for 30 s"
+        );
+        assert_eq!(
+            failure.message_in(true),
+            "识别模型下载失败：从 huggingface.co 下载中断，从 hf-mirror.com 下载中断。检查网络或代理后再试一次。"
+        );
+        assert_eq!(
+            failure.message_in(false),
+            "Couldn't download the recognition model: the download from huggingface.co broke off, the download from hf-mirror.com broke off. Check the network or proxy and try again."
+        );
+        assert!(!model.path(&directory).with_extension("gguf.part").exists());
+    }
+
+    #[test]
+    fn test_a_download_keeps_one_timer_however_often_it_waits() {
+        let directory = tempfile_directory("download-one-timer");
+        let model = test_model(BYTES);
+        let (client, _) = sources(Serves::Trickles(BYTES), Serves::Nothing);
+        let clock = Counting(Mutex::new(0));
+        let download = download_model(client, model, &directory, &clock, |_| {});
+        let path = futures::executor::block_on(download).expect("downloaded");
+        assert_eq!(std::fs::read(&path).expect("read"), BYTES);
+        assert_eq!(*clock.0.lock(), 1, "one timer for the whole download");
     }
 
     fn tempfile_directory(name: &str) -> PathBuf {

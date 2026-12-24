@@ -723,8 +723,9 @@ where you were typing. It never presses Enter for you.
   Japanese, Korean, Cantonese; the default), Whisper large-v3-turbo (886 MB)
   or Whisper tiny (46 MB), from `huggingface.co`, or from the mirror
   `hf-mirror.com` when `huggingface.co` can't be reached, answers with a
-  server error, or the download breaks off or receives nothing for 30
-  seconds (cancelling doesn't switch),
+  server error, or the download breaks off or hears nothing for 30 seconds
+  (no answer to the request, or no more of the file; cancelling doesn't
+  switch),
   checked against a pinned SHA-256 either way. Without a proxy in the
   settings or the environment, each download uses the Windows system proxy
   set by hand as it is at that moment (a PAC script isn't read). It is
@@ -1040,7 +1041,7 @@ collaboration and Zed's own auto-update are off or hidden.
   releases, the npm registry, `proxy.golang.org`, PyPI), `nodejs.org` if no
   suitable Node.js is installed, Prettier on a file's first format, debug
   adapters on the first debug session, GitHub Copilot's server;
-- the recognition model of voice input, after asking: `huggingface.co` and its download servers, and `hf-mirror.com` when `huggingface.co` can't be reached (no sound or text is sent);
+- the recognition model of voice input, after asking: `huggingface.co` and its download servers, and `hf-mirror.com` when `huggingface.co` can't be reached, answers with a server error (5xx), or the download breaks off or hears nothing for 30 seconds (no sound or text is sent);
 - AI providers you set up yourself (Anthropic, OpenAI, Ollama, ...);
 - avatars in git blame and commit details: `avatars.githubusercontent.com` and
   the GitHub API;
