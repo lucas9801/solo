@@ -4,7 +4,9 @@
 #
 # On every push and pull request to main and release/<x.y> branches it
 # checks that the `solo` binary builds and runs the tests of the crates Solo
-# changes most. It never uploads or publishes anything.
+# changes most, and, in a second job on a runner (and disk) of its own at the
+# same time, the tests of more crates that releases change. It never uploads
+# or publishes anything.
 
 name: Solo CI
 
@@ -97,6 +99,69 @@ jobs:
 
       - name: Run the tests
         run: cargo test --locked --no-fail-fast -p multi_buffer -p terminal -p terminal_view -p auto_update -p solo_agent_hook -p solo_terminal_host -p solo_update_helper -p agent_sessions -p agent_detection -p client -p context_server -p title_bar -p onboarding -p markdown_preview -p workspace -p agent_ui -p solo -p debugger_ui -p voice_input -p voice_input_ui -p settings_ui
+
+      - name: Show free disk space
+        if: always()
+        run: Get-PSDrive -PSProvider FileSystem | Format-Table Name, @{n='FreeGB';e={[math]::Round($_.Free/1GB,1)}}, @{n='UsedGB';e={[math]::Round($_.Used/1GB,1)}}
+
+  # The crates releases change besides the ones above (agent, gpui_apple and
+  # gpui_wgpu aren't here: the first has hardly any of Solo's changes, the
+  # others aren't used on Windows). Only these tests are skipped (their
+  # crates' other tests run), as they fail on Windows already in 2.5.9:
+  # - project: three tests of a server asking to authenticate end the whole
+  #   test program (0xc0000409), and test_http_server_restart_clears_stale_auth_challenge
+  #   fails;
+  # - git_ui: nine tests of diff views never finish.
+  test-more-crates:
+    name: Test more of Solo's crates (Windows)
+    runs-on: windows-latest
+    timeout-minutes: 240
+    defaults:
+      run:
+        shell: pwsh
+    steps:
+      - name: Check out
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Show free disk space
+        run: Get-PSDrive -PSProvider FileSystem | Format-Table Name, @{n='FreeGB';e={[math]::Round($_.Free/1GB,1)}}, @{n='UsedGB';e={[math]::Round($_.Used/1GB,1)}}
+
+      - name: Install the Rust toolchain from rust-toolchain.toml
+        run: |
+          rustup toolchain install
+          rustc --version
+          cargo --version
+
+      - name: Cache cargo registry and dependencies
+        uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+        with:
+          # Reads the first job's cache and doesn't save one of its own: a
+          # second full target cache wouldn't fit next to it in the 10 GB a
+          # repository gets, and the two would keep pushing each other out.
+          shared-key: solo-ci-windows
+          save-if: false
+
+      - name: Build the tests
+        run: cargo test --locked --no-run -p language_tools -p util -p path -p db -p sqlez -p settings_json -p sum_tree -p fs -p git -p git_ui -p worktree -p project -p editor -p cli -p theme_settings -p gpui_windows
+
+      - name: Run the tests
+        run: >-
+          cargo test --locked --no-fail-fast -p language_tools -p util -p path -p db -p sqlez -p settings_json -p sum_tree -p fs -p git -p git_ui -p worktree -p project -p editor -p cli -p theme_settings -p gpui_windows --
+          --skip test_http_server_authenticates_on_initialize_401
+          --skip test_http_server_authenticates_on_notification_401
+          --skip test_http_server_authenticates_on_post_init_401
+          --skip test_http_server_restart_clears_stale_auth_challenge
+          --skip multi_diff_view::tests::test_unified_diff_view
+          --skip project_diff::tests::test_deploy_at_respects_active_repository_selection
+          --skip project_diff::tests::test_excerpts_are_ordered_by_path
+          --skip project_diff::tests::test_go_to_prev_hunk_multibuffer
+          --skip text_diff_view::tests::test_diffing_clipboard_against_empty_selection_uses_full_buffer_selection
+          --skip text_diff_view::tests::test_diffing_clipboard_against_multiline_selection_expands_to_full_lines
+          --skip text_diff_view::tests::test_diffing_clipboard_from_multibuffer_with_empty_selection
+          --skip text_diff_view::tests::test_diffing_clipboard_from_multibuffer_with_selection
+          --skip text_diff_view::tests::test_diffing_clipboard_with_leading_whitespace_against_line
 
       - name: Show free disk space
         if: always()

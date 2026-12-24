@@ -83,7 +83,9 @@ version, built from the tagged commit), makes the Store package and the
 installer, builds the Linux remote servers, and creates a draft GitHub
 release with the installer, the remote servers and the notes in
 `docs/release-notes/<version>.md`. Running copies of Solo only update to
-published releases.
+published releases. Before publishing the draft, check that Solo CI passed
+on the version commit itself: `script\release-solo.ps1` only checks the
+commit before it (`docs/release-checklist.md`).
 
 A release's assets are:
 

@@ -48,3 +48,12 @@ build after an "update", a crash and a normal quit.
 9. **Built-in browser**: open a page, go back, open a link in a new tab.
 10. **Turn review**: an agent's turn changes a file; the tab shows "N files
     changed"; the review lists it; undoing the turn restores the file.
+
+## After tagging, before publishing the draft
+
+`script\release-solo.ps1` only checks that Solo CI passed on the commit before
+the version commit. Pushing the version commit starts Solo CI on it too:
+publish the draft only once that run passed as well (both of its jobs), and
+if it failed, find out why before publishing. If it was cancelled because
+another push to the same branch followed, run it again with
+`gh run rerun <id>`. The script prints the link to the runs when it's done.

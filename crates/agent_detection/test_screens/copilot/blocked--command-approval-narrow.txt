@@ -1,0 +1,16 @@
+---
+● Run cargo test -p lexer
+
+ ╭──────────────────────────────────╮
+ │ Run command                      │
+ │                                  │
+ │  cargo test -p lexer             │
+ │                                  │
+ │ Do you want to run this command? │
+ │                                  │
+ │ ❯ 1. Yes                         │
+ │   2. No (Esc)                    │
+ │                                  │
+ │ ↑↓ to navigate · Enter to select │
+ │ Esc to cancel                    │
+ ╰──────────────────────────────────╯

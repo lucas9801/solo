@@ -7,7 +7,10 @@
 # unsigned), and creates a draft GitHub release with the installer (also as
 # Solo-Setup.exe, the same file under a fixed name for README's
 # releases/latest/download/ links), the remote servers and the notes. Check
-# the draft, then publish it (on GitHub, or `gh release edit v<version> --draft=false`); running
+# that Solo CI passed on the version commit itself (the check before
+# releasing, unless -SkipCiCheck, is of the commit before it), check the
+# draft, then publish it
+# (on GitHub, or `gh release edit v<version> --draft=false`); running
 # copies of Solo update only from published releases. Publishing it also
 # submits the Microsoft Store package (Solo Code) to Partner Center
 # (.github/workflows/solo-store.yml) when the repository variable
@@ -223,4 +226,9 @@ if ($Bump -ne "patch") {
 }
 Write-Host "Pushed $tag. The Solo package workflow builds it and creates a draft release:"
 Write-Host "  https://github.com/$repo/actions/workflows/solo-package.yml"
+# The check above (unless -SkipCiCheck) was of the commit before; the push
+# starts Solo CI on the version commit too, and nothing else waits for it.
+$versionCommit = git rev-parse --short "$tag^{commit}"
+Write-Host "Before publishing the draft, check that Solo CI passed on the version commit $versionCommit itself:"
+Write-Host "  $ciRuns"
 Write-Host "Check the draft at https://github.com/$repo/releases, then publish it."
