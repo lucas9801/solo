@@ -6541,6 +6541,7 @@ async fn test_single_file_worktree_deleted(cx: &mut TestAppContext) {
     tree.read_with(cx, |tree, _| {
         assert!(tree.is_single_file(), "Should be a single-file worktree");
         assert_eq!(tree.abs_path().as_ref(), Path::new("/root/test.txt"));
+        assert!(tree.as_local().unwrap().has_root_file_handle());
     });
 
     // Delete the file
@@ -6572,9 +6573,55 @@ async fn test_single_file_worktree_deleted(cx: &mut TestAppContext) {
         deleted_event_received.get(),
         "Should receive Deleted event when single-file worktree root is deleted"
     );
-    // SOLO: the root entry goes too, so the file's buffer is marked deleted.
+    // SOLO: the root entry goes too, so the file's buffer is marked deleted,
+    // and so does the handle on the deleted file.
     tree.read_with(cx, |tree, _| {
         assert_eq!(tree.abs_path().as_ref(), Path::new("/root/test.txt"));
+        assert!(tree.root_entry().is_none());
+        assert!(!tree.as_local().unwrap().has_root_file_handle());
+    });
+}
+
+// SOLO: a tab with unsaved changes whose file is gone is restored on a
+// worktree made for the missing file, and loading its buffer refreshes that
+// worktree. The missing root is expected there: the build script runs this
+// test with RUST_LOG=info and checks that it is logged as info, not error.
+#[gpui::test]
+async fn test_single_file_worktree_refresh_when_root_is_gone(cx: &mut TestAppContext) {
+    init_test(cx);
+    let fs = FakeFs::new(cx.background_executor.clone());
+    fs.insert_tree("/root", json!({ "other.txt": "content" }))
+        .await;
+
+    let tree = Worktree::local(
+        Path::new("/root/gone.txt"),
+        true,
+        fs.clone(),
+        Default::default(),
+        true,
+        WorktreeId::from_proto(0),
+        &mut cx.to_async(),
+    )
+    .await
+    .unwrap();
+    cx.read(|cx| tree.read(cx).as_local().unwrap().scan_complete())
+        .await;
+    tree.read_with(cx, |tree, _| {
+        assert!(tree.is_single_file());
+        assert!(tree.root_entry().is_none());
+        assert!(!tree.as_local().unwrap().has_root_file_handle());
+    });
+
+    let mut refreshed = tree.read_with(cx, |tree, _| {
+        tree.as_local()
+            .unwrap()
+            .manually_refresh_entries_for_paths(vec![RelPath::empty_arc()])
+    });
+    refreshed.recv().await;
+    cx.background_executor.run_until_parked();
+
+    tree.read_with(cx, |tree, _| {
+        assert_eq!(tree.abs_path().as_ref(), Path::new("/root/gone.txt"));
         assert!(tree.root_entry().is_none());
     });
 }

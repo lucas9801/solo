@@ -2129,6 +2129,12 @@ impl LocalWorktree {
         rx
     }
 
+    /// SOLO: whether the worktree still holds an open handle on its root.
+    #[cfg(feature = "test-support")]
+    pub fn has_root_file_handle(&self) -> bool {
+        self.snapshot.root_file_handle.is_some()
+    }
+
     #[cfg(feature = "test-support")]
     pub fn manually_refresh_entries_for_paths(
         &self,
@@ -4701,6 +4707,14 @@ impl BackgroundScanner {
         let root_canonical_path = self.fs.canonicalize(root_path.as_path()).await;
         let root_canonical_path = match &root_canonical_path {
             Ok(path) => SanitizedPath::new(path),
+            // SOLO: an opened file that is gone (a tab with unsaved changes
+            // restored after its file was deleted) is expected, not an error.
+            Err(err) if self.is_single_file => {
+                log::info!(
+                    "single-file worktree root {root_path:?} is gone, not rescanning: {err:#}"
+                );
+                return true;
+            }
             Err(err) => {
                 log::error!("failed to canonicalize root path {root_path:?}: {err:#}");
                 return true;
@@ -4867,19 +4881,23 @@ impl BackgroundScanner {
                 );
                 // SOLO: drop the root entry, so the file's buffer is marked
                 // deleted (keeping its name and contents) like a file deleted
-                // from a folder.
-                let root_entry_removed = {
+                // from a folder. The handle goes too: it can only lead to the
+                // deleted file, and while it is open a deleted file's name stays
+                // taken on FAT, exFAT and network shares (saving the tab again
+                // would be refused).
+                let snapshot_changed = {
                     let mut state = self.state.lock().await;
+                    let handle_released = state.snapshot.root_file_handle.take().is_some();
                     if state.snapshot.root_entry().is_some() {
                         state.snapshot.scan_id += 1;
                         state.remove_path_from_snapshot(RelPath::empty(), true);
                         state.snapshot.completed_scan_id = state.snapshot.scan_id;
                         true
                     } else {
-                        false
+                        handle_released
                     }
                 };
-                if root_entry_removed {
+                if snapshot_changed {
                     self.send_status_update(
                         false,
                         SmallVec::new(),
