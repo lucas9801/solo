@@ -1214,8 +1214,9 @@ fn test_when_neither_source_answers_the_notice_says_it_broke_off(cx: &mut TestAp
     );
     let hosts = serve_no_answer(false, cx);
     fixture.press(Instant::now(), cx);
-    cx.executor()
-        .advance_clock(STALL_TIMEOUT + Duration::from_secs(1));
+    // The clock stops at each timer on the way: huggingface.co is given up
+    // at exactly 30 s, and the mirror's own 30 s count from there.
+    cx.executor().advance_clock(STALL_TIMEOUT);
     cx.run_until_parked();
     assert_eq!(*hosts.lock(), vec!["huggingface.co", "hf-mirror.com"]);
     cx.executor()
