@@ -1361,51 +1361,48 @@ impl SerializableItem for Editor {
                 contents: Some(contents),
                 language,
                 ..
-            } => window.spawn(cx, {
-                let project = project.clone();
-                async move |cx| {
-                    let content_language_detection_enabled = language.is_none();
-                    let language_registry =
-                        project.read_with(cx, |project, _| project.languages().clone());
+            } => window.spawn(cx, async move |cx| {
+                let content_language_detection_enabled = language.is_none();
+                let language_registry =
+                    project.read_with(cx, |project, _| project.languages().clone());
 
-                    let language = if let Some(language_name) = language {
-                        // We don't fail here, because we'd rather not set the language if the name changed
-                        // than fail to restore the buffer.
-                        language_registry
-                            .language_for_name(&language_name)
-                            .await
-                            .ok()
-                    } else {
-                        None
-                    };
-
-                    // First create the empty buffer
-                    let buffer = project
-                        .update(cx, |project, cx| project.create_buffer(language, true, cx))
+                let language = if let Some(language_name) = language {
+                    // We don't fail here, because we'd rather not set the language if the name changed
+                    // than fail to restore the buffer.
+                    language_registry
+                        .language_for_name(&language_name)
                         .await
-                        .context("Failed to create buffer while deserializing editor")?;
+                        .ok()
+                } else {
+                    None
+                };
 
-                    // Then set the text so that the dirty bit is set correctly
-                    buffer.update(cx, |buffer, cx| {
-                        if content_language_detection_enabled {
-                            buffer.set_content_language_detection_enabled(true);
-                        }
-                        buffer.set_language_registry(language_registry);
-                        buffer.set_text(contents, cx);
-                        if let Some(entry) = buffer.peek_undo_stack() {
-                            buffer.forget_transaction(entry.transaction_id());
-                        }
-                    });
+                // First create the empty buffer
+                let buffer = project
+                    .update(cx, |project, cx| project.create_buffer(language, true, cx))
+                    .await
+                    .context("Failed to create buffer while deserializing editor")?;
 
-                    cx.update(|window, cx| {
-                        cx.new(|cx| {
-                            let mut editor = Editor::for_buffer(buffer, Some(project), window, cx);
+                // Then set the text so that the dirty bit is set correctly
+                buffer.update(cx, |buffer, cx| {
+                    if content_language_detection_enabled {
+                        buffer.set_content_language_detection_enabled(true);
+                    }
+                    buffer.set_language_registry(language_registry);
+                    buffer.set_text(contents, cx);
+                    if let Some(entry) = buffer.peek_undo_stack() {
+                        buffer.forget_transaction(entry.transaction_id());
+                    }
+                });
 
-                            editor.read_metadata_from_db(item_id, workspace_id, window, cx);
-                            editor
-                        })
+                cx.update(|window, cx| {
+                    cx.new(|cx| {
+                        let mut editor = Editor::for_buffer(buffer, Some(project), window, cx);
+
+                        editor.read_metadata_from_db(item_id, workspace_id, window, cx);
+                        editor
                     })
-                }
+                })
             }),
             SerializedEditor {
                 abs_path: Some(abs_path),
