@@ -159,16 +159,17 @@ to 128 ASCII letters, digits, `-`, `_`, `.`, `:`, `@`, `/`, `[` or `]`. Solo
 shows the model at once on the usage bar, with the same context out of the
 model's window, until the transcript records the main conversation's answer
 to a request sent after the switch (by the transcript's `api-request` time,
-or else the time the answer was written); answers to requests sent before it,
-read after the report, don't take it back. As with the other hook reports,
-the session id names the session the terminal follows from then on, once its
+or else the time the answer was written), or an answer on the model switched
+to, even to a request sent before the switch: then the transcript has the
+last word. Answers on another model to requests sent before the switch, read
+after the report, don't take it back. As with the other hook reports, the
+session id names the session the terminal follows from then on, once its
 transcript is found; if the terminal then follows another session (the named
 one's transcript not found), the switch is ignored. A report sent before the
 last one, even after an answer replaced what that one said, changes nothing.
-It doesn't change the agent's status. Only
-Solo's hook program sends it, not the PowerShell and sh scripts used without
-it. The hook prints nothing: Claude Code hands a `PostModelSwitch` hook's
-stdout to Claude as context.
+It doesn't change the agent's status. Only Solo's hook program sends it, not
+the PowerShell and sh scripts used without it. The hook prints nothing:
+Claude Code hands a `PostModelSwitch` hook's stdout to Claude as context.
 
 ## OpenCode
 

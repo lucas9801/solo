@@ -18,8 +18,9 @@ pub struct AgentSession {
     /// (re)started: what's read from then on is new.
     caught_up: bool,
     /// SOLO: the model the agent last said it switched to, until an answer
-    /// of the main conversation to a request sent after the switch is
-    /// recorded (G89).
+    /// of the main conversation to a request sent after the switch, or one
+    /// on the model switched to (even to a request sent before it), is
+    /// recorded: the transcript then has the last word (G89).
     switched_model: Option<ModelSwitch>,
     /// SOLO: when the last model switch report was sent, kept after an answer
     /// replaces what it said: a report sent before it is late (G89).
@@ -189,9 +190,10 @@ impl AgentSession {
     /// SOLO: the agent's hook said it switched the main conversation to
     /// `model` (Claude Code's `PostModelSwitch`), in a report sent at
     /// `sent_at_ms`: it shows at once, with the same context, until an
-    /// answer to a request sent after it says otherwise (G89). A report sent
-    /// before the last one is late and changes nothing, also once an answer
-    /// replaced what the last one said.
+    /// answer to a request sent after it, or one on the model switched to
+    /// (even to a request sent before it), is recorded: the transcript then
+    /// has the last word (G89). A report sent before the last one is late and
+    /// changes nothing, also once an answer replaced what the last one said.
     pub fn model_switched(
         &mut self,
         model: String,

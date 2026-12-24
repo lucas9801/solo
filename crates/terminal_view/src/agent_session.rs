@@ -203,11 +203,12 @@ impl TerminalView {
     /// SOLO: the agent's hook reported it switched its model (Claude Code's
     /// `PostModelSwitch`): the session shows it at once, with the same
     /// context, until its transcript records an answer to a request sent
-    /// after it (G89). As with the agent's other hook reports, the session
-    /// id it names is the session the terminal follows from then on, once
-    /// that session's transcript is found; the switch applies to the session
-    /// the terminal then follows if it's the one named, and else is ignored
-    /// (the named session's transcript not found).
+    /// after it, or one on the model switched to (G89). As with the agent's
+    /// other hook reports, the session id it names is the session the
+    /// terminal follows from then on, once that session's transcript is
+    /// found; the switch applies to the session the terminal then follows if
+    /// it's the one named, and else is ignored (the named session's
+    /// transcript not found).
     pub(crate) fn agent_model_switched(
         &mut self,
         switch: AgentModelSwitch,
