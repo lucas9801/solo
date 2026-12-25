@@ -348,34 +348,6 @@ fn path_with_slashes(path: &str, path_style: PathStyle) -> String {
     }
 }
 
-// SOLO: a language server isn't started when its working directory is gone.
-/// Why a language server wasn't started: its working directory doesn't exist.
-#[derive(Debug)]
-struct WorkingDirectoryMissing(PathBuf);
-
-impl std::fmt::Display for WorkingDirectoryMissing {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        write!(f, "its working directory {:?} does not exist", self.0)
-    }
-}
-
-impl std::error::Error for WorkingDirectoryMissing {}
-
-/// The directory a language server for `root_path` would run in (the root
-/// itself, or the folder of a single-file root, as `lsp::LanguageServer::new`
-/// picks it), when that directory doesn't exist.
-async fn missing_language_server_working_dir(fs: &dyn Fs, root_path: &Path) -> Option<PathBuf> {
-    if fs.is_dir(root_path).await {
-        return None;
-    }
-    let working_dir = root_path.parent()?;
-    if fs.is_dir(working_dir).await {
-        None
-    } else {
-        Some(working_dir.to_path_buf())
-    }
-}
-
 pub struct LocalLspStore {
     weak: WeakEntity<LspStore>,
     pub worktree_store: Entity<WorktreeStore>,
@@ -643,15 +615,7 @@ impl LocalLspStore {
             #[cfg(any(test, feature = "test-support"))]
             let lsp_store = self.weak.clone();
             let pending_workspace_folders = pending_workspace_folders.clone();
-            let fs = self.fs.clone();
             async move |cx| {
-                // SOLO: a server can't start in a directory that is gone (a
-                // deleted file's folder), so don't try.
-                if let Some(working_dir) =
-                    missing_language_server_working_dir(fs.as_ref(), &worktree_abs_path).await
-                {
-                    return Err(WorkingDirectoryMissing(working_dir).into());
-                }
                 let binary = binary.await?;
                 #[cfg(any(test, feature = "test-support"))]
                 if let Some(server) = lsp_store
@@ -802,11 +766,6 @@ impl LocalLspStore {
 
                     Err(err) => {
                         let log = stderr_capture.lock().take().unwrap_or_default();
-                        if let Some(missing) = err.downcast_ref::<WorkingDirectoryMissing>() {
-                            log::info!("not starting language server {server_name:?}: {missing}");
-                            delegate.update_status(adapter.name(), BinaryStatus::None);
-                            return None;
-                        }
                         delegate.update_status(
                             adapter.name(),
                             BinaryStatus::Failed {

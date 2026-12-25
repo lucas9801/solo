@@ -500,21 +500,6 @@ pub trait SerializableItem: Item {
     fn should_serialize(&self, event: &Self::Event) -> bool;
 }
 
-// SOLO: items left out on purpose when a workspace is restored.
-/// The error [`SerializableItem::deserialize`] returns for an item that is
-/// deliberately not restored, such as an editor for a file that was deleted.
-/// Restoring the workspace skips it without logging an error.
-#[derive(Debug)]
-pub struct ItemNotRestored(pub String);
-
-impl std::fmt::Display for ItemNotRestored {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        f.write_str(&self.0)
-    }
-}
-
-impl std::error::Error for ItemNotRestored {}
-
 pub trait SerializableItemHandle: ItemHandle {
     fn serialized_item_kind(&self) -> &'static str;
     fn serialize(

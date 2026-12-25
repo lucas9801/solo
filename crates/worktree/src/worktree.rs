@@ -2129,12 +2129,6 @@ impl LocalWorktree {
         rx
     }
 
-    /// SOLO: whether the worktree still holds an open handle on its root.
-    #[cfg(feature = "test-support")]
-    pub fn has_root_file_handle(&self) -> bool {
-        self.snapshot.root_file_handle.is_some()
-    }
-
     #[cfg(feature = "test-support")]
     pub fn manually_refresh_entries_for_paths(
         &self,
@@ -4707,14 +4701,6 @@ impl BackgroundScanner {
         let root_canonical_path = self.fs.canonicalize(root_path.as_path()).await;
         let root_canonical_path = match &root_canonical_path {
             Ok(path) => SanitizedPath::new(path),
-            // SOLO: an opened file that is gone (a tab with unsaved changes
-            // restored after its file was deleted) is expected, not an error.
-            Err(err) if self.is_single_file => {
-                log::info!(
-                    "single-file worktree root {root_path:?} is gone, not rescanning: {err:#}"
-                );
-                return true;
-            }
             Err(err) => {
                 log::error!("failed to canonicalize root path {root_path:?}: {err:#}");
                 return true;
@@ -4831,31 +4817,13 @@ impl BackgroundScanner {
             .clone()
             .and_then(|handle| match handle.current_path(&self.fs) {
                 Ok(new_path) => Some(new_path),
-                // SOLO: a deleted file's handle has no path any more; for an
-                // opened file that is the expected deletion, not an error.
-                Err(e) if self.is_single_file => {
-                    log::info!("single-file worktree root has no current path: {e:#}");
-                    None
-                }
                 Err(e) => {
                     log::error!("Failed to refresh worktree root path: {e:#}");
                     None
                 }
             })
             .map(|path| SanitizedPath::new_arc(&path))
-            .filter(|new_path| new_path != root_path)
-            // SOLO: Explorer's Delete moves a file to the Recycle Bin. For an
-            // opened file that is a deletion, not a new location to follow.
-            .filter(|new_path| {
-                let recycled = self.is_single_file && fs::is_recycle_bin_path(new_path.as_path());
-                if recycled {
-                    log::info!(
-                        "single-file worktree root {:?} was moved to the Recycle Bin",
-                        root_path.as_path()
-                    );
-                }
-                !recycled
-            });
+            .filter(|new_path| new_path != root_path);
 
         if let Some(new_path) = new_path {
             log::info!(
@@ -4867,47 +4835,15 @@ impl BackgroundScanner {
                 .unbounded_send(ScanState::RootUpdated { new_path })
                 .ok();
         } else {
-            // SOLO: an opened file that was deleted is logged below, as info.
-            if !self.is_single_file {
-                log::error!("root path could not be canonicalized: {canonicalize_error:#}");
-            }
+            log::error!("root path could not be canonicalized: {canonicalize_error:#}");
 
             // For single-file worktrees, if we can't canonicalize and the file handle
             // fallback also failed, the file is gone - close the worktree
             if self.is_single_file {
                 log::info!(
-                    "single-file worktree root {:?} no longer exists, marking as deleted: {canonicalize_error:#}",
+                    "single-file worktree root {:?} no longer exists, marking as deleted",
                     root_path.as_path()
                 );
-                // SOLO: drop the root entry, so the file's buffer is marked
-                // deleted (keeping its name and contents) like a file deleted
-                // from a folder. The handle goes too: it can only lead to the
-                // deleted file, and while it is open a deleted file's name stays
-                // taken on FAT, exFAT and network shares (saving the tab again
-                // would be refused).
-                let snapshot_changed = {
-                    let mut state = self.state.lock().await;
-                    let handle_released = state.snapshot.root_file_handle.take().is_some();
-                    if state.snapshot.root_entry().is_some() {
-                        state.snapshot.scan_id += 1;
-                        state.remove_path_from_snapshot(RelPath::empty(), true);
-                        state.snapshot.completed_scan_id = state.snapshot.scan_id;
-                        true
-                    } else {
-                        handle_released
-                    }
-                };
-                if snapshot_changed {
-                    self.send_status_update(
-                        false,
-                        SmallVec::new(),
-                        &[EventRoot {
-                            path: RelPath::empty_arc(),
-                            was_rescanned: false,
-                        }],
-                    )
-                    .await;
-                }
                 self.status_updates_tx
                     .unbounded_send(ScanState::RootDeleted)
                     .ok();

@@ -466,55 +466,7 @@ pub struct RealFs {
 }
 
 pub trait FileHandle: Send + Sync + std::fmt::Debug {
-    /// Where the file is now. Fails if the file was deleted.
     fn current_path(&self, fs: &Arc<dyn Fs>) -> Result<PathBuf>;
-}
-
-// SOLO: Windows paths a file ends up at when it is deleted rather than moved.
-/// The path's components below a drive letter's root (`C:\`, `\\?\C:\`), or
-/// `None` when it isn't such a path. Parsed as text so the result is the same
-/// on every platform.
-fn windows_drive_relative_components(path: &Path) -> Option<impl Iterator<Item = &str>> {
-    let path = path.to_str()?;
-    let path = path.strip_prefix(r"\\?\").unwrap_or(path);
-    let bytes = path.as_bytes();
-    if bytes.len() < 3
-        || !bytes[0].is_ascii_alphabetic()
-        || bytes[1] != b':'
-        || !matches!(bytes[2], b'\\' | b'/')
-    {
-        return None;
-    }
-    Some(
-        path[3..]
-            .split(['\\', '/'])
-            .filter(|component| !component.is_empty()),
-    )
-}
-
-/// Whether `path` is in an NTFS volume's `$Extend\$Deleted` directory. A file
-/// deleted while a handle to it is still open is moved there (under a
-/// generated name) until the last handle closes, so a handle that reports
-/// such a path is holding a deleted file.
-pub fn is_ntfs_deleted_file_path(path: &Path) -> bool {
-    windows_drive_relative_components(path).is_some_and(|mut components| {
-        components
-            .next()
-            .is_some_and(|c| c.eq_ignore_ascii_case("$Extend"))
-            && components
-                .next()
-                .is_some_and(|c| c.eq_ignore_ascii_case("$Deleted"))
-    })
-}
-
-/// Whether `path` is in a volume's Recycle Bin (`<drive>:\$Recycle.Bin`),
-/// where Explorer's Delete moves files.
-pub fn is_recycle_bin_path(path: &Path) -> bool {
-    windows_drive_relative_components(path).is_some_and(|mut components| {
-        components
-            .next()
-            .is_some_and(|c| c.eq_ignore_ascii_case("$Recycle.Bin"))
-    })
 }
 
 impl FileHandle for std::fs::File {
@@ -582,31 +534,10 @@ impl FileHandle for std::fs::File {
 
         use windows::Win32::Foundation::HANDLE;
         use windows::Win32::Storage::FileSystem::{
-            FILE_NAME_NORMALIZED, FILE_STANDARD_INFO, FileStandardInfo,
-            GetFileInformationByHandleEx, GetFinalPathNameByHandleW,
+            FILE_NAME_NORMALIZED, GetFinalPathNameByHandleW,
         };
 
         let handle = HANDLE(self.as_raw_handle() as _);
-
-        // SOLO: a file deleted while this handle is open isn't gone yet: NTFS
-        // moves it to `$Extend\$Deleted` (or, with the older semantics, leaves
-        // it in place) until the handle closes, and the path below would report
-        // it as moved there. The handle itself says it is being deleted; that
-        // holds even when another hard link to the file remains.
-        let mut standard_info = FILE_STANDARD_INFO::default();
-        // SAFETY: the buffer is a FILE_STANDARD_INFO of the size passed.
-        let standard_info_result = unsafe {
-            GetFileInformationByHandleEx(
-                handle,
-                FileStandardInfo,
-                (&raw mut standard_info).cast(),
-                std::mem::size_of::<FILE_STANDARD_INFO>() as u32,
-            )
-        };
-        match standard_info_result {
-            Ok(()) => anyhow::ensure!(!standard_info.DeletePending, "file was deleted"),
-            Err(error) => log::debug!("could not query the file handle's delete state: {error}"),
-        }
 
         // Query required buffer size (in wide chars)
         let required_len =
@@ -626,10 +557,7 @@ impl FileHandle for std::fs::File {
 
         let os_str: OsString = OsString::from_wide(&buf[..written as usize]);
         anyhow::ensure!(!os_str.is_empty(), "Could find a path for the file handle");
-        let path = PathBuf::from(os_str);
-        // SOLO: in case the delete state couldn't be read above.
-        anyhow::ensure!(!is_ntfs_deleted_file_path(&path), "file was deleted");
-        Ok(path)
+        Ok(PathBuf::from(os_str))
     }
 }
 

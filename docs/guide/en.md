@@ -779,14 +779,6 @@ where you were typing. It never presses Enter for you.
   own, or Codex typed by its path), continues the folder's most recent
   session as before. A session id that can't be typed safely (not a UUID)
   offers only Dismiss.
-- When an open file is deleted (`del` in a terminal, or Delete in Explorer,
-  which moves it to the Recycle Bin), its tab keeps its name and contents and
-  shows the file as deleted; unsaved changes stay, and saving writes the file
-  again. A file renamed or moved on the same drive is followed; one moved to
-  another drive counts as deleted. When Solo restarts, the
-  tab of a file that is gone and had no unsaved changes isn't reopened; one
-  with unsaved changes is. A file on a drive or network location that can't be
-  reached at the moment keeps its tab.
 - Closing the last terminal keeps the terminal column open, with buttons for a
   new terminal (Ctrl+Shift+`), one for each of the first four agents installed
   (in the order Claude Code, Codex, Gemini CLI, Copilot CLI, OpenCode, Qwen

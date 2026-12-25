@@ -263,14 +263,6 @@ impl EditorDb {
         }
     }
 
-    // SOLO: for a tab that won't be restored.
-    query! {
-        pub async fn delete_serialized_editor(item_id: ItemId, workspace_id: WorkspaceId) -> Result<()> {
-            DELETE FROM editors
-            WHERE item_id = ? AND workspace_id = ?
-        }
-    }
-
     // Returns the scroll top row, and offset
     query! {
         pub fn get_scroll_position(item_id: ItemId, workspace_id: WorkspaceId) -> Result<Option<(u32, f64, f64)>> {
