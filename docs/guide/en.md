@@ -5,7 +5,8 @@
 ## 1. What Solo is
 
 Solo is a terminal-first editor forked from [Zed](https://github.com/zed-industries/zed).
-The terminal fills the window, and the editor opens on the right when you need it.
+The terminal fills the window, and the editor opens on the right when you need it
+(or on the left, if you swap them).
 It is built for running AI agents (Claude Code, Codex, ...) in the terminal: you
 see what each agent is doing, review its changes turn by turn, and can run
 several agents in parallel in their own git worktrees.
@@ -789,6 +790,12 @@ where you were typing. It never presses Enter for you.
   Ctrl+Shift+5) moves the current terminal to the new pane; what runs in it
   keeps running. When it's the only terminal in its pane, a new terminal in
   the same directory opens on the other side.
+- The terminal column and the editor can trade sides: **Swap Terminal and
+  Editor** in the terminal column's tab bar, between zoom and hide (there
+  while a file is open and the column isn't zoomed), or in the View menu and
+  the command palette. Swapping again puts them back. The setting is
+  **Terminal Column Side** in Settings > Window & Layout > Layout
+  (`"terminal_column_side"`: `"left"` or `"right"`).
 - The button at the right end of the terminal column's tab bar hides the
   column (Ctrl+J); its terminals and agents keep running. The terminal icon
   at the top of the activity bar on the left shows it again (or Ctrl+J), and

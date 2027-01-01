@@ -95,6 +95,10 @@
   // the left dock's panels in a vertical activity bar, and only shows the editor
   // area beside it while files are open.
   "bottom_dock_layout": "terminal_first",
+  // Which side of the editor the terminal column is on, in the "terminal_first"
+  // layout. Defaults to "left"
+  //   choices: left, right
+  "terminal_column_side": "left",
   // The direction that you want to split panes horizontally. Defaults to "down"
   "pane_split_direction_horizontal": "down",
   // The direction that you want to split panes vertically. Defaults to "right"

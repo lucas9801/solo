@@ -185,6 +185,8 @@ pub enum IconName {
     Hash,
     // SOLO: the terminal column's "Hide Terminal" button.
     HideTerminalColumn,
+    // SOLO: the same, with the terminal column right of the editor.
+    HideTerminalColumnRight,
     HistoryRerun,
     Image,
     Inception,

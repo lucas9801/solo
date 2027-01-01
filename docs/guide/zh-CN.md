@@ -4,7 +4,7 @@
 
 ## 1. Solo 是什么
 
-Solo 是一个以终端为中心的编辑器，基于 [Zed](https://github.com/zed-industries/zed) 修改而来。终端占据整个窗口，代码编辑器在需要时从右侧打开。它是为在终端里使用 AI agent（Claude Code、Codex 等）设计的：你能看到 agent 在做什么，按轮审阅它改了什么，也可以让多个 agent 在各自的 git worktree 里并行工作。
+Solo 是一个以终端为中心的编辑器，基于 [Zed](https://github.com/zed-industries/zed) 修改而来。终端占据整个窗口，代码编辑器在需要时从右侧打开，也可以把它换到左边。它是为在终端里使用 AI agent（Claude Code、Codex 等）设计的：你能看到 agent 在做什么，按轮审阅它改了什么，也可以让多个 agent 在各自的 git worktree 里并行工作。
 
 ## 2. 安装
 
@@ -227,6 +227,7 @@ shell 在提示符处等待输入时（需要 shell 集成），命令在终端�
 - 重启后，跑着 agent、但没能保留下来的终端会提示是否继续上次的会话（例如 `claude --resume <会话 id>`）。Claude Code、Codex 和 Copilot CLI 按 hooks 报给这个终端的会话 id 接上，同一个目录开着几个也各接各的；`/clear` 或换到别的会话（`/resume`、`--continue`）后跟着换。这个会话里还一条消息都没发过时，只有“忽略”；带着 Solo 的 hooks 启动的 Codex 在发第一条消息前什么都不上报，这时也只有“忽略”。升级前存下的、或者没收到过 hooks 上报的（例如 hooks 打开之前就开着的终端里的 Codex、你自己定义了 codex 函数或别名、或者带路径输入的 Codex），照旧接这个目录最近的一次。上报的会话 id 不能安全输入（不是 UUID）时，只有“忽略”。
 - 关掉最后一个终端后终端栏不收起，显示"新建终端"（Ctrl+Shift+`）、装了的前四个 agent 各一个"新建 X 终端"按钮（顺序：Claude Code、Codex、Gemini CLI、Copilot CLI、OpenCode、Qwen Code，之后是 Pi、oh-my-pi、Kilo Code CLI、Kimi Code CLI、MastraCode；一个都没装时写"没找到 agent"）、"安装 agent…"和"查找文件"按钮。终端栏被收起（Ctrl+`）又没有打开文件时，编辑区显示同样的快捷入口。
 - 终端栏的“拆分窗格”（向右、向左、向上、向下拆分，或 Ctrl+Shift+5）把当前终端移到新窗格，里面跑的 agent 不受影响；窗格里只有它一个时，另一边新开一个终端，目录相同。
+- 终端栏和编辑器可以左右互换：终端栏标签条右上角“放大”和“隐藏终端栏”之间的“交换终端和编辑器”按钮（开着文件、终端栏没放大时才有），或者“查看”菜单和命令面板里的“交换终端和编辑器”。再换一次换回来。对应的设置是 设置 > 窗口与布局 > 布局 里的“终端栏位置”（`"terminal_column_side"`：`"left"` / `"right"`）。
 - 终端栏标签条最右边的按钮隐藏终端栏（Ctrl+J），里面的终端和 agent 照常运行。点左边活动栏最上面的终端图标（或 Ctrl+J）显示回来；隐藏期间这个图标右下角显示需要你看一眼的 agent 数：红色失败、黄色等你回复、绿色完成待看。
 
 ### 大仓库里的语言服务

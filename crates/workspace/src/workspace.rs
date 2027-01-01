@@ -119,7 +119,7 @@ use serde::Deserialize;
 use session::AppSession;
 use settings::{
     CenteredPaddingSettings, DefaultOpenBehavior, Settings, SettingsLocation, SettingsStore,
-    update_settings_file,
+    TerminalColumnSide, update_settings_file,
 };
 
 use solo_actions::{Spawn, auto_update::Check, feedback::FileBugReport, theme::ToggleMode};
@@ -422,6 +422,9 @@ actions!(
         CloseAllDocks,
         /// Toggles all docks.
         ToggleAllDocks,
+        /// SOLO: Puts the terminal column on the other side of the editor, in
+        /// the terminal-first layout.
+        SwapTerminalAndEditor,
         /// Closes the current window.
         CloseWindow,
         /// Closes the current project.
@@ -6072,7 +6075,74 @@ impl Workspace {
             (&self.left_dock, &self.right_dock)
         };
 
+        // SOLO: the terminal-first layout has its terminal column beside the
+        // editor, not under it.
+        let terminal_first_sideways = dock::terminal_first_layout(cx)
+            && matches!(direction, SplitDirection::Left | SplitDirection::Right);
+
         let target = match (origin, direction) {
+            // SOLO: Left and Right go through what's shown, in the order it's
+            // shown: the left dock, the terminal column and the editor (in the
+            // setting's order), the right dock. Within the editor's panes
+            // first; the terminal column moves through its own panes before
+            // it comes here. Up and Down keep the arms below.
+            (origin, direction) if terminal_first_sideways => {
+                #[derive(Clone, Copy, PartialEq)]
+                enum Region {
+                    Sidebar,
+                    LeftDock,
+                    Terminal,
+                    Editor,
+                    RightDock,
+                }
+                let current = match origin {
+                    Origin::Sidebar => Region::Sidebar,
+                    Origin::LeftDock => Region::LeftDock,
+                    Origin::BottomDock => Region::Terminal,
+                    Origin::Center => Region::Editor,
+                    Origin::RightDock => Region::RightDock,
+                };
+                let has_sidebar = self.sidebar_focus_handle.is_some();
+                let mut order = Vec::with_capacity(5);
+                if has_sidebar && !sidebar_on_right {
+                    order.push(Region::Sidebar);
+                }
+                order.push(Region::LeftDock);
+                if dock::terminal_column_on_right(cx) {
+                    order.extend([Region::Editor, Region::Terminal]);
+                } else {
+                    order.extend([Region::Terminal, Region::Editor]);
+                }
+                order.push(Region::RightDock);
+                if has_sidebar && sidebar_on_right {
+                    order.push(Region::Sidebar);
+                }
+
+                let within_editor = (current == Region::Editor)
+                    .then(|| {
+                        self.center
+                            .find_pane_in_direction(&self.active_pane, direction, cx)
+                            .cloned()
+                    })
+                    .flatten();
+                within_editor.map(Target::Pane).or_else(|| {
+                    let ix = order.iter().position(|region| *region == current)?;
+                    let next: Vec<Region> = if direction == SplitDirection::Right {
+                        order[ix + 1..].to_vec()
+                    } else {
+                        order[..ix].iter().rev().copied().collect()
+                    };
+                    // Skipping what isn't shown.
+                    next.into_iter().find_map(|region| match region {
+                        Region::Sidebar => self.sidebar_focus_handle.clone().map(Target::Sidebar),
+                        Region::LeftDock => try_dock(&self.left_dock),
+                        Region::Terminal => try_dock(&self.bottom_dock),
+                        Region::Editor => get_last_active_pane().map(Target::Pane),
+                        Region::RightDock => try_dock(&self.right_dock),
+                    })
+                })
+            }
+
             (Origin::Sidebar, dir) if dir == away_from_sidebar => try_dock(near_dock)
                 .or_else(|| get_last_active_pane().map(Target::Pane))
                 .or_else(|| try_dock(&self.bottom_dock))
@@ -8423,6 +8493,11 @@ impl Workspace {
             .on_action(cx.listener(Self::reopen_last_picker))
             .on_action(cx.listener(Self::toggle_edit_predictions_all_files))
             .on_action(cx.listener(Self::toggle_theme_mode))
+            // SOLO: only the terminal-first layout has a terminal column to
+            // swap, so the command palette lists it only there.
+            .when(dock::terminal_first_layout(cx), |this| {
+                this.on_action(cx.listener(Self::swap_terminal_and_editor))
+            })
             .on_action(cx.listener(|workspace, _: &Unfollow, window, cx| {
                 let pane = workspace.active_pane().clone();
                 workspace.unfollow_in_pane(&pane, window, cx);
@@ -9248,14 +9323,6 @@ impl Workspace {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> impl IntoElement {
-        fn flex_share<E: Styled>(mut element: E, grow: f32) -> E {
-            let style = element.style();
-            style.flex_grow = Some(grow);
-            style.flex_shrink = Some(1.0);
-            style.flex_basis = Some(relative(0.).into());
-            element
-        }
-
         let colors = cx.theme().colors();
         let border_color = colors.border;
         let activity_bar_background = colors.status_bar_background;
@@ -9269,38 +9336,100 @@ impl Workspace {
         let show_center = has_open_items || !terminal_open;
         let side_by_side = terminal_open && show_center;
         let split = self.terminal_first_split;
+        // SOLO: the `terminal_column_side` setting. Only the order changes:
+        // each keeps its width, so the terminal keeps its rows and columns.
+        let terminal_on_right = dock::terminal_column_on_right(cx);
 
-        let split_handle = div()
-            .relative()
-            .flex_none()
-            .w(px(1.))
-            .h_full()
-            .bg(border_color)
-            .child(gpui::deferred(
-                div()
-                    .id("terminal-split-handle")
-                    .absolute()
-                    .left(-RESIZE_HANDLE_SIZE / 2.)
-                    .top(px(0.))
-                    .h_full()
-                    .w(RESIZE_HANDLE_SIZE)
-                    .cursor_col_resize()
-                    .on_drag(DraggedTerminalSplit, |split, _, _, cx| {
-                        cx.stop_propagation();
-                        cx.new(|_| split.clone())
-                    })
-                    .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
-                    .on_mouse_up(
-                        MouseButton::Left,
-                        cx.listener(|workspace, e: &gpui::MouseUpEvent, _, cx| {
-                            if e.click_count == 2 {
-                                workspace
-                                    .set_terminal_first_split(DEFAULT_TERMINAL_FIRST_SPLIT, cx);
-                            }
-                        }),
-                    )
-                    .occlude(),
-            ));
+        let split_handle = side_by_side.then(|| {
+            div()
+                .debug_selector(|| "terminal-split-divider".into())
+                .relative()
+                .size_full()
+                .bg(border_color)
+                .child(gpui::deferred(
+                    div()
+                        .id("terminal-split-handle")
+                        .absolute()
+                        .left(-RESIZE_HANDLE_SIZE / 2.)
+                        .top(px(0.))
+                        .h_full()
+                        .w(RESIZE_HANDLE_SIZE)
+                        .cursor_col_resize()
+                        .on_drag(DraggedTerminalSplit, |split, _, _, cx| {
+                            cx.stop_propagation();
+                            cx.new(|_| split.clone())
+                        })
+                        .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+                        .on_mouse_up(
+                            MouseButton::Left,
+                            cx.listener(|workspace, e: &gpui::MouseUpEvent, _, cx| {
+                                if e.click_count == 2 {
+                                    workspace.set_terminal_first_split(
+                                        DEFAULT_TERMINAL_FIRST_SPLIT,
+                                        cx,
+                                    );
+                                }
+                            }),
+                        )
+                        .occlude(),
+                ))
+        });
+
+        // The dock stays in the tree while closed so its focus handle
+        // remains mounted; while zoomed it is rendered by the zoom
+        // overlay instead.
+        let terminal = (!bottom_zoomed).then(|| {
+            let terminal = div()
+                .debug_selector(|| "terminal-first-terminal".into())
+                .flex()
+                .h_full()
+                .overflow_hidden()
+                .child(self.bottom_dock.clone());
+            if side_by_side {
+                terminal.w_full()
+            } else if terminal_open {
+                terminal.flex_1()
+            } else {
+                terminal
+            }
+        });
+        let center = show_center.then(|| {
+            let center = div()
+                .debug_selector(|| "terminal-first-editor".into())
+                .flex()
+                .h_full()
+                .relative()
+                .overflow_hidden()
+                .child(self.render_center(render_cx, window, cx))
+                // SOLO: the terminal column is closed and the
+                // editor area empty: show the ways back to a
+                // terminal instead of a blank window.
+                .when(!terminal_open && !bottom_zoomed && !has_open_items, |this| {
+                    this.children(self.render_terminal_column_hints(cx))
+                });
+            if side_by_side {
+                center.w_full()
+            } else {
+                center.flex_1()
+            }
+        });
+        let columns = match (terminal, split_handle, center) {
+            (Some(terminal), Some(divider), Some(center)) => vec![
+                TerminalFirstColumns {
+                    terminal: terminal.into_any_element(),
+                    divider: divider.into_any_element(),
+                    center: center.into_any_element(),
+                    terminal_share: split,
+                    terminal_on_right,
+                }
+                .into_any_element(),
+            ],
+            (terminal, _, center) => terminal
+                .map(IntoElement::into_any_element)
+                .into_iter()
+                .chain(center.map(IntoElement::into_any_element))
+                .collect(),
+        };
 
         // Not `h_flex`: its `items_center` would stop the docks from stretching
         // to the full height.
@@ -9334,49 +9463,18 @@ impl Workspace {
                         |workspace, e: &DragMoveEvent<DraggedTerminalSplit>, _, cx| {
                             let width = e.bounds.size.width;
                             if width > px(0.) {
-                                let split = (e.event.position.x - e.bounds.left()) / width;
-                                workspace.set_terminal_first_split(split, cx);
+                                // SOLO: the terminal's share, measured from
+                                // the side it's on.
+                                let terminal_width = if dock::terminal_column_on_right(cx) {
+                                    e.bounds.right() - e.event.position.x
+                                } else {
+                                    e.event.position.x - e.bounds.left()
+                                };
+                                workspace.set_terminal_first_split(terminal_width / width, cx);
                             }
                         },
                     ))
-                    // The dock stays in the tree while closed so its focus handle
-                    // remains mounted; while zoomed it is rendered by the zoom
-                    // overlay instead.
-                    .when(!bottom_zoomed, |this| {
-                        let terminal = div()
-                            .flex()
-                            .h_full()
-                            .overflow_hidden()
-                            .child(self.bottom_dock.clone());
-                        this.child(if side_by_side {
-                            flex_share(terminal, split)
-                        } else if terminal_open {
-                            terminal.flex_1()
-                        } else {
-                            terminal
-                        })
-                    })
-                    .when(side_by_side, |this| this.child(split_handle))
-                    .when(show_center, |this| {
-                        let center = div()
-                            .flex()
-                            .h_full()
-                            .relative()
-                            .overflow_hidden()
-                            .child(self.render_center(render_cx, window, cx))
-                            // SOLO: the terminal column is closed and the
-                            // editor area empty: show the ways back to a
-                            // terminal instead of a blank window.
-                            .when(
-                                !terminal_open && !bottom_zoomed && !has_open_items,
-                                |this| this.children(self.render_terminal_column_hints(cx)),
-                            );
-                        this.child(if side_by_side {
-                            flex_share(center, 1. - split)
-                        } else {
-                            center.flex_1()
-                        })
-                    }),
+                    .children(columns),
             )
             .children(self.render_dock(DockPosition::Right, &self.right_dock, window, cx))
     }
@@ -9497,6 +9595,59 @@ impl Workspace {
                 })
             },
         );
+    }
+
+    /// SOLO: whether the terminal-first layout shows the terminal column and
+    /// the editor side by side: the column is shown, nothing is zoomed, and a
+    /// file is open.
+    pub fn shows_terminal_beside_editor(&self, cx: &App) -> bool {
+        dock::terminal_first_layout(cx)
+            && self.zoomed_position.is_none()
+            && self
+                .zoomed
+                .as_ref()
+                .and_then(|zoomed| zoomed.upgrade())
+                .is_none()
+            && self.bottom_dock.read(cx).is_open()
+            && self
+                .center
+                .panes()
+                .iter()
+                .any(|pane| pane.read(cx).items_len() > 0)
+    }
+
+    /// SOLO: puts the terminal column on the other side of the editor, in
+    /// every window: it's the `terminal_column_side` setting. Without a file
+    /// open it only changes the setting, for the next time one is.
+    fn swap_terminal_and_editor(
+        &mut self,
+        _: &SwapTerminalAndEditor,
+        _window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if !dock::terminal_first_layout(cx) {
+            return;
+        }
+        let shown = WorkspaceSettings::get_global(cx).terminal_column_side;
+        let fs = self.project().read(cx).fs().clone();
+        let written = settings::update_settings_file_with_completion(fs, cx, move |settings, _| {
+            // The file's side when it has one, so a second swap made before
+            // the first is written swaps back.
+            let side = settings.workspace.terminal_column_side.unwrap_or(shown);
+            settings.workspace.terminal_column_side = Some(match side {
+                TerminalColumnSide::Left => TerminalColumnSide::Right,
+                TerminalColumnSide::Right => TerminalColumnSide::Left,
+            });
+        });
+        // The new side applies once written: redraw every window then, not
+        // only when the settings file is read back.
+        cx.spawn(async move |_, cx| {
+            if written.await.ok()?.log_err().is_some() {
+                cx.update(|cx| cx.refresh_windows());
+            }
+            Some(())
+        })
+        .detach();
     }
 
     /// Sets the terminal's share of the terminal-first layout and saves it once
@@ -10325,6 +10476,114 @@ struct DraggedTerminalSplit;
 impl Render for DraggedTerminalSplit {
     fn render(&mut self, _window: &mut Window, _cx: &mut Context<Self>) -> impl IntoElement {
         gpui::Empty
+    }
+}
+
+/// SOLO: the terminal column, the divider and the editor area of the
+/// terminal-first layout, side by side.
+///
+/// Flex items get their pixels from where their edges fall, so an item that ends
+/// on half a pixel is a pixel wider on one side than on the other, enough to
+/// change a terminal's columns. Here the widths are whole device pixels before
+/// anything is placed, so they are the same on either side.
+struct TerminalFirstColumns {
+    terminal: AnyElement,
+    divider: AnyElement,
+    center: AnyElement,
+    terminal_share: f32,
+    terminal_on_right: bool,
+}
+
+impl TerminalFirstColumns {
+    fn in_order(&mut self) -> [&mut AnyElement; 3] {
+        if self.terminal_on_right {
+            [&mut self.center, &mut self.divider, &mut self.terminal]
+        } else {
+            [&mut self.terminal, &mut self.divider, &mut self.center]
+        }
+    }
+}
+
+impl IntoElement for TerminalFirstColumns {
+    type Element = Self;
+
+    fn into_element(self) -> Self::Element {
+        self
+    }
+}
+
+impl Element for TerminalFirstColumns {
+    type RequestLayoutState = ();
+    type PrepaintState = ();
+
+    fn id(&self) -> Option<ElementId> {
+        None
+    }
+
+    fn source_location(&self) -> Option<&'static core::panic::Location<'static>> {
+        None
+    }
+
+    fn request_layout(
+        &mut self,
+        _global_id: Option<&gpui::GlobalElementId>,
+        _inspector_id: Option<&gpui::InspectorElementId>,
+        window: &mut Window,
+        cx: &mut App,
+    ) -> (gpui::LayoutId, Self::RequestLayoutState) {
+        let style = gpui::Style {
+            flex_grow: 1.,
+            flex_shrink: 1.,
+            flex_basis: relative(0.).into(),
+            size: size(relative(1.).into(), relative(1.).into()),
+            ..gpui::Style::default()
+        };
+        (window.request_layout(style, None, cx), ())
+    }
+
+    fn prepaint(
+        &mut self,
+        _global_id: Option<&gpui::GlobalElementId>,
+        _inspector_id: Option<&gpui::InspectorElementId>,
+        bounds: Bounds<Pixels>,
+        _request_layout: &mut Self::RequestLayoutState,
+        window: &mut Window,
+        cx: &mut App,
+    ) -> Self::PrepaintState {
+        let divider_width = window
+            .pixel_snap(px(1.))
+            .max(px(1. / window.scale_factor()))
+            .min(bounds.size.width);
+        let shared_width = bounds.size.width - divider_width;
+        let terminal_width = window.pixel_snap(shared_width * self.terminal_share);
+        let center_width = shared_width - terminal_width;
+        let widths = if self.terminal_on_right {
+            [center_width, divider_width, terminal_width]
+        } else {
+            [terminal_width, divider_width, center_width]
+        };
+
+        let mut origin = bounds.origin;
+        for (column, width) in self.in_order().into_iter().zip(widths) {
+            column.layout_as_root(size(width, bounds.size.height).into(), window, cx);
+            column.prepaint_at(origin, window, cx);
+            origin.x += width;
+        }
+    }
+
+    fn paint(
+        &mut self,
+        _global_id: Option<&gpui::GlobalElementId>,
+        _inspector_id: Option<&gpui::InspectorElementId>,
+        _bounds: Bounds<Pixels>,
+        _request_layout: &mut Self::RequestLayoutState,
+        _prepaint: &mut Self::PrepaintState,
+        window: &mut Window,
+        cx: &mut App,
+    ) {
+        for column in self.in_order() {
+            column.paint(window, cx);
+        }
     }
 }
 
@@ -22024,6 +22283,531 @@ mod tests {
         cx.run_until_parked();
         assert!(!column_open(cx));
         assert!(notice(cx).is_none());
+    }
+
+    // SOLO: the `terminal_column_side` setting.
+    fn set_terminal_column_side(side: TerminalColumnSide, cx: &mut VisualTestContext) {
+        cx.update(|_, cx| {
+            SettingsStore::update_global(cx, |store, cx| {
+                store.update_user_settings(cx, |settings| {
+                    settings.workspace.terminal_column_side = Some(side);
+                });
+            });
+        });
+    }
+
+    /// Draws the window again, as a change to the settings file does, and
+    /// returns where each of `selectors` was drawn.
+    fn drawn<const N: usize>(
+        selectors: [&'static str; N],
+        cx: &mut VisualTestContext,
+    ) -> [Option<gpui::Bounds<gpui::Pixels>>; N] {
+        cx.update(|window, _| window.refresh());
+        cx.run_until_parked();
+        selectors.map(|selector| cx.debug_bounds(selector))
+    }
+
+    /// The terminal column, the divider and the editor area, side by side.
+    fn drawn_columns(cx: &mut VisualTestContext) -> [gpui::Bounds<gpui::Pixels>; 3] {
+        let [terminal, divider, editor] = drawn(
+            [
+                "terminal-first-terminal",
+                "terminal-split-divider",
+                "terminal-first-editor",
+            ],
+            cx,
+        );
+        [
+            terminal.expect("the terminal column"),
+            divider.expect("the divider"),
+            editor.expect("the editor area"),
+        ]
+    }
+
+    // SOLO: with the terminal column on the right the editor comes first;
+    // each keeps its width (so the terminal keeps its rows and columns).
+    #[gpui::test]
+    async fn test_terminal_column_side_swaps_terminal_and_editor(cx: &mut gpui::TestAppContext) {
+        init_test(cx);
+        let fs = FakeFs::new(cx.executor());
+        let project = Project::test(fs, [], cx).await;
+        let (workspace, cx) =
+            cx.add_window_view(|window, cx| Workspace::test_new(project, window, cx));
+        add_fake_terminal_panel(&workspace, cx);
+        // An old settings file, without the setting: left.
+        cx.update(|_, cx| {
+            SettingsStore::update_global(cx, |store, cx| {
+                store
+                    .set_user_settings(r#"{ "bottom_dock_layout": "terminal_first" }"#, cx)
+                    .result()
+                    .unwrap();
+            });
+            assert_eq!(
+                WorkspaceSettings::get_global(cx).terminal_column_side,
+                TerminalColumnSide::Left
+            );
+            assert!(!dock::terminal_column_on_right(cx));
+        });
+        workspace.update_in(cx, |workspace, window, cx| {
+            let item = cx.new(TestItem::new);
+            workspace.add_item_to_active_pane(Box::new(item), None, true, window, cx)
+        });
+
+        for (width, split) in [(1280., 0.5), (1001., 0.37), (1333., 0.62)] {
+            cx.simulate_resize(gpui::size(px(width), px(800.)));
+            workspace.update(cx, |workspace, cx| {
+                workspace.set_terminal_first_split(split, cx)
+            });
+            set_terminal_column_side(TerminalColumnSide::Left, cx);
+            let [terminal, divider, editor] = drawn_columns(cx);
+            assert!(terminal.right() <= divider.left(), "{width} {split}");
+            assert!(divider.right() <= editor.left(), "{width} {split}");
+
+            set_terminal_column_side(TerminalColumnSide::Right, cx);
+            let [right_terminal, right_divider, right_editor] = drawn_columns(cx);
+            assert!(right_editor.right() <= right_divider.left(), "{width} {split}");
+            assert!(right_divider.right() <= right_terminal.left(), "{width} {split}");
+            assert_eq!(right_terminal.size, terminal.size, "{width} {split}");
+            assert_eq!(right_editor.size, editor.size, "{width} {split}");
+            assert_eq!(right_divider.size, divider.size, "{width} {split}");
+            assert_eq!(right_editor.left(), terminal.left(), "{width} {split}");
+            assert_eq!(right_terminal.right(), editor.right(), "{width} {split}");
+        }
+        let [terminal, divider, editor] = drawn_columns(cx);
+        let main_width = terminal.right() - editor.left();
+        assert_eq!(
+            main_width,
+            terminal.size.width + divider.size.width + editor.size.width
+        );
+
+        // The column hidden: the editor takes the width, and the column stays
+        // in the tree.
+        workspace.update_in(cx, |workspace, window, cx| {
+            workspace.toggle_dock(DockPosition::Bottom, window, cx)
+        });
+        let [hidden_terminal, hidden_divider, full_editor] = drawn(
+            [
+                "terminal-first-terminal",
+                "terminal-split-divider",
+                "terminal-first-editor",
+            ],
+            cx,
+        );
+        assert!(hidden_divider.is_none());
+        assert_eq!(hidden_terminal.expect("the hidden column").size.width, px(0.));
+        assert_eq!(full_editor.expect("the editor area").size.width, main_width);
+        workspace.update_in(cx, |workspace, window, cx| {
+            workspace.toggle_dock(DockPosition::Bottom, window, cx)
+        });
+        drawn_columns(cx);
+
+        // No file open: the terminal takes the width.
+        let pane = workspace.read_with(cx, |workspace, _| workspace.active_pane().clone());
+        pane.update_in(cx, |pane, window, cx| {
+            pane.close_all_items(&Default::default(), window, cx)
+        })
+        .await
+        .unwrap();
+        let [full_terminal, no_divider, no_editor] = drawn(
+            [
+                "terminal-first-terminal",
+                "terminal-split-divider",
+                "terminal-first-editor",
+            ],
+            cx,
+        );
+        assert!(no_divider.is_none());
+        assert!(no_editor.is_none());
+        assert_eq!(full_terminal.expect("the column").size.width, main_width);
+    }
+
+    // SOLO: each keeps its width to the pixel at every scale and window width,
+    // also where the terminal's share ends on half a pixel.
+    #[gpui::test]
+    async fn test_swapping_sides_keeps_widths_to_the_pixel(cx: &mut gpui::TestAppContext) {
+        init_test(cx);
+        let fs = FakeFs::new(cx.executor());
+        let project = Project::test(fs, [], cx).await;
+        let (workspace, cx) =
+            cx.add_window_view(|window, cx| Workspace::test_new(project, window, cx));
+        add_fake_terminal_panel(&workspace, cx);
+        workspace.update_in(cx, |workspace, window, cx| {
+            let item = cx.new(TestItem::new);
+            workspace.add_item_to_active_pane(Box::new(item), None, true, window, cx)
+        });
+
+        for scale_factor in [1., 1.25, 1.5, 2.] {
+            cx.simulate_scale_factor_change(scale_factor);
+            for width in 1000..1006 {
+                cx.simulate_resize(gpui::size(px(width as f32), px(800.)));
+                for split in [DEFAULT_TERMINAL_FIRST_SPLIT, 0.37] {
+                    let context = format!("{width} at {scale_factor}, {split}");
+                    workspace.update(cx, |workspace, cx| {
+                        workspace.set_terminal_first_split(split, cx)
+                    });
+                    set_terminal_column_side(TerminalColumnSide::Left, cx);
+                    let left = drawn_columns(cx);
+                    set_terminal_column_side(TerminalColumnSide::Right, cx);
+                    let right = drawn_columns(cx);
+                    // In device pixels, as the bounds are divided by the scale.
+                    let widths = |columns: [gpui::Bounds<gpui::Pixels>; 3]| {
+                        columns.map(|bounds| f32::from(bounds.size.width * scale_factor).round())
+                    };
+                    assert_eq!(widths(left), widths(right), "{context}");
+                    let [terminal, divider, editor] = right;
+                    assert!(editor.right() <= divider.left() + px(0.01), "{context}");
+                    assert!(divider.right() <= terminal.left() + px(0.01), "{context}");
+                }
+            }
+        }
+    }
+
+    // SOLO: with the terminal column on the right, dragging the divider left
+    // widens the terminal; the limits and the double click stay.
+    #[gpui::test]
+    async fn test_dragging_divider_with_terminal_on_the_right(cx: &mut gpui::TestAppContext) {
+        init_test(cx);
+        let fs = FakeFs::new(cx.executor());
+        let project = Project::test(fs, [], cx).await;
+        let (workspace, cx) =
+            cx.add_window_view(|window, cx| Workspace::test_new(project, window, cx));
+        add_fake_terminal_panel(&workspace, cx);
+        workspace.update_in(cx, |workspace, window, cx| {
+            let item = cx.new(TestItem::new);
+            workspace.add_item_to_active_pane(Box::new(item), None, true, window, cx)
+        });
+        cx.simulate_resize(gpui::size(px(1200.), px(800.)));
+        let split = |cx: &mut VisualTestContext| {
+            workspace.read_with(cx, |workspace, _| workspace.terminal_first_split)
+        };
+        let drag_divider_to = |x_share: f32, cx: &mut VisualTestContext| {
+            let [terminal, divider, editor] = drawn_columns(cx);
+            let left = terminal.left().min(editor.left());
+            let right = terminal.right().max(editor.right());
+            let from = divider.center();
+            let to = gpui::point(left + (right - left) * x_share, from.y);
+            cx.simulate_mouse_down(from, MouseButton::Left, Modifiers::none());
+            let nudge = if to.x < from.x { px(-4.) } else { px(4.) };
+            cx.simulate_mouse_move(
+                gpui::point(from.x + nudge, from.y),
+                Some(MouseButton::Left),
+                Modifiers::none(),
+            );
+            cx.simulate_mouse_move(to, Some(MouseButton::Left), Modifiers::none());
+            cx.simulate_mouse_up(to, MouseButton::Left, Modifiers::none());
+            cx.run_until_parked();
+        };
+
+        // On the left, dragging left narrows the terminal, as before.
+        drag_divider_to(0.3, cx);
+        assert!((split(cx) - 0.3).abs() < 0.01, "{}", split(cx));
+
+        set_terminal_column_side(TerminalColumnSide::Right, cx);
+        drawn_columns(cx);
+        assert!((split(cx) - 0.3).abs() < 0.01, "the swap keeps the share");
+
+        // On the right, dragging left widens it.
+        drag_divider_to(0.4, cx);
+        assert!((split(cx) - 0.6).abs() < 0.01, "{}", split(cx));
+        let [terminal, _, editor] = drawn_columns(cx);
+        assert!(terminal.size.width > editor.size.width);
+
+        // Not past the limits.
+        drag_divider_to(0.01, cx);
+        assert_eq!(split(cx), 0.85);
+        drag_divider_to(0.99, cx);
+        assert_eq!(split(cx), 0.15);
+
+        // A double click shares the width evenly.
+        let [_, divider, _] = drawn_columns(cx);
+        for click_count in [1, 2] {
+            cx.simulate_event(gpui::MouseDownEvent {
+                button: MouseButton::Left,
+                position: divider.center(),
+                modifiers: Modifiers::none(),
+                click_count,
+                first_mouse: false,
+            });
+            cx.simulate_event(gpui::MouseUpEvent {
+                button: MouseButton::Left,
+                position: divider.center(),
+                modifiers: Modifiers::none(),
+                click_count,
+            });
+        }
+        cx.run_until_parked();
+        assert_eq!(split(cx), DEFAULT_TERMINAL_FIRST_SPLIT);
+    }
+
+    // SOLO: in the terminal-first layout Left and Right go through what's
+    // shown, in the order it's shown, with the terminal column on either
+    // side; Up and Down go between the editor and the terminal as before.
+    #[gpui::test]
+    async fn test_terminal_first_pane_navigation(cx: &mut gpui::TestAppContext) {
+        init_test(cx);
+        let fs = FakeFs::new(cx.executor());
+        let project = Project::test(fs, [], cx).await;
+        // The workspace's action handlers are attached by the multi-workspace
+        // it is drawn in.
+        let (multi_workspace, cx) =
+            cx.add_window_view(|window, cx| MultiWorkspace::test_new(project, window, cx));
+        let workspace = multi_workspace.read_with(cx, |mw, _| mw.workspace().clone());
+        let terminal = add_fake_terminal_panel(&workspace, cx);
+        let (left_panel, right_panel) = workspace.update_in(cx, |workspace, window, cx| {
+            let left = cx.new(|cx| TestPanel::new(DockPosition::Left, 100, cx));
+            let right = cx.new(|cx| TestPanel::new(DockPosition::Right, 100, cx));
+            workspace.add_panel(left.clone(), window, cx);
+            workspace.add_panel(right.clone(), window, cx);
+            workspace.toggle_dock(DockPosition::Left, window, cx);
+            workspace.toggle_dock(DockPosition::Right, window, cx);
+            (left, right)
+        });
+        // The editor split in two.
+        let (editor_1, editor_2) = workspace.update_in(cx, |workspace, window, cx| {
+            let first = workspace.active_pane().clone();
+            first.update(cx, |pane, cx| {
+                pane.add_item(Box::new(cx.new(TestItem::new)), true, true, None, window, cx)
+            });
+            let second = workspace.split_pane(first.clone(), SplitDirection::Right, window, cx);
+            second.update(cx, |pane, cx| {
+                pane.add_item(Box::new(cx.new(TestItem::new)), true, true, None, window, cx)
+            });
+            (first, second)
+        });
+        cx.update(|window, _| window.refresh());
+        cx.run_until_parked();
+
+        let focused = |cx: &mut VisualTestContext| -> &'static str {
+            cx.update(|window, cx| {
+                if left_panel.read(cx).focus_handle(cx).contains_focused(window, cx) {
+                    "left dock"
+                } else if right_panel.read(cx).focus_handle(cx).contains_focused(window, cx) {
+                    "right dock"
+                } else if terminal.read(cx).focus_handle(cx).contains_focused(window, cx) {
+                    "terminal"
+                } else if editor_1.focus_handle(cx).contains_focused(window, cx) {
+                    "editor 1"
+                } else if editor_2.focus_handle(cx).contains_focused(window, cx) {
+                    "editor 2"
+                } else {
+                    "nothing"
+                }
+            })
+        };
+        let focus = |handle: FocusHandle, cx: &mut VisualTestContext| {
+            cx.update(|window, cx| window.focus(&handle, cx));
+            cx.run_until_parked();
+        };
+        // Presses Right (or Left) once per name, checking each stop.
+        let walk = |right: bool, stops: &[&str], context: &str, cx: &mut VisualTestContext| {
+            for stop in stops {
+                if right {
+                    cx.dispatch_action(ActivatePaneRight);
+                } else {
+                    cx.dispatch_action(ActivatePaneLeft);
+                }
+                cx.run_until_parked();
+                assert_eq!(
+                    focused(cx),
+                    *stop,
+                    "{context}: {} to {stop}",
+                    if right { "right" } else { "left" }
+                );
+            }
+        };
+        let start = |cx: &mut VisualTestContext| {
+            // The editor's last active pane is the left one.
+            focus(editor_1.read_with(cx, |pane, cx| pane.focus_handle(cx)), cx);
+            focus(left_panel.read_with(cx, |panel, cx| panel.focus_handle(cx)), cx);
+            assert_eq!(focused(cx), "left dock");
+        };
+
+        start(cx);
+        walk(
+            true,
+            &["terminal", "editor 1", "editor 2", "right dock", "right dock"],
+            "terminal on the left",
+            cx,
+        );
+        walk(
+            false,
+            &["editor 2", "editor 1", "terminal", "left dock", "left dock"],
+            "terminal on the left",
+            cx,
+        );
+
+        set_terminal_column_side(TerminalColumnSide::Right, cx);
+        cx.update(|window, _| window.refresh());
+        cx.run_until_parked();
+        start(cx);
+        walk(
+            true,
+            &["editor 1", "editor 2", "terminal", "right dock", "right dock"],
+            "terminal on the right",
+            cx,
+        );
+        walk(
+            false,
+            &["terminal", "editor 2", "editor 1", "left dock", "left dock"],
+            "terminal on the right",
+            cx,
+        );
+
+        // Up and Down keep going between the editor and the terminal.
+        for side in [TerminalColumnSide::Left, TerminalColumnSide::Right] {
+            set_terminal_column_side(side, cx);
+            focus(editor_1.read_with(cx, |pane, cx| pane.focus_handle(cx)), cx);
+            cx.dispatch_action(ActivatePaneDown);
+            cx.run_until_parked();
+            assert_eq!(focused(cx), "terminal", "{side:?}");
+            cx.dispatch_action(ActivatePaneUp);
+            cx.run_until_parked();
+            assert_eq!(focused(cx), "editor 1", "{side:?}");
+        }
+
+        // The column hidden: skipped.
+        set_terminal_column_side(TerminalColumnSide::Right, cx);
+        workspace.update_in(cx, |workspace, window, cx| {
+            workspace.toggle_dock(DockPosition::Bottom, window, cx)
+        });
+        cx.run_until_parked();
+        start(cx);
+        walk(
+            true,
+            &["editor 1", "editor 2", "right dock"],
+            "column hidden",
+            cx,
+        );
+        walk(
+            false,
+            &["editor 2", "editor 1", "left dock"],
+            "column hidden",
+            cx,
+        );
+        workspace.update_in(cx, |workspace, window, cx| {
+            workspace.toggle_dock(DockPosition::Bottom, window, cx)
+        });
+        cx.run_until_parked();
+
+        // Other layouts: as before.
+        for layout in [
+            BottomDockLayout::Contained,
+            BottomDockLayout::Full,
+            BottomDockLayout::LeftAligned,
+            BottomDockLayout::RightAligned,
+        ] {
+            set_bottom_dock_layout(layout, cx);
+            cx.update(|window, _| window.refresh());
+            cx.run_until_parked();
+            for side in [TerminalColumnSide::Left, TerminalColumnSide::Right] {
+                let context = format!("{layout:?}, {side:?}");
+                set_terminal_column_side(side, cx);
+                start(cx);
+                walk(true, &["editor 1", "editor 2", "right dock"], &context, cx);
+                walk(false, &["editor 2", "editor 1", "left dock"], &context, cx);
+                let context = format!("{context}, from the terminal");
+                focus(terminal.read_with(cx, |panel, cx| panel.focus_handle(cx)), cx);
+                walk(false, &["left dock"], &context, cx);
+                focus(terminal.read_with(cx, |panel, cx| panel.focus_handle(cx)), cx);
+                walk(true, &["right dock"], &context, cx);
+            }
+        }
+        set_bottom_dock_layout(BottomDockLayout::TerminalFirst, cx);
+
+        // No file open: the editor is skipped.
+        for pane in [editor_1.clone(), editor_2.clone()] {
+            pane.update_in(cx, |pane, window, cx| {
+                pane.close_all_items(&Default::default(), window, cx)
+            })
+            .await
+            .unwrap();
+        }
+        cx.update(|window, _| window.refresh());
+        cx.run_until_parked();
+        for side in [TerminalColumnSide::Left, TerminalColumnSide::Right] {
+            set_terminal_column_side(side, cx);
+            focus(left_panel.read_with(cx, |panel, cx| panel.focus_handle(cx)), cx);
+            walk(true, &["terminal", "right dock"], "no file open", cx);
+            walk(false, &["terminal", "left dock"], "no file open", cx);
+        }
+    }
+
+    /// The side the settings file has, if it has one.
+    async fn side_in_settings_file(fs: &Arc<dyn fs::Fs>) -> Option<serde_json::Value> {
+        let text = SettingsStore::load_settings(fs).await.unwrap_or_default();
+        settings::parse_json_with_comments::<serde_json::Value>(&text)
+            .ok()?
+            .get("terminal_column_side")
+            .cloned()
+    }
+
+    // SOLO: Swap Terminal and Editor writes the other side to the settings
+    // file, also with no file open; outside the terminal-first layout it isn't
+    // offered and does nothing.
+    #[gpui::test]
+    async fn test_swap_terminal_and_editor_action(cx: &mut gpui::TestAppContext) {
+        init_test(cx);
+        let fs = FakeFs::new(cx.executor());
+        let settings_fs: Arc<dyn fs::Fs> = fs.clone();
+        let project = Project::test(fs, [], cx).await;
+        // The workspace's action handlers are attached by the multi-workspace
+        // it is drawn in.
+        let (multi_workspace, cx) =
+            cx.add_window_view(|window, cx| MultiWorkspace::test_new(project, window, cx));
+        let workspace = multi_workspace.read_with(cx, |mw, _| mw.workspace().clone());
+        let panel = add_fake_terminal_panel(&workspace, cx);
+        cx.update(|window, cx| window.focus(&panel.focus_handle(cx), cx));
+        cx.run_until_parked();
+        let available = |cx: &mut VisualTestContext| {
+            cx.update(|window, cx| window.is_action_available(&SwapTerminalAndEditor, cx))
+        };
+        let side = |cx: &mut VisualTestContext| {
+            cx.update(|_, cx| WorkspaceSettings::get_global(cx).terminal_column_side)
+        };
+
+        // Other layouts.
+        set_bottom_dock_layout(BottomDockLayout::Contained, cx);
+        cx.update(|window, _| window.refresh());
+        cx.run_until_parked();
+        assert!(!available(cx));
+        cx.dispatch_action(SwapTerminalAndEditor);
+        cx.run_until_parked();
+        assert_eq!(side_in_settings_file(&settings_fs).await, None);
+        assert_eq!(side(cx), TerminalColumnSide::Left);
+
+        // The terminal-first layout, from the settings file, as the swap
+        // rewrites the file and the settings with it.
+        cx.update(|_, cx| {
+            settings::update_settings_file(settings_fs.clone(), cx, |settings, _| {
+                settings.workspace.bottom_dock_layout = Some(BottomDockLayout::TerminalFirst);
+            })
+        });
+        cx.executor().advance_clock(Duration::from_millis(200));
+        cx.run_until_parked();
+        cx.update(|window, _| window.refresh());
+        cx.run_until_parked();
+        assert!(available(cx));
+
+        // No file open.
+        cx.dispatch_action(SwapTerminalAndEditor);
+        cx.executor().advance_clock(Duration::from_millis(200));
+        cx.run_until_parked();
+        assert_eq!(side_in_settings_file(&settings_fs).await, Some(json!("right")));
+        assert_eq!(side(cx), TerminalColumnSide::Right);
+        assert!(cx.update(|_, cx| dock::terminal_first_layout(cx)));
+
+        // And back, and over again.
+        cx.dispatch_action(SwapTerminalAndEditor);
+        cx.executor().advance_clock(Duration::from_millis(200));
+        cx.run_until_parked();
+        assert_eq!(side_in_settings_file(&settings_fs).await, Some(json!("left")));
+        assert_eq!(side(cx), TerminalColumnSide::Left);
+        cx.dispatch_action(SwapTerminalAndEditor);
+        cx.dispatch_action(SwapTerminalAndEditor);
+        cx.executor().advance_clock(Duration::from_millis(200));
+        cx.run_until_parked();
+        assert_eq!(side_in_settings_file(&settings_fs).await, Some(json!("left")));
+        assert_eq!(side(cx), TerminalColumnSide::Left);
     }
 
     struct FakeTerminalPanel {

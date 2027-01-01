@@ -4345,7 +4345,7 @@ fn search_and_files_page() -> SettingsPage {
     }
 }
 
-fn window_and_layout_page() -> SettingsPage {
+pub(crate) fn window_and_layout_page() -> SettingsPage {
     fn status_bar_section() -> [SettingsPageItem; 12] {
         [
             SettingsPageItem::SectionHeader("Status Bar"),
@@ -5245,7 +5245,7 @@ fn window_and_layout_page() -> SettingsPage {
         ]
     }
 
-    fn layout_section() -> [SettingsPageItem; 6] {
+    fn layout_section() -> [SettingsPageItem; 7] {
         [
             SettingsPageItem::SectionHeader("Layout"),
             SettingsPageItem::SettingItem(SettingItem {
@@ -5257,6 +5257,23 @@ fn window_and_layout_page() -> SettingsPage {
                     pick: |settings_content| settings_content.workspace.bottom_dock_layout.as_ref(),
                     write: |settings_content, value, _| {
                         settings_content.workspace.bottom_dock_layout = value;
+                    },
+                }),
+                metadata: None,
+                files: USER,
+            }),
+            // SOLO: for the terminal-first layout.
+            SettingsPageItem::SettingItem(SettingItem {
+                title: "Terminal Column Side",
+                description: "Which side of the editor the terminal column is on.",
+                field: Box::new(SettingField {
+                    organization_override: None,
+                    json_path: Some("terminal_column_side"),
+                    pick: |settings_content| {
+                        settings_content.workspace.terminal_column_side.as_ref()
+                    },
+                    write: |settings_content, value, _| {
+                        settings_content.workspace.terminal_column_side = value;
                     },
                 }),
                 metadata: None,

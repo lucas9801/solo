@@ -27,6 +27,11 @@ pub struct WorkspaceSettingsContent {
     ///
     /// Default: contained
     pub bottom_dock_layout: Option<BottomDockLayout>,
+    /// SOLO: Which side of the editor the terminal column is on. Only used
+    /// by the terminal-first bottom dock layout.
+    ///
+    /// Default: left
+    pub terminal_column_side: Option<TerminalColumnSide>,
     /// Direction to split horizontally.
     ///
     /// Default: "up"
@@ -375,6 +380,31 @@ pub enum BottomDockLayout {
     /// The bottom dock (terminal) becomes the main column next to the left dock,
     /// and the editor area only appears beside it while files are open
     TerminalFirst,
+}
+
+/// SOLO: which side of the editor the terminal-first layout's terminal column
+/// is on.
+#[derive(
+    Copy,
+    Clone,
+    Debug,
+    Default,
+    Serialize,
+    Deserialize,
+    PartialEq,
+    Eq,
+    JsonSchema,
+    MergeFrom,
+    strum::VariantArray,
+    strum::VariantNames,
+)]
+#[serde(rename_all = "snake_case")]
+pub enum TerminalColumnSide {
+    /// Left of the editor
+    #[default]
+    Left,
+    /// Right of the editor
+    Right,
 }
 
 #[derive(

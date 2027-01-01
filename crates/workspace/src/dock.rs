@@ -421,6 +421,14 @@ pub fn terminal_first_layout(cx: &App) -> bool {
         == settings::BottomDockLayout::TerminalFirst
 }
 
+/// SOLO: whether the terminal-first layout has its terminal column to the
+/// right of the editor (the `terminal_column_side` setting).
+pub fn terminal_column_on_right(cx: &App) -> bool {
+    terminal_first_layout(cx)
+        && WorkspaceSettings::get_global(cx).terminal_column_side
+            == settings::TerminalColumnSide::Right
+}
+
 /// SOLO: the key of the terminal panel, the one panel the terminal-first
 /// layout keeps in the bottom dock.
 pub const TERMINAL_PANEL_KEY: &str = "TerminalPanel";
@@ -2078,6 +2086,27 @@ pub mod test {
     impl Focusable for TestPanel {
         fn focus_handle(&self, _cx: &App) -> FocusHandle {
             self.focus_handle.clone()
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::DockPosition;
+
+    // SOLO: the "Dock …" entries of a panel button's right-click menu are in
+    // Chinese too.
+    #[test]
+    fn test_dock_position_entries_in_chinese() {
+        for (position, chinese) in [
+            (DockPosition::Left, "放在左边"),
+            (DockPosition::Right, "放在右边"),
+            (DockPosition::Bottom, "放在底部"),
+        ] {
+            assert_eq!(
+                util::i18n::chinese(&format!("Dock {}", position.label())),
+                Some(chinese)
+            );
         }
     }
 }

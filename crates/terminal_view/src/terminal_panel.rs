@@ -174,6 +174,16 @@ fn set_terminal_tab_bar_buttons(
         }
         let focus_handle = pane.focus_handle(cx);
         let menu_panel = terminal_panel.clone();
+        // SOLO: read here, while the pane draws: never while the workspace
+        // is being updated (the pane is drawn after the workspace's render
+        // returns). Drawing the button reads the workspace, so the pane is
+        // drawn again when a file opens or the column is zoomed.
+        let shows_terminal_beside_editor = !pane.is_zoomed()
+            && workspace::dock::terminal_first_layout(cx)
+            && terminal_panel
+                .upgrade()
+                .and_then(|terminal_panel| terminal_panel.read(cx).workspace.upgrade())
+                .is_some_and(|workspace| workspace.read(cx).shows_terminal_beside_editor(cx));
         let right_children = h_flex()
             .gap(DynamicSpacing::Base02.rems(cx))
             .child(
@@ -301,12 +311,37 @@ fn set_terminal_tab_bar_buttons(
                         )
                     })
             })
+            // SOLO: the terminal-first layout swaps its terminal column and
+            // the editor from here, while both are shown.
+            .when(shows_terminal_beside_editor, |this| {
+                let tooltip = util::i18n::tr("Swap Terminal and Editor", "交换终端和编辑器");
+                this.child(
+                    IconButton::new("swap-terminal-and-editor", IconName::ArrowRightLeft)
+                        .icon_size(IconSize::Small)
+                        .aria_label(tooltip)
+                        .on_click(|_, window, cx| {
+                            window.dispatch_action(
+                                workspace::SwapTerminalAndEditor.boxed_clone(),
+                                cx,
+                            )
+                        })
+                        .tooltip(move |_window, cx| {
+                            Tooltip::for_action(tooltip, &workspace::SwapTerminalAndEditor, cx)
+                        }),
+                )
+            })
             // SOLO: the terminal-first layout hides its terminal
             // column from here (and shows it from the activity bar).
             .when(workspace::dock::terminal_first_layout(cx), |this| {
                 let tooltip = util::i18n::tr("Hide Terminal", "隐藏终端栏");
+                // Pointing the way the column goes.
+                let icon = if workspace::dock::terminal_column_on_right(cx) {
+                    IconName::HideTerminalColumnRight
+                } else {
+                    IconName::HideTerminalColumn
+                };
                 this.child(
-                    IconButton::new("hide-terminal-column", IconName::HideTerminalColumn)
+                    IconButton::new("hide-terminal-column", icon)
                         .icon_size(IconSize::Small)
                         .aria_label(tooltip)
                         .on_click(|_, window, cx| {
@@ -5152,6 +5187,319 @@ mod tests {
                 settings.workspace.max_tabs = value.map(|v| NonZero::new(v).unwrap())
             });
         });
+    }
+
+    /// SOLO: writes the terminal-first layout to the settings file, which
+    /// the swap rewrites (and the settings with it).
+    fn seed_terminal_first_settings_file(
+        workspace: &Entity<Workspace>,
+        cx: &mut VisualTestContext,
+    ) -> Arc<dyn Fs> {
+        let fs = workspace.read_with(cx, |workspace, cx| {
+            workspace.project().read(cx).fs().clone()
+        });
+        cx.update(|_, cx| {
+            settings::update_settings_file(fs.clone(), cx, |settings, _| {
+                settings.workspace.bottom_dock_layout =
+                    Some(settings::BottomDockLayout::TerminalFirst);
+                let terminal = settings.terminal.get_or_insert_default();
+                terminal.starts_open = Some(false);
+                // The input box takes the focus from the terminal once the
+                // shell shows its prompt, whenever that is.
+                terminal.input_editor = Some(false);
+            })
+        });
+        cx.run_until_parked();
+        fs
+    }
+
+    /// SOLO: draws the window again, as a change to the settings file does,
+    /// and returns where `selector` was drawn.
+    fn drawn(selector: &'static str, cx: &mut VisualTestContext) -> Option<gpui::Bounds<Pixels>> {
+        cx.update(|window, _| window.refresh());
+        cx.run_until_parked();
+        cx.debug_bounds(selector)
+    }
+
+    // SOLO: "Swap Terminal and Editor", between zoom and hide in the focused
+    // terminal pane's tab bar while the terminal column and the editor are
+    // both shown. It swaps them and back; the terminal keeps its size and the
+    // focus, and the hide button points the way the column goes.
+    #[gpui::test]
+    async fn test_swap_terminal_and_editor_button(cx: &mut TestAppContext) {
+        cx.executor().allow_parking();
+        init_test(cx);
+        set_bottom_dock_layout(cx, settings::BottomDockLayout::TerminalFirst);
+
+        let (window_handle, terminal_panel) = init_workspace_with_panel(cx).await;
+        let cx = &mut VisualTestContext::from_window(window_handle.into(), cx);
+        let workspace = window_handle
+            .read_with(cx, |multi_workspace, _| multi_workspace.workspace().clone())
+            .unwrap();
+        let fs = seed_terminal_first_settings_file(&workspace, cx);
+        cx.update(|_, cx| assert!(!TerminalSettings::get_global(cx).input_editor));
+        terminal_panel.update_in(cx, |panel, window, cx| {
+            panel.new_terminal_from_empty_state(window, cx)
+        });
+        cx.run_until_parked();
+        let pane = terminal_panel.read_with(cx, |panel, _| panel.active_pane.clone());
+        let terminal_view = pane.read_with(cx, |pane, _| {
+            pane.active_item()
+                .and_then(|item| item.downcast::<TerminalView>())
+                .expect("a terminal")
+        });
+        let focus_terminal = |cx: &mut VisualTestContext| {
+            terminal_view.update_in(cx, |view, window, cx| {
+                window.focus(&view.focus_handle(cx), cx)
+            });
+            cx.run_until_parked();
+        };
+        let terminal_focused = |cx: &mut VisualTestContext| {
+            cx.update(|window, cx| terminal_view.focus_handle(cx).is_focused(window))
+        };
+
+        // No file open: the terminal takes the width; nothing to swap.
+        focus_terminal(cx);
+        assert!(drawn("ICON-HideTerminalColumn", cx).is_some());
+        assert!(drawn("ICON-ArrowRightLeft", cx).is_none());
+
+        // A file open beside it.
+        workspace.update_in(cx, |workspace, window, cx| {
+            let item = cx.new(workspace::item::test::TestItem::new);
+            workspace.add_item_to_active_pane(Box::new(item), None, false, window, cx)
+        });
+        focus_terminal(cx);
+        let swap = drawn("ICON-ArrowRightLeft", cx).expect("the swap button");
+        let zoom = drawn("ICON-Maximize", cx).expect("the zoom button");
+        let hide = drawn("ICON-HideTerminalColumn", cx).expect("the hide button");
+        assert!(zoom.right() <= swap.left(), "{zoom:?} {swap:?}");
+        assert!(swap.right() <= hide.left(), "{swap:?} {hide:?}");
+        assert_eq!(swap.size, hide.size);
+
+        // Not in a pane without the focus.
+        let editor_pane = workspace.read_with(cx, |workspace, _| workspace.active_pane().clone());
+        editor_pane.update_in(cx, |pane, window, cx| {
+            window.focus(&pane.focus_handle(cx), cx)
+        });
+        assert!(drawn("ICON-ArrowRightLeft", cx).is_none());
+
+        // Nor while the terminal is zoomed.
+        focus_terminal(cx);
+        pane.update_in(cx, |pane, window, cx| {
+            pane.toggle_zoom(&workspace::ToggleZoom, window, cx)
+        });
+        focus_terminal(cx);
+        assert!(pane.read_with(cx, |pane, _| pane.is_zoomed()));
+        assert!(drawn("ICON-ArrowRightLeft", cx).is_none());
+        pane.update_in(cx, |pane, window, cx| {
+            pane.toggle_zoom(&workspace::ToggleZoom, window, cx)
+        });
+        focus_terminal(cx);
+        assert!(drawn("ICON-ArrowRightLeft", cx).is_some());
+
+        // Nor in other layouts.
+        let set_layout = |layout: settings::BottomDockLayout, cx: &mut VisualTestContext| {
+            cx.update(|_, cx| {
+                SettingsStore::update_global(cx, |store, cx| {
+                    store.update_user_settings(cx, |settings| {
+                        settings.workspace.bottom_dock_layout = Some(layout);
+                    });
+                })
+            });
+        };
+        set_layout(settings::BottomDockLayout::Contained, cx);
+        focus_terminal(cx);
+        assert!(drawn("ICON-Maximize", cx).is_some());
+        assert!(drawn("ICON-ArrowRightLeft", cx).is_none());
+        set_layout(settings::BottomDockLayout::TerminalFirst, cx);
+        focus_terminal(cx);
+
+        let terminal = terminal_view.read_with(cx, |view, _| view.terminal().clone());
+        let size = |cx: &mut VisualTestContext| {
+            terminal.read_with(cx, |terminal, _| {
+                let bounds = terminal.last_content.terminal_bounds;
+                (bounds.num_columns(), bounds.num_lines(), bounds.bounds.size)
+            })
+        };
+        let before = size(cx);
+        assert!(before.0 > 0 && before.1 > 0, "{before:?}");
+
+        // A click swaps; another swaps back.
+        for (side, hide_icon, other_hide_icon) in [
+            (
+                settings::TerminalColumnSide::Right,
+                "ICON-HideTerminalColumnRight",
+                "ICON-HideTerminalColumn",
+            ),
+            (
+                settings::TerminalColumnSide::Left,
+                "ICON-HideTerminalColumn",
+                "ICON-HideTerminalColumnRight",
+            ),
+        ] {
+            let swap = drawn("ICON-ArrowRightLeft", cx).expect("the swap button");
+            cx.simulate_click(swap.center(), Modifiers::none());
+            cx.run_until_parked();
+            assert_eq!(
+                cx.update(|_, cx| {
+                    workspace::WorkspaceSettings::get_global(cx).terminal_column_side
+                }),
+                side
+            );
+            let text = SettingsStore::load_settings(&fs).await.unwrap();
+            let file: serde_json::Value = settings::parse_json_with_comments(&text).unwrap();
+            assert_eq!(
+                file["terminal_column_side"],
+                serde_json::to_value(side).unwrap()
+            );
+            assert_eq!(
+                file["bottom_dock_layout"],
+                serde_json::json!("terminal_first")
+            );
+
+            let column = drawn("terminal-first-terminal", cx).expect("the terminal column");
+            let editor = drawn("terminal-first-editor", cx).expect("the editor area");
+            assert_eq!(
+                column.left() > editor.left(),
+                side == settings::TerminalColumnSide::Right,
+                "{side:?}"
+            );
+            assert!(terminal_focused(cx), "{side:?}: the terminal keeps the focus");
+            assert!(drawn(hide_icon, cx).is_some(), "{side:?}");
+            assert!(drawn(other_hide_icon, cx).is_none(), "{side:?}");
+            assert_eq!(size(cx), before, "{side:?}: the same rows and columns");
+        }
+
+        // At every width, also where the terminal's share ends on half a
+        // pixel and a pixel would be a column: the program gets no resize.
+        cx.simulate_scale_factor_change(1.);
+        for width in 1000..1040 {
+            cx.simulate_resize(gpui::size(px(width as f32), px(700.)));
+            let mut sizes = Vec::new();
+            for side in [
+                settings::TerminalColumnSide::Left,
+                settings::TerminalColumnSide::Right,
+                settings::TerminalColumnSide::Left,
+            ] {
+                cx.update(|_, cx| {
+                    SettingsStore::update_global(cx, |store, cx| {
+                        store.update_user_settings(cx, |settings| {
+                            settings.workspace.terminal_column_side = Some(side);
+                        });
+                    })
+                });
+                drawn("terminal-first-terminal", cx).expect("the terminal column");
+                sizes.push(size(cx));
+            }
+            assert_eq!(sizes[0], sizes[1], "{width}: moved to the right");
+            assert_eq!(sizes[1], sizes[2], "{width}: moved back to the left");
+        }
+    }
+
+    // SOLO: with the terminal column and the editor each split in two, Left
+    // and Right go through the panes of one before the other, in the order
+    // they're shown, with the column on either side.
+    #[gpui::test]
+    async fn test_terminal_first_navigation_through_split_terminals(cx: &mut TestAppContext) {
+        cx.executor().allow_parking();
+        init_test(cx);
+        set_bottom_dock_layout(cx, settings::BottomDockLayout::TerminalFirst);
+
+        let (window_handle, terminal_panel) = init_workspace_with_panel(cx).await;
+        let cx = &mut VisualTestContext::from_window(window_handle.into(), cx);
+        let workspace = window_handle
+            .read_with(cx, |multi_workspace, _| multi_workspace.workspace().clone())
+            .unwrap();
+        terminal_panel.update_in(cx, |panel, window, cx| {
+            panel.new_terminal_from_empty_state(window, cx)
+        });
+        cx.run_until_parked();
+        split_terminal_pane(&terminal_panel, SplitDirection::Right, SplitTrigger::Action, cx);
+        let (_, terminal_1, terminal_2) = split_layout(&terminal_panel, cx);
+        let (editor_1, editor_2) = workspace.update_in(cx, |workspace, window, cx| {
+            let first = workspace.active_pane().clone();
+            first.update(cx, |pane, cx| {
+                let item = cx.new(workspace::item::test::TestItem::new);
+                pane.add_item(Box::new(item), true, false, None, window, cx)
+            });
+            let second = workspace.split_pane(first.clone(), SplitDirection::Right, window, cx);
+            second.update(cx, |pane, cx| {
+                let item = cx.new(workspace::item::test::TestItem::new);
+                pane.add_item(Box::new(item), true, false, None, window, cx)
+            });
+            (first, second)
+        });
+        drawn("terminal-first-editor", cx).expect("the editor area");
+
+        let panes = [
+            ("terminal 1", terminal_1.clone()),
+            ("terminal 2", terminal_2),
+            ("editor 1", editor_1.clone()),
+            ("editor 2", editor_2),
+        ];
+        let focused = |cx: &mut VisualTestContext| -> &'static str {
+            cx.update(|window, cx| {
+                panes
+                    .iter()
+                    .find(|(_, pane)| pane.focus_handle(cx).contains_focused(window, cx))
+                    .map_or("nothing", |(name, _)| *name)
+            })
+        };
+        let focus = |pane: &Entity<Pane>, cx: &mut VisualTestContext| {
+            pane.update_in(cx, |pane, window, cx| pane.focus_active_item(window, cx));
+            cx.run_until_parked();
+        };
+        let walk = |right: bool, stops: &[&str], context: &str, cx: &mut VisualTestContext| {
+            for stop in stops {
+                if right {
+                    cx.dispatch_action(ActivatePaneRight);
+                } else {
+                    cx.dispatch_action(ActivatePaneLeft);
+                }
+                cx.run_until_parked();
+                assert_eq!(focused(cx), *stop, "{context}");
+            }
+        };
+
+        // The terminal column on the left.
+        focus(&editor_1, cx);
+        focus(&terminal_1, cx);
+        walk(
+            true,
+            &["terminal 2", "editor 1", "editor 2", "editor 2"],
+            "left",
+            cx,
+        );
+        walk(
+            false,
+            &["editor 1", "terminal 2", "terminal 1", "terminal 1"],
+            "left",
+            cx,
+        );
+
+        // On the right.
+        cx.update(|_, cx| {
+            SettingsStore::update_global(cx, |store, cx| {
+                store.update_user_settings(cx, |settings| {
+                    settings.workspace.terminal_column_side =
+                        Some(settings::TerminalColumnSide::Right);
+                });
+            })
+        });
+        drawn("terminal-first-editor", cx).expect("the editor area");
+        focus(&editor_1, cx);
+        walk(
+            true,
+            &["editor 2", "terminal 1", "terminal 2", "terminal 2"],
+            "right",
+            cx,
+        );
+        walk(
+            false,
+            &["terminal 1", "editor 2", "editor 1", "editor 1"],
+            "right",
+            cx,
+        );
     }
 
     pub fn init_test(cx: &mut TestAppContext) {

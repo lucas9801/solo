@@ -26,6 +26,8 @@ pub fn app_menus(cx: &mut App) -> Vec<Menu> {
         MenuItem::action("Toggle Right Dock", workspace::ToggleRightDock),
         MenuItem::action("Toggle Bottom Dock", workspace::ToggleBottomDock),
         MenuItem::action("Toggle All Docks", workspace::ToggleAllDocks),
+        // SOLO: the terminal-first layout's terminal column and editor.
+        MenuItem::action("Swap Terminal and Editor", workspace::SwapTerminalAndEditor),
         MenuItem::submenu(Menu {
             name: "Editor Layout".into(),
             disabled: false,

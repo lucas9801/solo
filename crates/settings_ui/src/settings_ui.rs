@@ -555,6 +555,8 @@ fn init_renderers(cx: &mut App) {
         .add_basic_renderer::<settings::RestoreOnStartupBehavior>(render_dropdown)
         .add_basic_renderer::<settings::OnNewWindow>(render_dropdown)
         .add_basic_renderer::<settings::BottomDockLayout>(render_dropdown)
+        // SOLO: `terminal_column_side`.
+        .add_basic_renderer::<settings::TerminalColumnSide>(render_terminal_column_side)
         .add_basic_renderer::<settings::OnLastWindowClosed>(render_dropdown)
         .add_basic_renderer::<settings::CliDefaultOpenBehavior>(render_dropdown)
         .add_basic_renderer::<settings::DefaultOpenBehavior>(render_dropdown)
@@ -5215,18 +5217,73 @@ fn render_dropdown<T>(
 where
     T: strum::VariantArray + strum::VariantNames + Copy + PartialEq + Send + Sync + 'static,
 {
-    let variants = || -> &'static [T] { <T as strum::VariantArray>::VARIANTS };
-    let labels = || -> &'static [&'static str] { <T as strum::VariantNames>::VARIANTS };
     let should_do_titlecase = metadata
         .and_then(|metadata| metadata.should_do_titlecase)
         .unwrap_or(true);
+    render_dropdown_with_labels(
+        field,
+        file,
+        <T as strum::VariantNames>::VARIANTS,
+        should_do_titlecase,
+        title,
+        description,
+        cx,
+    )
+}
+
+/// SOLO: the terminal-first layout's `terminal_column_side`, with its own
+/// words for the sides: translating "Left" and "Right" would change them
+/// everywhere else they're shown.
+fn render_terminal_column_side(
+    field: SettingField<settings::TerminalColumnSide>,
+    file: SettingsUiFile,
+    _metadata: Option<&SettingsFieldMetadata>,
+    title: &'static str,
+    description: &'static str,
+    _window: &mut Window,
+    cx: &mut App,
+) -> AnyElement {
+    render_dropdown_with_labels(
+        field,
+        file,
+        terminal_column_side_labels(util::i18n::is_chinese()),
+        false,
+        title,
+        description,
+        cx,
+    )
+}
+
+/// SOLO: the dropdown's words for the terminal column's sides, in the order
+/// of [`settings::TerminalColumnSide`]'s variants.
+fn terminal_column_side_labels(chinese: bool) -> &'static [&'static str] {
+    if chinese {
+        &["左边", "右边"]
+    } else {
+        &["Left", "Right"]
+    }
+}
+
+fn render_dropdown_with_labels<T>(
+    field: SettingField<T>,
+    file: SettingsUiFile,
+    labels: &'static [&'static str],
+    should_do_titlecase: bool,
+    title: &'static str,
+    description: &'static str,
+    cx: &mut App,
+) -> AnyElement
+where
+    T: strum::VariantArray + strum::VariantNames + Copy + PartialEq + Send + Sync + 'static,
+{
+    let variants = || -> &'static [T] { <T as strum::VariantArray>::VARIANTS };
 
     let current_value = get_current_value(&SettingsStore::global(cx), &file, &field, cx);
     let (current_value, disabled) = current_value
         .map(|current_value| (*current_value.value, current_value.disabled))
         .unwrap_or((variants()[0], false));
 
-    EnumVariantDropdown::new("dropdown", current_value, variants(), labels(), {
+    EnumVariantDropdown::new("dropdown", current_value, variants(), labels, {
         move |value, window, cx| {
             if value == current_value {
                 return;
@@ -6044,6 +6101,59 @@ pub mod test {
                 ]
             );
         });
+    }
+
+    // SOLO: "Terminal Column Side", under "Bottom Dock Layout", with its own
+    // words for the sides: "Left" and "Right" elsewhere keep theirs.
+    #[gpui::test]
+    fn layout_section_has_terminal_column_side(cx: &mut gpui::TestAppContext) {
+        cx.update(|cx| {
+            init_renderers(cx);
+            let page = page_data::window_and_layout_page();
+            let renderers = cx.global::<SettingFieldRenderer>().renderers.borrow();
+            let items: Vec<_> = page
+                .items
+                .iter()
+                .filter_map(|item| match item {
+                    SettingsPageItem::SettingItem(item) => Some(item),
+                    _ => None,
+                })
+                .collect();
+            let ix = items
+                .iter()
+                .position(|item| item.title == "Terminal Column Side")
+                .expect("the setting");
+            assert_eq!(items[ix - 1].title, "Bottom Dock Layout");
+            let item = items[ix];
+            assert_eq!(
+                item.description,
+                "Which side of the editor the terminal column is on."
+            );
+            assert_eq!(item.field.json_path(), Some("terminal_column_side"));
+            assert!(renderers.contains_key(&AnySettingField::type_id(item.field.as_ref())));
+        });
+        assert_eq!(
+            util::i18n::chinese("Terminal Column Side"),
+            Some("终端栏位置")
+        );
+        assert_eq!(
+            util::i18n::chinese("Which side of the editor the terminal column is on."),
+            Some("终端栏在编辑器的哪一边。")
+        );
+        assert_eq!(
+            <settings::TerminalColumnSide as strum::VariantArray>::VARIANTS,
+            [
+                settings::TerminalColumnSide::Left,
+                settings::TerminalColumnSide::Right
+            ]
+        );
+        assert_eq!(terminal_column_side_labels(false), ["Left", "Right"]);
+        assert_eq!(terminal_column_side_labels(true), ["左边", "右边"]);
+        // Shown as they are; the shared words stay as they were.
+        assert_eq!(util::i18n::chinese("左边"), None);
+        assert_eq!(util::i18n::chinese("右边"), None);
+        assert_eq!(util::i18n::chinese("Left"), Some("左"));
+        assert_eq!(util::i18n::chinese("Right"), Some("右"));
     }
 
     #[test]
