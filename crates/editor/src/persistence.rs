@@ -263,6 +263,17 @@ impl EditorDb {
         }
     }
 
+    // SOLO: for a tab that isn't restored because its file was deleted. Item ids
+    // are handed out anew on each start, so a tab restored in another pane can
+    // have been saved under this id since the record was read. That one has
+    // another path, or unsaved contents, and is kept.
+    query! {
+        pub async fn delete_deleted_file_editor(item_id: ItemId, workspace_id: WorkspaceId, path: PathBuf) -> Result<()> {
+            DELETE FROM editors
+            WHERE item_id = ? AND workspace_id = ? AND path = ? AND contents IS NULL
+        }
+    }
+
     // Returns the scroll top row, and offset
     query! {
         pub fn get_scroll_position(item_id: ItemId, workspace_id: WorkspaceId) -> Result<Option<(u32, f64, f64)>> {
@@ -499,6 +510,53 @@ mod tests {
             .unwrap()
             .unwrap();
         assert_eq!(have, serialized_editor);
+    }
+
+    // SOLO
+    #[gpui::test]
+    async fn test_delete_deleted_file_editor_only_deletes_the_record_read(
+        cx: &mut gpui::TestAppContext,
+    ) {
+        let workspace_db = cx.update(|cx| workspace::WorkspaceDb::global(cx));
+        let editor_db = cx.update(|cx| EditorDb::global(cx));
+        let workspace_id = workspace_db.next_id().await.unwrap();
+        let other_workspace_id = workspace_db.next_id().await.unwrap();
+        let deleted = PathBuf::from("deleted.txt");
+        let record = |path: Option<&str>, contents: Option<&str>| SerializedEditor {
+            abs_path: path.map(PathBuf::from),
+            contents: contents.map(str::to_string),
+            language: None,
+            mtime: Some(MTime::from_seconds_and_nanos(100, 42)),
+        };
+        editor_db
+            .save_serialized_editor(1234, other_workspace_id, record(Some("deleted.txt"), None))
+            .await
+            .unwrap();
+
+        for (saved, is_deleted) in [
+            (record(Some("deleted.txt"), None), true),
+            (record(Some("other.txt"), None), false),
+            (record(Some("deleted.txt"), Some("unsaved")), false),
+            (record(Some("deleted.txt"), Some("")), false),
+            (record(None, Some("unsaved")), false),
+        ] {
+            editor_db
+                .save_serialized_editor(1234, workspace_id, saved.clone())
+                .await
+                .unwrap();
+            editor_db
+                .delete_deleted_file_editor(1234, workspace_id, deleted.clone())
+                .await
+                .unwrap();
+            let left = editor_db.get_serialized_editor(1234, workspace_id).unwrap();
+            assert_eq!(left.is_none(), is_deleted, "{saved:?}");
+        }
+        assert!(
+            editor_db
+                .get_serialized_editor(1234, other_workspace_id)
+                .unwrap()
+                .is_some()
+        );
     }
 
     // NOTE: The fingerprint search logic (finding content at new offsets when file

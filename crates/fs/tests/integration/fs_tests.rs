@@ -507,6 +507,177 @@ async fn test_realfs_atomic_write_non_existing_file(executor: BackgroundExecutor
     assert_eq!(content, "Hello");
 }
 
+// SOLO: an open handle must not report a deleted file as moved.
+#[gpui::test]
+#[cfg(target_os = "windows")]
+async fn test_realfs_handle_current_path_after_delete_rename_and_move(
+    executor: BackgroundExecutor,
+) {
+    let fs: Arc<dyn Fs> = RealFs::new(None, executor);
+    let temp_dir = TempDir::new().unwrap();
+    let dir = temp_dir.path();
+
+    // Deleted (as `del` does) while the handle is open: NTFS keeps the file
+    // under `$Extend\$Deleted` until the handle closes.
+    let deleted = dir.join("deleted.cpp");
+    std::fs::write(&deleted, "int main() {}").unwrap();
+    let handle = fs.open_handle(&deleted).await.unwrap();
+    assert_eq!(
+        handle.current_path(&fs).unwrap(),
+        std::fs::canonicalize(&deleted).unwrap()
+    );
+    std::fs::remove_file(&deleted).unwrap();
+    match handle.current_path(&fs) {
+        Ok(path) => panic!("a deleted file was reported at {path:?}"),
+        Err(error) => assert!(error.is::<FileDeleted>(), "{error:#}"),
+    }
+
+    // Deleted under one name while another hard link to it remains.
+    let linked = dir.join("linked.cpp");
+    let other_link = dir.join("other_link.cpp");
+    std::fs::write(&linked, "").unwrap();
+    std::fs::hard_link(&linked, &other_link).unwrap();
+    let handle = fs.open_handle(&linked).await.unwrap();
+    std::fs::remove_file(&linked).unwrap();
+    assert!(handle.current_path(&fs).is_err());
+
+    // A deleted directory.
+    let deleted_dir = dir.join("deleted_dir");
+    std::fs::create_dir(&deleted_dir).unwrap();
+    let handle = fs.open_handle(&deleted_dir).await.unwrap();
+    std::fs::remove_dir(&deleted_dir).unwrap();
+    assert!(handle.current_path(&fs).is_err());
+
+    // Renamed in place: the handle follows it.
+    let original = dir.join("original.cpp");
+    let renamed = dir.join("renamed.cpp");
+    std::fs::write(&original, "").unwrap();
+    let handle = fs.open_handle(&original).await.unwrap();
+    std::fs::rename(&original, &renamed).unwrap();
+    assert_eq!(
+        handle.current_path(&fs).unwrap(),
+        std::fs::canonicalize(&renamed).unwrap()
+    );
+
+    // Moved to another directory on the same volume: followed too.
+    let to_move = dir.join("to_move.cpp");
+    let other_dir = dir.join("other_dir");
+    let moved = other_dir.join("to_move.cpp");
+    std::fs::write(&to_move, "").unwrap();
+    std::fs::create_dir(&other_dir).unwrap();
+    let handle = fs.open_handle(&to_move).await.unwrap();
+    std::fs::rename(&to_move, &moved).unwrap();
+    assert_eq!(
+        handle.current_path(&fs).unwrap(),
+        std::fs::canonicalize(&moved).unwrap()
+    );
+}
+
+// SOLO: a file that may still be there isn't taken as deleted.
+#[gpui::test]
+async fn test_file_is_gone_only_when_its_drive_can_be_reached(executor: BackgroundExecutor) {
+    let fs = FakeFs::new(executor);
+    fs.insert_tree(path!("/root"), json!({ "present.txt": "" }))
+        .await;
+    let present = Path::new(path!("/root/present.txt"));
+    let deleted = Path::new(path!("/root/deleted.txt"));
+    let in_deleted_folder = Path::new(path!("/root/a/b/c/deleted.txt"));
+
+    assert!(!file_is_gone(fs.as_ref(), present).await);
+    assert!(file_is_gone(fs.as_ref(), deleted).await);
+    assert!(file_is_gone(fs.as_ref(), in_deleted_folder).await);
+
+    fs.set_unreachable(true);
+    for path in [present, deleted, in_deleted_folder] {
+        let lookups_before = fs.metadata_call_count();
+        assert!(!file_is_gone(fs.as_ref(), path).await, "{path:?}");
+        assert_eq!(
+            fs.metadata_call_count() - lookups_before,
+            1,
+            "{path:?}: only the root is looked up, as each lookup can wait for a timeout"
+        );
+    }
+}
+
+#[gpui::test]
+#[cfg(target_os = "windows")]
+async fn test_file_is_gone_on_real_drives(executor: BackgroundExecutor) {
+    executor.allow_parking();
+    let fs = RealFs::new(None, executor);
+    let temp_dir = TempDir::new().unwrap();
+    let dir = temp_dir.path();
+    std::fs::write(dir.join("present.cpp"), "").unwrap();
+
+    assert!(!file_is_gone(fs.as_ref(), &dir.join("present.cpp")).await);
+    assert!(file_is_gone(fs.as_ref(), &dir.join("deleted.cpp")).await);
+    assert!(file_is_gone(fs.as_ref(), &dir.join(r"gone\deleted.cpp")).await);
+
+    let missing_drive = ('D'..='Z')
+        .rev()
+        .map(|letter| format!(r"{letter}:\"))
+        .find(|root| std::fs::metadata(root).is_err())
+        .expect("a drive letter that isn't in use");
+    let on_missing_drive = Path::new(&missing_drive).join(r"src\main.cpp");
+    assert!(!file_is_gone(fs.as_ref(), &on_missing_drive).await);
+
+    // A linked folder whose target is away, as when it is on a drive that isn't
+    // plugged in.
+    let link = dir.join("link");
+    let link_target = dir.join("link_target");
+    std::fs::create_dir(&link_target).unwrap();
+    std::fs::write(link_target.join("linked.cpp"), "").unwrap();
+    let output = util::command::new_command("cmd")
+        .args(["/c", "mklink", "/J"])
+        .arg(&link)
+        .arg(&link_target)
+        .output()
+        .await
+        .unwrap();
+    assert!(output.status.success(), "{output:?}");
+    assert!(!file_is_gone(fs.as_ref(), &link.join("linked.cpp")).await);
+    assert!(file_is_gone(fs.as_ref(), &link.join("deleted.cpp")).await);
+    std::fs::remove_dir_all(&link_target).unwrap();
+    assert!(!file_is_gone(fs.as_ref(), &link.join("linked.cpp")).await);
+    assert!(!file_is_gone(fs.as_ref(), &link.join(r"folder\linked.cpp")).await);
+}
+
+// SOLO
+#[test]
+fn test_deleted_file_and_recycle_bin_paths() {
+    for path in [
+        r"C:\$Extend\$Deleted\00040000000A03E76F33F6D4",
+        r"\\?\E:\$Extend\$Deleted\00040000000A03E76F33F6D4",
+        r"c:\$extend\$deleted\0004",
+        "C:/$Extend/$Deleted/0004",
+    ] {
+        assert!(is_ntfs_deleted_file_path(Path::new(path)), "{path}");
+        assert!(!is_recycle_bin_path(Path::new(path)), "{path}");
+    }
+    for path in [
+        r"C:\$Recycle.Bin\S-1-5-21-1-1001\$RFJ9XUR.cpp",
+        r"\\?\E:\$RECYCLE.BIN\S-1-5-21-1-1001\$RFJ9XUR.cpp",
+        r"\\?\UNC\server\share\$RECYCLE.BIN\S-1-5-21-1-1001\$RFJ9XUR.cpp",
+        r"\\server\users\me\Documents\$RECYCLE.BIN\S-1-5-21-1-1001\$RFJ9XUR.cpp",
+    ] {
+        assert!(is_recycle_bin_path(Path::new(path)), "{path}");
+        assert!(!is_ntfs_deleted_file_path(Path::new(path)), "{path}");
+    }
+    for path in [
+        r"C:\src\main.cpp",
+        r"C:\$Extend",
+        r"C:\$Extend\other",
+        r"C:\src\$Extend\$Deleted\0004",
+        r"C:\src\$Recycle.Bin\a.cpp",
+        r"\\server\share\$Extend\$Deleted\0004",
+        r"\\?\UNC\server\share\src\main.cpp",
+        "/tmp/$Extend/$Deleted/0004",
+        "relative/path.cpp",
+    ] {
+        assert!(!is_ntfs_deleted_file_path(Path::new(path)), "{path}");
+        assert!(!is_recycle_bin_path(Path::new(path)), "{path}");
+    }
+}
+
 #[gpui::test]
 #[cfg(target_os = "windows")]
 async fn test_realfs_canonicalize(executor: BackgroundExecutor) {

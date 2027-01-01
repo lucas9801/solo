@@ -8226,8 +8226,11 @@ mod tests {
         let app_state = init_test(cx);
         cx.update(init);
 
-        let first_dir = format!("reload-restore-{}", uuid::Uuid::new_v4());
-        let second_dir = format!("reload-restore-{}", uuid::Uuid::new_v4());
+        // The restored windows are compared in the order of their directories, so
+        // these are sorted before each gets its files.
+        let mut directories = [(); 2].map(|_| format!("reload-restore-{}", uuid::Uuid::new_v4()));
+        directories.sort();
+        let [first_dir, second_dir] = directories;
         app_state
             .fs
             .as_fake()
@@ -8245,11 +8248,8 @@ mod tests {
                 }),
             )
             .await;
-        let mut first_dir = PathBuf::from(path!("/")).join(first_dir);
-        let mut second_dir = PathBuf::from(path!("/")).join(second_dir);
-        if second_dir < first_dir {
-            std::mem::swap(&mut first_dir, &mut second_dir);
-        }
+        let first_dir = PathBuf::from(path!("/")).join(first_dir);
+        let second_dir = PathBuf::from(path!("/")).join(second_dir);
 
         let session_id = cx.read(|cx| app_state.session.read(cx).id().to_owned());
         let first_window = open_test_project_window_with_tabs(
@@ -8349,6 +8349,134 @@ mod tests {
                     vec![rel_path("c.txt").into(), rel_path("d.txt").into()]
                 ),
             ]
+        );
+    }
+
+    /// Goes through `workspace::reload`, and closes the windows as the restart
+    /// it asks for does.
+    async fn close_for_reload(
+        app_state: &Arc<AppState>,
+        window: WindowHandle<MultiWorkspace>,
+        cx: &mut TestAppContext,
+    ) {
+        let session_id = cx.read(|cx| app_state.session.read(cx).id().to_owned());
+        let restart = cx.expect_restart();
+        cx.update(workspace::reload);
+        restart.await.expect("restart was not requested");
+        window
+            .update(cx, |_, window, _| window.remove_window())
+            .expect("workspace window was closed");
+        cx.run_until_parked();
+        cx.update(|cx| {
+            app_state.session.update(cx, |app_session, _cx| {
+                app_session
+                    .replace_session_for_test(session::Session::test_with_old_session(session_id));
+            });
+        });
+    }
+
+    /// Restores the windows closed by [`close_for_reload`], and returns the tabs
+    /// of the only one.
+    async fn restore_tabs_after_reload(
+        app_state: &Arc<AppState>,
+        cx: &mut TestAppContext,
+    ) -> Vec<String> {
+        let mut async_cx = cx.to_async();
+        crate::restore_or_create_workspace(app_state.clone(), &mut async_cx)
+            .await
+            .expect("failed to restore workspaces");
+        cx.run_until_parked();
+
+        cx.read(|cx| {
+            let windows = cx
+                .windows()
+                .into_iter()
+                .filter_map(|window| window.downcast::<MultiWorkspace>())
+                .collect::<Vec<_>>();
+            assert_eq!(windows.len(), 1);
+            windows[0]
+                .read_with(cx, |multi_workspace, cx| {
+                    let workspace = multi_workspace.workspace().read(cx);
+                    workspace
+                        .active_pane()
+                        .read(cx)
+                        .items()
+                        .map(|item| {
+                            item.project_path(cx)
+                                .expect("restored tab should have a project path")
+                                .path
+                                .as_unix_str()
+                                .to_string()
+                        })
+                        .collect()
+                })
+                .expect("restored workspace window was closed")
+        })
+    }
+
+    #[gpui::test]
+    async fn test_reload_restores_tabs_of_files_not_created_yet(cx: &mut TestAppContext) {
+        let app_state = init_test(cx);
+        cx.update(init);
+
+        let directory = PathBuf::from(path!("/")).join(format!("reload-{}", uuid::Uuid::new_v4()));
+        app_state
+            .fs
+            .as_fake()
+            .insert_tree(&directory, json!({ "a.txt": "a" }))
+            .await;
+        let window = open_test_project_window_with_tabs(
+            &app_state,
+            &directory,
+            &[rel_path("a.txt"), rel_path("new.txt")],
+            cx,
+        )
+        .await;
+
+        close_for_reload(&app_state, window, cx).await;
+
+        assert_eq!(
+            restore_tabs_after_reload(&app_state, cx).await,
+            ["a.txt", "new.txt"]
+        );
+    }
+
+    #[gpui::test]
+    async fn test_reload_leaves_out_tabs_of_deleted_files(cx: &mut TestAppContext) {
+        let app_state = init_test(cx);
+        cx.update(init);
+
+        let directory = PathBuf::from(path!("/")).join(format!("reload-{}", uuid::Uuid::new_v4()));
+        app_state
+            .fs
+            .as_fake()
+            .insert_tree(
+                &directory,
+                json!({ "a.txt": "a", "deleted.txt": "b", "c.txt": "c" }),
+            )
+            .await;
+        let window = open_test_project_window_with_tabs(
+            &app_state,
+            &directory,
+            &[
+                rel_path("a.txt"),
+                rel_path("deleted.txt"),
+                rel_path("c.txt"),
+            ],
+            cx,
+        )
+        .await;
+
+        close_for_reload(&app_state, window, cx).await;
+        app_state
+            .fs
+            .remove_file(&directory.join("deleted.txt"), Default::default())
+            .await
+            .expect("failed to delete a file");
+
+        assert_eq!(
+            restore_tabs_after_reload(&app_state, cx).await,
+            ["a.txt", "c.txt"]
         );
     }
 

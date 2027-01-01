@@ -466,7 +466,90 @@ pub struct RealFs {
 }
 
 pub trait FileHandle: Send + Sync + std::fmt::Debug {
+    /// Where the file is now. Fails with [`FileDeleted`] if the file is known to
+    /// be deleted, and with another error if that can't be told.
     fn current_path(&self, fs: &Arc<dyn Fs>) -> Result<PathBuf>;
+}
+
+/// The error of [`FileHandle::current_path`] for a deleted file.
+#[derive(Debug, thiserror::Error)]
+#[error("file was deleted")]
+pub struct FileDeleted;
+
+// SOLO: for telling a deleted file from one that is away for now.
+/// Whether a file is certainly gone: the nearest folder on its path that is
+/// there is a real folder, and the file isn't in it. When its drive, its network
+/// share or what a linked folder leads to can't be reached, the file may still be
+/// there.
+pub async fn file_is_gone(fs: &dyn Fs, abs_path: &Path) -> bool {
+    // Looked up first, because every lookup on a share that is away can wait for
+    // a timeout. It also reconnects an idle network drive.
+    let Some(volume_root) = abs_path.ancestors().last() else {
+        return false;
+    };
+    if !fs.is_dir(volume_root).await || !matches!(fs.metadata(abs_path).await, Ok(None)) {
+        return false;
+    }
+    for folder in abs_path.ancestors().skip(1) {
+        match fs.metadata(folder).await {
+            Ok(None) => {}
+            // Looked up once more, in case the drive was away for a moment.
+            Ok(Some(metadata)) if metadata.is_dir => {
+                return matches!(fs.metadata(abs_path).await, Ok(None));
+            }
+            Ok(Some(_)) | Err(_) => return false,
+        }
+    }
+    false
+}
+
+// SOLO: Windows paths a file ends up at when it is deleted rather than moved.
+/// The path's components below a drive letter's root (`C:\`, `\\?\C:\`), or
+/// `None` when it isn't such a path. Parsed as text so the result is the same
+/// on every platform.
+fn windows_drive_relative_components(path: &Path) -> Option<impl Iterator<Item = &str>> {
+    let path = path.to_str()?;
+    let path = path.strip_prefix(r"\\?\").unwrap_or(path);
+    let bytes = path.as_bytes();
+    if bytes.len() < 3
+        || !bytes[0].is_ascii_alphabetic()
+        || bytes[1] != b':'
+        || !matches!(bytes[2], b'\\' | b'/')
+    {
+        return None;
+    }
+    Some(
+        path[3..]
+            .split(['\\', '/'])
+            .filter(|component| !component.is_empty()),
+    )
+}
+
+/// Whether `path` is in an NTFS volume's `$Extend\$Deleted` directory. A file
+/// deleted while a handle to it is still open is moved there (under a
+/// generated name) until the last handle closes, so a handle that reports
+/// such a path is holding a deleted file.
+pub fn is_ntfs_deleted_file_path(path: &Path) -> bool {
+    windows_drive_relative_components(path).is_some_and(|mut components| {
+        components
+            .next()
+            .is_some_and(|c| c.eq_ignore_ascii_case("$Extend"))
+            && components
+                .next()
+                .is_some_and(|c| c.eq_ignore_ascii_case("$Deleted"))
+    })
+}
+
+/// Whether `path` is in a Recycle Bin, where Explorer's Delete moves files: at
+/// the root of a drive (`<drive>:\$Recycle.Bin`), or in any folder of a network
+/// share, as a user folder kept on a share has its own.
+pub fn is_recycle_bin_path(path: &Path) -> bool {
+    let is_recycle_bin = |component: &str| component.eq_ignore_ascii_case("$Recycle.Bin");
+    if let Some(mut components) = windows_drive_relative_components(path) {
+        return components.next().is_some_and(is_recycle_bin);
+    }
+    path.to_str()
+        .is_some_and(|path| path.starts_with(r"\\") && path.split(['\\', '/']).any(is_recycle_bin))
 }
 
 impl FileHandle for std::fs::File {
@@ -499,7 +582,7 @@ impl FileHandle for std::fs::File {
             .file_name()
             .is_some_and(|f| f.to_string_lossy().ends_with(" (deleted)"))
         {
-            anyhow::bail!("file was deleted")
+            anyhow::bail!(FileDeleted)
         };
 
         Ok(new_path)
@@ -534,10 +617,31 @@ impl FileHandle for std::fs::File {
 
         use windows::Win32::Foundation::HANDLE;
         use windows::Win32::Storage::FileSystem::{
-            FILE_NAME_NORMALIZED, GetFinalPathNameByHandleW,
+            FILE_NAME_NORMALIZED, FILE_STANDARD_INFO, FileStandardInfo,
+            GetFileInformationByHandleEx, GetFinalPathNameByHandleW,
         };
 
         let handle = HANDLE(self.as_raw_handle() as _);
+
+        // SOLO: a file deleted while this handle is open isn't gone yet: NTFS
+        // moves it to `$Extend\$Deleted` (or, with the older semantics, leaves
+        // it in place) until the handle closes, and the path below would report
+        // it as moved there. The handle itself says it is being deleted; that
+        // holds even when another hard link to the file remains.
+        let mut standard_info = FILE_STANDARD_INFO::default();
+        // SAFETY: the buffer is a FILE_STANDARD_INFO of the size passed.
+        let standard_info_result = unsafe {
+            GetFileInformationByHandleEx(
+                handle,
+                FileStandardInfo,
+                (&raw mut standard_info).cast(),
+                std::mem::size_of::<FILE_STANDARD_INFO>() as u32,
+            )
+        };
+        match standard_info_result {
+            Ok(()) => anyhow::ensure!(!standard_info.DeletePending, FileDeleted),
+            Err(error) => log::debug!("could not query the file handle's delete state: {error}"),
+        }
 
         // Query required buffer size (in wide chars)
         let required_len =
@@ -557,7 +661,10 @@ impl FileHandle for std::fs::File {
 
         let os_str: OsString = OsString::from_wide(&buf[..written as usize]);
         anyhow::ensure!(!os_str.is_empty(), "Could find a path for the file handle");
-        Ok(PathBuf::from(os_str))
+        let path = PathBuf::from(os_str);
+        // SOLO: in case the delete state couldn't be read above.
+        anyhow::ensure!(!is_ntfs_deleted_file_path(&path), FileDeleted);
+        Ok(path)
     }
 }
 
@@ -1473,6 +1580,8 @@ struct FakeFsState {
     trash: Mutex<SlotMap<TrashId, (TrashedEntry, FakeFsEntry)>>,
     remove_dir_errors: std::collections::HashMap<PathBuf, String>,
     case_sensitive: bool,
+    unreachable: bool,
+    times_unreachable: usize,
 }
 
 /// The kernel's side of file watching, as far as the real watcher code above
@@ -1587,6 +1696,9 @@ impl FakeFsState {
     }
 
     fn canonicalize(&self, target: &Path, follow_symlink: bool) -> Option<PathBuf> {
+        if self.unreachable {
+            return None;
+        }
         let mut canonical_path = PathBuf::new();
         let mut path = target.to_path_buf();
         let mut entry_stack = Vec::new();
@@ -1869,6 +1981,8 @@ impl FakeFs {
             trash: Mutex::new(SlotMap::with_key()),
             remove_dir_errors: Default::default(),
             case_sensitive: true,
+            unreachable: false,
+            times_unreachable: 0,
         }));
         let native_watcher = fs_watcher::OsWatcher::with_backend(
             fs_watcher::OsWatcherKind::Native,
@@ -1908,6 +2022,18 @@ impl FakeFs {
     /// Configures whether the fake filesystem reports as case-sensitive.
     pub fn set_case_sensitive(&self, case_sensitive: bool) {
         self.state.lock().case_sensitive = case_sensitive;
+    }
+
+    // SOLO: for files that are away, not deleted.
+    /// Makes every path look missing, the root included, as on a drive that is
+    /// unplugged or a network share that can't be reached. Handles opened before
+    /// stay unusable when it is back.
+    pub fn set_unreachable(&self, unreachable: bool) {
+        let mut state = self.state.lock();
+        state.unreachable = unreachable;
+        if unreachable {
+            state.times_unreachable += 1;
+        }
     }
 
     pub fn set_next_mtime(&self, next_mtime: SystemTime) {
@@ -2968,6 +3094,7 @@ impl FakeFsEntry {
 #[derive(Debug)]
 struct FakeHandle {
     inode: u64,
+    times_unreachable: usize,
 }
 
 #[cfg(feature = "test-support")]
@@ -2975,6 +3102,10 @@ impl FileHandle for FakeHandle {
     fn current_path(&self, fs: &Arc<dyn Fs>) -> Result<PathBuf> {
         let fs = fs.as_fake();
         let state = fs.state.lock();
+        anyhow::ensure!(
+            !state.unreachable && self.times_unreachable == state.times_unreachable,
+            "fake fd target can't be reached"
+        );
         let mut queue = collections::VecDeque::new();
         queue.push_back((PathBuf::from(util::path!("/")), &state.root));
         while let Some((path, entry)) = queue.pop_front() {
@@ -2992,7 +3123,7 @@ impl FileHandle for FakeHandle {
                 _ => {}
             }
         }
-        anyhow::bail!("fake fd target not found")
+        anyhow::bail!(FileDeleted)
     }
 }
 
@@ -3290,7 +3421,10 @@ impl Fs for FakeFs {
             FakeFsEntry::Dir { inode, .. } => *inode,
             _ => unreachable!(),
         };
-        Ok(Arc::new(FakeHandle { inode }))
+        Ok(Arc::new(FakeHandle {
+            inode,
+            times_unreachable: state.times_unreachable,
+        }))
     }
 
     async fn load(&self, path: &Path) -> Result<String> {

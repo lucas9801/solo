@@ -6541,6 +6541,7 @@ async fn test_single_file_worktree_deleted(cx: &mut TestAppContext) {
     tree.read_with(cx, |tree, _| {
         assert!(tree.is_single_file(), "Should be a single-file worktree");
         assert_eq!(tree.abs_path().as_ref(), Path::new("/root/test.txt"));
+        assert!(tree.as_local().unwrap().has_root_file_handle());
     });
 
     // Delete the file
@@ -6571,6 +6572,495 @@ async fn test_single_file_worktree_deleted(cx: &mut TestAppContext) {
     assert!(
         deleted_event_received.get(),
         "Should receive Deleted event when single-file worktree root is deleted"
+    );
+    // SOLO: the root entry goes too, so the file's buffer is marked deleted,
+    // and so does the handle on the deleted file.
+    tree.read_with(cx, |tree, _| {
+        assert_eq!(tree.abs_path().as_ref(), Path::new("/root/test.txt"));
+        assert!(tree.root_entry().is_none());
+        assert!(!tree.as_local().unwrap().has_root_file_handle());
+    });
+}
+
+// SOLO: a tab with unsaved changes whose file is gone is restored on a
+// worktree made for the missing file, and loading its buffer refreshes that
+// worktree.
+#[gpui::test]
+async fn test_single_file_worktree_refresh_when_root_is_gone(cx: &mut TestAppContext) {
+    init_test(cx);
+    let fs = FakeFs::new(cx.background_executor.clone());
+    fs.insert_tree("/root", json!({ "other.txt": "content" }))
+        .await;
+
+    let tree = Worktree::local(
+        Path::new("/root/gone.txt"),
+        true,
+        fs.clone(),
+        Default::default(),
+        true,
+        WorktreeId::from_proto(0),
+        &mut cx.to_async(),
+    )
+    .await
+    .unwrap();
+    cx.read(|cx| tree.read(cx).as_local().unwrap().scan_complete())
+        .await;
+    tree.read_with(cx, |tree, _| {
+        assert!(tree.is_single_file());
+        assert!(tree.root_entry().is_none());
+        assert!(!tree.as_local().unwrap().has_root_file_handle());
+    });
+
+    let mut refreshed = tree.read_with(cx, |tree, _| {
+        tree.as_local()
+            .unwrap()
+            .manually_refresh_entries_for_paths(vec![RelPath::empty_arc()])
+    });
+    refreshed.recv().await;
+    cx.background_executor.run_until_parked();
+
+    tree.read_with(cx, |tree, _| {
+        assert_eq!(tree.abs_path().as_ref(), Path::new("/root/gone.txt"));
+        assert!(tree.root_entry().is_none());
+    });
+}
+
+/// Whether the worktree reported its root deleted, from now on.
+fn watch_for_deleted_event(tree: &Entity<Worktree>, cx: &mut TestAppContext) -> Rc<Cell<bool>> {
+    let deleted = Rc::new(Cell::new(false));
+    cx.update({
+        let deleted = deleted.clone();
+        |cx| {
+            cx.subscribe(tree, move |_, event, _| {
+                if matches!(event, Event::Deleted) {
+                    deleted.set(true);
+                }
+            })
+            .detach()
+        }
+    });
+    deleted
+}
+
+// SOLO: an opened file whose drive or network share is away isn't deleted.
+async fn single_file_worktree_for_fake_file(
+    file_path: &str,
+    cx: &mut TestAppContext,
+) -> (Arc<FakeFs>, Entity<Worktree>, Rc<Cell<bool>>) {
+    let fs = FakeFs::new(cx.background_executor.clone());
+    fs.create_dir(Path::new(file_path).parent().unwrap())
+        .await
+        .unwrap();
+    fs.insert_file(file_path, "content".into()).await;
+    let tree = Worktree::local(
+        Path::new(file_path),
+        true,
+        fs.clone(),
+        Default::default(),
+        true,
+        WorktreeId::from_proto(0),
+        &mut cx.to_async(),
+    )
+    .await
+    .unwrap();
+    cx.read(|cx| tree.read(cx).as_local().unwrap().scan_complete())
+        .await;
+    let deleted = watch_for_deleted_event(&tree, cx);
+    (fs, tree, deleted)
+}
+
+fn wait_for_root_path_check(cx: &mut TestAppContext) {
+    cx.background_executor.run_until_parked();
+    cx.background_executor
+        .advance_clock(worktree::ROOT_PATH_CHECK_INTERVAL);
+    cx.background_executor.run_until_parked();
+}
+
+#[gpui::test]
+async fn test_single_file_worktree_keeps_a_file_that_is_away(cx: &mut TestAppContext) {
+    init_test(cx);
+    let file_path = path!("/test.txt");
+    let (fs, tree, deleted) = single_file_worktree_for_fake_file(file_path, cx).await;
+
+    // The watcher of a drive that went away reports nothing, also once it is back.
+    fs.pause_events();
+    fs.set_unreachable(true);
+    wait_for_root_path_check(cx);
+    wait_for_root_path_check(cx);
+    assert!(!deleted.get(), "a file that is away was taken as deleted");
+    tree.read_with(cx, |tree, _| {
+        assert_eq!(tree.abs_path().as_ref(), Path::new(file_path));
+        assert!(tree.root_entry().is_some());
+        assert!(tree.as_local().unwrap().has_root_file_handle());
+    });
+
+    fs.set_unreachable(false);
+    fs.write(Path::new(file_path), b"changed while away")
+        .await
+        .unwrap();
+    wait_for_root_path_check(cx);
+    assert!(!deleted.get());
+    tree.read_with(cx, |tree, _| {
+        assert_eq!(
+            tree.root_entry().unwrap().size,
+            "changed while away".len() as u64
+        );
+    });
+
+    // It is still followed.
+    let renamed_path = path!("/renamed.txt");
+    fs.rename(
+        Path::new(file_path),
+        Path::new(renamed_path),
+        Default::default(),
+    )
+    .await
+    .unwrap();
+    wait_for_root_path_check(cx);
+    tree.read_with(cx, |tree, _| {
+        assert_eq!(tree.abs_path().as_ref(), Path::new(renamed_path));
+    });
+}
+
+#[gpui::test]
+async fn test_single_file_worktree_notices_a_file_deleted_while_away(cx: &mut TestAppContext) {
+    init_test(cx);
+    let file_path = path!("/test.txt");
+    let (fs, tree, deleted) = single_file_worktree_for_fake_file(file_path, cx).await;
+
+    fs.pause_events();
+    fs.set_unreachable(true);
+    wait_for_root_path_check(cx);
+    assert!(!deleted.get(), "a file that is away was taken as deleted");
+
+    fs.set_unreachable(false);
+    fs.remove_file(Path::new(file_path), Default::default())
+        .await
+        .unwrap();
+    wait_for_root_path_check(cx);
+    assert!(deleted.get(), "the deletion wasn't noticed");
+    tree.read_with(cx, |tree, _| {
+        assert_eq!(tree.abs_path().as_ref(), Path::new(file_path));
+        assert!(tree.root_entry().is_none());
+    });
+}
+
+#[gpui::test]
+async fn test_single_file_worktree_picks_up_a_file_created_again(cx: &mut TestAppContext) {
+    init_test(cx);
+    let file_path = path!("/test.txt");
+    let renamed_path = path!("/renamed.txt");
+
+    for (case, events_arrive, created_at_once) in [
+        ("reported by the watcher", true, false),
+        ("missed by the watcher", false, false),
+        ("before the deletion was seen", true, true),
+    ] {
+        let (fs, tree, deleted) = single_file_worktree_for_fake_file(file_path, cx).await;
+        if !events_arrive {
+            fs.pause_events();
+        }
+
+        fs.remove_file(Path::new(file_path), Default::default())
+            .await
+            .unwrap();
+        if !created_at_once {
+            wait_for_root_path_check(cx);
+            assert!(deleted.get(), "{case}");
+            tree.read_with(cx, |tree, _| assert!(tree.root_entry().is_none(), "{case}"));
+        }
+
+        fs.insert_file(file_path, "created again".into()).await;
+        wait_for_root_path_check(cx);
+        tree.read_with(cx, |tree, _| {
+            let entry = tree.root_entry();
+            assert_eq!(
+                entry.map(|entry| entry.size),
+                Some("created again".len() as u64),
+                "{case}"
+            );
+        });
+
+        // It is followed again, like a file that was never deleted.
+        fs.rename(
+            Path::new(file_path),
+            Path::new(renamed_path),
+            Default::default(),
+        )
+        .await
+        .unwrap();
+        wait_for_root_path_check(cx);
+        tree.read_with(cx, |tree, _| {
+            assert_eq!(tree.abs_path().as_ref(), Path::new(renamed_path), "{case}");
+        });
+    }
+}
+
+#[gpui::test]
+async fn test_single_file_worktree_notices_a_second_deletion(cx: &mut TestAppContext) {
+    init_test(cx);
+    let file_path = path!("/test.txt");
+    let (fs, tree, deleted) = single_file_worktree_for_fake_file(file_path, cx).await;
+
+    fs.pause_events();
+    fs.remove_file(Path::new(file_path), Default::default())
+        .await
+        .unwrap();
+    wait_for_root_path_check(cx);
+    assert!(deleted.replace(false));
+
+    // Created again by a save, which refreshes the worktree, and deleted again
+    // before the next check.
+    fs.insert_file(file_path, "saved again".into()).await;
+    let mut refreshed = tree.read_with(cx, |tree, _| {
+        tree.as_local()
+            .unwrap()
+            .manually_refresh_entries_for_paths(vec![RelPath::empty_arc()])
+    });
+    refreshed.recv().await;
+    tree.read_with(cx, |tree, _| assert!(tree.root_entry().is_some()));
+    fs.remove_file(Path::new(file_path), Default::default())
+        .await
+        .unwrap();
+    wait_for_root_path_check(cx);
+    assert!(deleted.get(), "the second deletion wasn't noticed");
+    tree.read_with(cx, |tree, _| assert!(tree.root_entry().is_none()));
+}
+
+// A link whose target was moved to the Recycle Bin is still there itself, so its
+// path doesn't tell that the file was deleted. FakeFs reports such a link as
+// missing; a file in place of the folder leaves the path as unclear.
+#[cfg(target_os = "windows")]
+#[gpui::test]
+async fn test_single_file_worktree_recycled_when_its_path_is_unclear(cx: &mut TestAppContext) {
+    init_test(cx);
+    let folder = Path::new(r"C:\folder");
+    let file_path = r"C:\folder\test.txt";
+    let (fs, tree, deleted) = single_file_worktree_for_fake_file(file_path, cx).await;
+
+    fs.pause_events();
+    fs.rename(
+        Path::new(file_path),
+        Path::new(r"C:\$Recycle.Bin\S-1-5-21-1-1001\$RFJ9XUR.txt"),
+        fs::RenameOptions {
+            create_parents: true,
+            ..Default::default()
+        },
+    )
+    .await
+    .unwrap();
+    fs.remove_dir(folder, Default::default()).await.unwrap();
+    fs.insert_file(folder, "".into()).await;
+    wait_for_root_path_check(cx);
+
+    assert!(deleted.get(), "the deletion wasn't noticed");
+    tree.read_with(cx, |tree, _| {
+        assert_eq!(tree.abs_path().as_ref(), Path::new(file_path));
+        assert!(tree.root_entry().is_none());
+    });
+}
+
+// SOLO: real Windows file system. A file deleted while a handle to it is
+// open is reported by that handle under `$Extend\$Deleted`, and Explorer's
+// Delete moves it to `$Recycle.Bin`; neither is a new location to follow.
+#[cfg(target_os = "windows")]
+async fn single_file_worktree_for_real_file(
+    cx: &mut TestAppContext,
+) -> (
+    TempTree,
+    PathBuf,
+    Arc<RealFs>,
+    Entity<Worktree>,
+    Rc<Cell<bool>>,
+) {
+    cx.executor().allow_parking();
+    init_test(cx);
+    let dir = TempTree::new(json!({ "main.cpp": "int main() {}\n" }));
+    // A plain `C:\...` path, as Solo opens files (TempTree's has `\\?\`).
+    let file_path = util::paths::SanitizedPath::new(&dir.path().join("main.cpp"))
+        .as_path()
+        .to_path_buf();
+    let fs = RealFs::new(None, cx.executor());
+    let tree = Worktree::local(
+        file_path.as_path(),
+        true,
+        fs.clone(),
+        Default::default(),
+        true,
+        WorktreeId::from_proto(0),
+        &mut cx.to_async(),
+    )
+    .await
+    .unwrap();
+    cx.read(|cx| tree.read(cx).as_local().unwrap().scan_complete())
+        .await;
+    tree.read_with(cx, |tree, _| {
+        assert!(tree.is_single_file());
+        assert!(tree.root_entry().is_some());
+    });
+
+    let deleted = watch_for_deleted_event(&tree, cx);
+    (dir, file_path, fs, tree, deleted)
+}
+
+/// Waits up to 30 seconds for the worktree to report its root deleted, and
+/// returns whether it did.
+#[cfg(target_os = "windows")]
+async fn wait_for_deleted_event(cx: &mut TestAppContext, deleted: &Cell<bool>) -> bool {
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(30);
+    while !deleted.get() {
+        if std::time::Instant::now() >= deadline {
+            return false;
+        }
+        cx.background_executor
+            .timer(std::time::Duration::from_millis(10))
+            .await;
+    }
+    true
+}
+
+#[cfg(target_os = "windows")]
+#[gpui::test]
+async fn test_real_fs_single_file_worktree_deleted(cx: &mut TestAppContext) {
+    let (_dir, file_path, _fs, tree, deleted) = single_file_worktree_for_real_file(cx).await;
+    let abs_path_before = tree.read_with(cx, |tree, _| tree.abs_path());
+
+    // What `del` in a terminal does.
+    std::fs::remove_file(&file_path).unwrap();
+    assert!(
+        wait_for_deleted_event(cx, &deleted).await,
+        "the worktree didn't report its root as deleted"
+    );
+
+    tree.read_with(cx, |tree, _| {
+        assert_eq!(tree.abs_path(), abs_path_before);
+        assert_eq!(tree.root_name().as_unix_str(), "main.cpp");
+        assert!(tree.root_entry().is_none());
+    });
+}
+
+/// Waits up to 30 seconds for the worktree to be as expected, and returns
+/// whether it was.
+#[cfg(target_os = "windows")]
+async fn wait_for_worktree(
+    cx: &mut TestAppContext,
+    tree: &Entity<Worktree>,
+    is_as_expected: impl Fn(&Worktree) -> bool,
+) -> bool {
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(30);
+    while !tree.read_with(cx, |tree, _| is_as_expected(tree)) {
+        if std::time::Instant::now() >= deadline {
+            return false;
+        }
+        cx.background_executor
+            .timer(std::time::Duration::from_millis(10))
+            .await;
+    }
+    true
+}
+
+// Many programs save by writing a temporary file and renaming it over the old
+// one. The handle the worktree had is then one on a deleted file.
+#[cfg(target_os = "windows")]
+#[gpui::test]
+async fn test_real_fs_single_file_worktree_renamed_after_atomic_save(cx: &mut TestAppContext) {
+    let (_dir, file_path, _fs, tree, deleted) = single_file_worktree_for_real_file(cx).await;
+
+    let saved = "int main() { return 1; }\n";
+    let temporary_path = file_path.with_file_name("main.cpp.tmp");
+    std::fs::write(&temporary_path, saved).unwrap();
+    std::fs::rename(&temporary_path, &file_path).unwrap();
+    assert!(
+        wait_for_worktree(cx, &tree, |tree| {
+            tree.root_entry()
+                .is_some_and(|entry| entry.size == saved.len() as u64)
+        })
+        .await,
+        "the worktree didn't read the saved file"
+    );
+
+    let renamed_path = file_path.with_file_name("renamed.cpp");
+    std::fs::rename(&file_path, &renamed_path).unwrap();
+    assert!(
+        wait_for_worktree(cx, &tree, |tree| {
+            tree.abs_path().as_ref() == renamed_path.as_path() && tree.root_entry().is_some()
+        })
+        .await,
+        "the worktree didn't follow the rename: {:?}",
+        tree.read_with(cx, |tree, _| tree.abs_path())
+    );
+    assert!(!deleted.get());
+}
+
+#[cfg(target_os = "windows")]
+fn is_in_recycle_bin(path: &Path) -> bool {
+    path.components()
+        .any(|component| component.as_os_str().eq_ignore_ascii_case("$Recycle.Bin"))
+}
+
+/// Deletes the test's own file from the Recycle Bin when dropped, also when
+/// the test fails: the `$R<id>` file the file became and the `$I<id>` record
+/// next to it. Nothing else in the Recycle Bin is touched.
+#[cfg(target_os = "windows")]
+struct RecycledFileCleanup(Option<PathBuf>);
+
+#[cfg(target_os = "windows")]
+impl Drop for RecycledFileCleanup {
+    fn drop(&mut self) {
+        let Some(recycled) = self.0.take() else {
+            return;
+        };
+        let Some(name) = recycled.file_name().and_then(|name| name.to_str()) else {
+            return;
+        };
+        let Some(id) = name.strip_prefix("$R") else {
+            return;
+        };
+        if !is_in_recycle_bin(&recycled) {
+            return;
+        }
+        let record = recycled.with_file_name(format!("$I{id}"));
+        std::fs::remove_file(&recycled).ok();
+        std::fs::remove_file(&record).ok();
+    }
+}
+
+// Moves a temporary file to the real Recycle Bin (and deletes it from there
+// afterwards), so it only runs with SOLO_TEST_RECYCLE_BIN set.
+#[cfg(target_os = "windows")]
+#[gpui::test]
+async fn test_real_fs_single_file_worktree_moved_to_recycle_bin(cx: &mut TestAppContext) {
+    if std::env::var_os("SOLO_TEST_RECYCLE_BIN").is_none() {
+        eprintln!("skipped: set SOLO_TEST_RECYCLE_BIN=1 to run it");
+        return;
+    }
+    let (_dir, file_path, fs, tree, deleted) = single_file_worktree_for_real_file(cx).await;
+    let abs_path_before = tree.read_with(cx, |tree, _| tree.abs_path());
+    // A handle of the test's own, to find the file in the Recycle Bin.
+    let handle = fs.open_handle(&file_path).await.unwrap();
+    let mut cleanup = RecycledFileCleanup(None);
+
+    // What Explorer's Delete does.
+    fs.trash(&file_path, Default::default()).await.unwrap();
+    let dyn_fs: Arc<dyn Fs> = fs;
+    cleanup.0 = handle.current_path(&dyn_fs).ok();
+    let recycled = cleanup.0.clone();
+    let reported = wait_for_deleted_event(cx, &deleted).await;
+
+    assert!(
+        recycled.as_deref().is_some_and(is_in_recycle_bin),
+        "the file wasn't found in the Recycle Bin: {recycled:?}"
+    );
+    assert!(reported, "the worktree didn't report its root as deleted");
+    tree.read_with(cx, |tree, _| {
+        assert_eq!(tree.abs_path(), abs_path_before);
+        assert_eq!(tree.root_name().as_unix_str(), "main.cpp");
+        assert!(tree.root_entry().is_none());
+    });
+    drop(cleanup);
+    assert!(
+        recycled.is_some_and(|recycled| !recycled.exists()),
+        "the test's file is still in the Recycle Bin"
     );
 }
 
