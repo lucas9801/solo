@@ -1926,6 +1926,9 @@ fn subscribe_for_terminal_events(
                 Event::AgentResponse(response) => {
                     terminal_view.agent_response_reported(response, cx)
                 }
+                Event::AgentContextReported(report) => {
+                    terminal_view.agent_context_reported(report, cx)
+                }
                 Event::AgentModelSwitched(switch) => {
                     terminal_view.agent_model_switched(switch.clone(), cx)
                 }
@@ -1933,6 +1936,7 @@ fn subscribe_for_terminal_events(
                     terminal_view.agent_resume_session_resumed(session_id, cx)
                 }
                 Event::AgentHooks { agent, hooked } => {
+                    terminal_view.agent_session_hooks_known(*hooked, cx);
                     terminal_view.agent_resume_hooks_known(agent, *hooked, cx)
                 }
                 Event::DevServerStarted(server) => {

@@ -99,11 +99,6 @@ impl AgentAdapter for Codex {
     fn parse_line(&self, line: &str) -> Vec<TranscriptEntry> {
         parse_line(line)
     }
-
-    fn context_window(&self, _model: &str) -> Option<u64> {
-        // Codex records it with the usage (`model_context_window`).
-        None
-    }
 }
 
 fn sessions_dir() -> Option<PathBuf> {

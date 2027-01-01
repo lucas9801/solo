@@ -12,6 +12,7 @@
 //! in the background.
 
 mod claude_code;
+mod claude_context;
 mod codex;
 pub mod codex_otel;
 pub mod copilot_otel;
@@ -27,6 +28,10 @@ use std::{
 use collections::HashMap;
 
 pub use claude_code::ClaudeCode;
+use claude_context::ContextRules;
+pub use claude_context::{
+    ContextReport, ReportedContext, SessionLaunch, command_arguments, split_command_line,
+};
 pub use codex::Codex;
 pub use live::{AgentSession, AgentSessionEvent};
 pub use response_timing::{ResponseSummary, ResponseTiming, ResponseTimings};
@@ -72,6 +77,28 @@ fn program_name(command: &str) -> Option<String> {
     let program = command.split_whitespace().next()?.trim_matches(['"', '\'']);
     let name = Path::new(program).file_stem()?.to_string_lossy();
     Some(name.to_lowercase())
+}
+
+/// SOLO: Whether `path` names a network location (`\\server\share`,
+/// `//server/share`, `\\?\UNC\...`) or a device (`\\.\...`), where looking
+/// at it could connect to another machine. Drive letters mapped to network
+/// shares aren't detected here.
+pub fn is_network_path(path: &Path) -> bool {
+    let text = path.to_string_lossy();
+    let bytes = text.as_bytes();
+    let is_separator = |byte: u8| byte == b'\\' || byte == b'/';
+    if bytes.len() < 2 || !is_separator(bytes[0]) || !is_separator(bytes[1]) {
+        return false;
+    }
+    // `\\?\C:\...` is a local path in verbatim form.
+    let rest = &text[2..];
+    match rest.strip_prefix("?\\").or_else(|| rest.strip_prefix("?/")) {
+        Some(verbatim) => {
+            let verbatim = verbatim.as_bytes();
+            !(verbatim.len() >= 2 && verbatim[0].is_ascii_alphabetic() && verbatim[1] == b':')
+        }
+        None => true,
+    }
 }
 
 /// SOLO: a prompt's text with an `[image]` marker for each of its `images`
@@ -153,9 +180,6 @@ pub trait AgentAdapter: Send + Sync + 'static {
 
     /// The entries in one line of a transcript; none for lines it doesn't know.
     fn parse_line(&self, line: &str) -> Vec<TranscriptEntry>;
-
-    /// How many tokens of context `model` takes, when known for sure.
-    fn context_window(&self, model: &str) -> Option<u64>;
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -315,6 +339,12 @@ pub enum TranscriptEntry {
         model: Option<String>,
         context_window: Option<u64>,
     },
+    /// SOLO: the version of the agent that recorded what follows (Claude
+    /// Code's).
+    AgentVersion(String),
+    /// SOLO: the session ran a command that can save the settings it goes by
+    /// (Claude Code's `/autocompact`, `/config`).
+    SettingsCommand,
     /// SOLO: a model request was sent (Claude Code's `api-request` entries).
     RequestStarted {
         request_id: String,
@@ -411,7 +441,9 @@ pub struct UsageSummary {
     pub context_tokens: Option<u64>,
     /// The main conversation's last model.
     pub model: Option<String>,
-    /// How many tokens of context the model takes, when known for sure.
+    /// How many tokens of context there's room for, when known for sure: up
+    /// to where Claude Code compacts the conversation, or what Codex records
+    /// for its model.
     pub context_window: Option<u64>,
 }
 
@@ -460,9 +492,10 @@ pub struct SessionState {
     /// Each request's usage and the turn it was in.
     request_usage: HashMap<String, (TokenUsage, usize)>,
     turn: usize,
-    /// The context window the agent recorded, for models the adapter doesn't
-    /// know.
+    /// The context window Codex recorded.
     recorded_context_window: Option<u64>,
+    /// SOLO: what decides the context window of Claude Code's models.
+    context_rules: ContextRules,
     /// SOLO: how fast the model answered each request, when the transcript
     /// tells (Claude Code's does).
     pub responses: ResponseTimings,
@@ -488,6 +521,7 @@ impl SessionState {
             request_usage: HashMap::default(),
             turn: 0,
             recorded_context_window: None,
+            context_rules: ContextRules::default(),
             responses: ResponseTimings::default(),
             effort: None,
             blocked_requests: HashMap::default(),
@@ -601,6 +635,7 @@ impl SessionState {
             TranscriptEntry::ReportedUsage(reported) => self.reported_usage = Some(reported),
             TranscriptEntry::Compacted { tokens_after } => {
                 self.usage.context_tokens = tokens_after;
+                self.refresh_context_window();
             }
             TranscriptEntry::ModelInfo {
                 model,
@@ -612,13 +647,11 @@ impl SessionState {
                 if let Some(model) = model {
                     self.usage.model = Some(model);
                 }
-                self.usage.context_window = self
-                    .usage
-                    .model
-                    .as_deref()
-                    .and_then(|model| self.agent.adapter().context_window(model))
-                    .or(self.recorded_context_window);
+                self.usage.context_window = self.recorded_context_window;
             }
+            TranscriptEntry::AgentVersion(version) => self.context_rules.set_version(&version),
+            // `AgentSession` reads the settings again.
+            TranscriptEntry::SettingsCommand => {}
             TranscriptEntry::RequestStarted { request_id, at_ms } => {
                 let request = self.blocked_requests.entry(request_id.clone()).or_default();
                 request.started_at_ms = Some(at_ms);
@@ -759,11 +792,7 @@ impl SessionState {
         let context_tokens = usage.total_input();
         self.usage.context_tokens = Some(context_tokens);
         if let Some(model) = model {
-            self.usage.context_window = self
-                .agent
-                .adapter()
-                .context_window(&model)
-                .or(self.recorded_context_window);
+            self.usage.context_window = self.recorded_context_window;
             self.usage.model = Some(model);
         } else if self.usage.context_window.is_none() {
             self.usage.context_window = self.recorded_context_window;
@@ -777,24 +806,32 @@ impl SessionState {
         {
             self.usage.context_window = None;
         }
+        self.refresh_context_window();
+    }
+
+    /// SOLO: works out Claude Code's context window again, once the model,
+    /// the context or what else decides it changed. Codex records its own.
+    fn refresh_context_window(&mut self) {
+        if self.agent != AgentKind::ClaudeCode {
+            return;
+        }
+        let used = self.usage.context_tokens.unwrap_or(0);
+        self.usage.context_window = self
+            .usage
+            .model
+            .as_deref()
+            .and_then(|model| self.context_rules.window(model, used));
     }
 
     /// SOLO: the agent switched the main conversation to `model` (Claude
     /// Code's `PostModelSwitch` hook), before any answer from it is recorded
     /// (G89): the same context, in the new model's window. A context larger
-    /// than the window the model is known to take leaves the window unknown,
-    /// as for an answer.
+    /// than the model is known to take leaves the window unknown, as for an
+    /// answer.
     pub fn switch_model(&mut self, model: String) {
-        self.usage.context_window = self
-            .agent
-            .adapter()
-            .context_window(&model)
-            .filter(|window| {
-                self.usage
-                    .context_tokens
-                    .is_none_or(|tokens| tokens <= *window)
-            });
         self.usage.model = Some(model);
+        self.usage.context_window = None;
+        self.refresh_context_window();
     }
 
     /// SOLO: when the request `request_id` was sent, in milliseconds since

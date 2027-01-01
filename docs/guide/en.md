@@ -171,7 +171,14 @@ breathing ring, **waiting for you**; green, **done, not seen yet** (a turn
 finished while you weren't looking); a turning blue ring, **working**; a gray
 hollow circle, **idle**; a gray dash, **exited**. The title is the session's
 (or the agent's name), followed by a ring and percentage of how full the
-context is: gray below 80%, yellow to 95%, red above. Hovering over the tab
+context is: gray below 80%, yellow to 95%, red above. For Claude Code, that's
+out of its auto-compact window, the size at which it compacts the conversation
+(400K tokens by default on the models that take 1M, or what `/autocompact`,
+`--autocompact`, `CLAUDE_CODE_AUTO_COMPACT_WINDOW` or its settings say), or
+out of the model's limit when auto-compaction is off or the conversation has
+grown past that window. Solo reads managed settings only from their files, not
+those set through the registry or macOS profiles or sent by the server, so
+with these the percentage can differ from Claude Code's. Hovering over the tab
 shows a card with the status, agent, model and reasoning effort, the context,
 the directory, branch and command, the tokens and time of the turn and the
 session, and how fast the model answers: the time to the first token and the
@@ -222,7 +229,7 @@ it every 200 ms rather than every second.
 
 After `/model` (Claude Code 2.1.251 or later) or `/effort` in Claude Code,
 the bar shows the new model and effort at once, with the context out of the
-new model's window and the same tokens; the next answer in the transcript to
+new model's auto-compact window and the same tokens; the next answer in the transcript to
 a message sent after the switch, or any answer on the model switched to,
 then has the last word. The model comes from the `PostModelSwitch` hook Solo
 gives Claude Code, which prints nothing, so Claude doesn't see it.

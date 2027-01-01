@@ -183,6 +183,30 @@ the measurements `key=value` pairs separated by `,`
 (`first_token_ms=812,output_tokens=640,generation_ms=5120,effort=high`).
 These reports don't change the agent's status.
 
+## How much context it has room for
+
+After each report of its own for Claude Code, Solo's hook program sends what
+decides the context window Solo shows:
+`ESC ] 6973 ; agent ; nonce=<nonce> ; context ; <order> ; <session id> ; <agent> ; <fields> BEL`,
+the fields `key=value` pairs separated by `,`, each left out when it isn't
+set or isn't valid (there may be none):
+
+- `model` and `context_window_size`, always together: the model in use and
+  its context limit in tokens (1,000 to 100,000,000), from the hook input's
+  `model` and `context_window.context_window_size`, which Claude Code 2.1.345
+  or later gives for `PostToolUse`, `Stop` and some other events.
+- `auto_compact_window`, `disable_auto_compact`, `disable_compact`,
+  `disable_1m_context` and `autocompact_pct_override`: the environment
+  variables `CLAUDE_CODE_AUTO_COMPACT_WINDOW`, `DISABLE_AUTO_COMPACT`,
+  `DISABLE_COMPACT`, `CLAUDE_CODE_DISABLE_1M_CONTEXT` and
+  `CLAUDE_AUTOCOMPACT_PCT_OVERRIDE` that Claude Code runs with.
+
+A report counts for the session it names, and its limit for the model it
+names, ahead of the limits Solo knows. One sent before the session's last one
+is ignored. Subagents' hooks (with an `agent_id`) send none. It doesn't change
+the agent's status. An older Solo ignores it. Only Solo's hook program sends
+it, not the PowerShell and sh scripts used without it.
+
 ## The model it switched to
 
 Solo's hook for Claude Code (2.1.251 or later) reports the model the session
@@ -192,7 +216,7 @@ automatic fallback, the model a resumed session restores):
 the model id `to_model` (with `[1m]` when `requested_model` ends with it), up
 to 128 ASCII letters, digits, `-`, `_`, `.`, `:`, `@`, `/`, `[` or `]`. Solo
 shows the model at once on the usage bar, with the same context out of the
-model's window, until the transcript records the main conversation's answer
+model's auto-compact window, until the transcript records the main conversation's answer
 to a request sent after the switch (by the transcript's `api-request` time,
 or else the time the answer was written), or an answer on the model switched
 to, even to a request sent before the switch: then the transcript has the

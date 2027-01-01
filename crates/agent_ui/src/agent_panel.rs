@@ -2249,6 +2249,7 @@ impl AgentPanel {
                 | TerminalEvent::AgentHook(_)
                 | TerminalEvent::AgentEditedFile(_)
                 | TerminalEvent::AgentResponse(_)
+                | TerminalEvent::AgentContextReported(_)
                 | TerminalEvent::AgentModelSwitched(_)
                 | TerminalEvent::AgentSessionResumed(_)
                 | TerminalEvent::AgentHooks { .. }

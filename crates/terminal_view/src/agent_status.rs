@@ -687,6 +687,9 @@ impl TerminalView {
         if let Some(session_id) = hook.session_id {
             self.agent_session_reported(session_id, cx);
         }
+        if hook.kind == AgentHookKind::Stopped {
+            self.agent_turn_recorded(cx);
+        }
         // SOLO: kept to resume that session by its id after a restart.
         if let Some(session_id) = hook.raw_session_id.as_deref() {
             self.agent_resume_session_reported(session_id, hook.kind, cx);

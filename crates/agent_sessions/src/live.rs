@@ -2,9 +2,14 @@ use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use gpui::{AppContext as _, Context, EventEmitter, Task};
 
-use crate::{NewLines, SessionLocation, SessionState, TranscriptEntry, TranscriptReader};
+use crate::{
+    AgentKind, ContextReport, NewLines, ReportedContext, SessionLaunch, SessionLocation,
+    SessionState, TranscriptEntry, TranscriptReader,
+    claude_context::{ContextRules, SettingsReader},
+};
 
-/// How often the transcript is checked for more.
+/// How often the transcript is checked for more, and Claude Code's settings
+/// for changes.
 const POLL_INTERVAL: Duration = Duration::from_secs(1);
 
 /// SOLO: A session kept up to date as the agent appends to its transcript.
@@ -25,6 +30,8 @@ pub struct AgentSession {
     /// SOLO: when the last model switch report was sent, kept after an answer
     /// replaces what it said: a report sent before it is late (G89).
     last_report_ms: Option<u64>,
+    /// SOLO: how the agent was started, for the settings it goes by.
+    launch: SessionLaunch,
     _poll: Task<()>,
 }
 
@@ -55,10 +62,17 @@ impl AgentSession {
         let poll = cx.spawn({
             let path = location.path.clone();
             let adapter = location.agent.adapter();
+            let mut settings_reader =
+                (location.agent == AgentKind::ClaudeCode).then(|| SettingsReader::new(&path));
             async move |this, cx| {
                 let mut reader = TranscriptReader::new(path);
                 loop {
-                    let (returned_reader, read) = cx
+                    let Ok((launch, caught_up)) =
+                        this.read_with(cx, |this, _| (this.launch.clone(), this.caught_up))
+                    else {
+                        break;
+                    };
+                    let (returned_reader, returned_settings_reader, settings, read) = cx
                         .background_spawn(async move {
                             let read = reader.read_new_lines().map(|new_lines| {
                                 let NewLines {
@@ -72,18 +86,38 @@ impl AgentSession {
                                     .collect();
                                 (restarted, entries, more)
                             });
-                            (reader, read)
+                            // A command from before the session was followed
+                            // isn't news.
+                            let ran_settings_command = caught_up
+                                && read.as_ref().is_ok_and(|(restarted, entries, _)| {
+                                    !restarted
+                                        && entries.iter().any(|entry| {
+                                            matches!(entry, TranscriptEntry::SettingsCommand)
+                                        })
+                                });
+                            let settings = settings_reader.as_mut().and_then(|reader| {
+                                reader.read_if_changed(&launch, ran_settings_command)
+                            });
+                            (reader, settings_reader, settings, read)
                         })
                         .await;
                     reader = returned_reader;
+                    settings_reader = returned_settings_reader;
                     let more = matches!(read, Ok((_, _, true)));
-                    let applied = this.update(cx, |this, cx| match read {
-                        Ok((restarted, entries, more)) => this.apply(restarted, entries, more, cx),
-                        Err(error) => {
-                            log::debug!(
-                                "failed to read agent transcript {:?}: {error}",
-                                reader.path()
-                            );
+                    let applied = this.update(cx, |this, cx| {
+                        if let Some(settings) = settings {
+                            this.update_context_rules(|rules| rules.set_settings(settings), cx);
+                        }
+                        match read {
+                            Ok((restarted, entries, more)) => {
+                                this.apply(restarted, entries, more, cx)
+                            }
+                            Err(error) => {
+                                log::debug!(
+                                    "failed to read agent transcript {:?}: {error}",
+                                    reader.path()
+                                );
+                            }
                         }
                     });
                     if applied.is_err() {
@@ -104,6 +138,7 @@ impl AgentSession {
             caught_up: false,
             switched_model: None,
             last_report_ms: None,
+            launch: SessionLaunch::default(),
             _poll: poll,
         }
     }
@@ -118,7 +153,9 @@ impl AgentSession {
         let first_read = !self.loaded;
         self.loaded = true;
         if restarted {
+            let context_rules = std::mem::take(&mut self.state.context_rules);
             self.state = SessionState::new(self.location.agent);
+            self.state.context_rules = context_rules;
             self.caught_up = false;
         }
         let caught_up = self.caught_up;
@@ -219,11 +256,49 @@ impl AgentSession {
             return;
         }
         self.state.switch_model(model);
+        self.usage_updated(cx);
+    }
+
+    /// SOLO: the usage changed without anything new in the transcript.
+    fn usage_updated(&self, cx: &mut Context<Self>) {
         cx.emit(AgentSessionEvent::Updated {
             messages_from: self.state.messages.len().saturating_sub(1),
             tool_calls_from: self.state.tool_calls.len(),
         });
         cx.notify();
+    }
+
+    /// SOLO: how the agent was started: Claude Code's `--autocompact` and
+    /// `--settings`, and whose project's settings it reads.
+    pub fn set_launch(&mut self, launch: SessionLaunch, cx: &mut Context<Self>) {
+        if launch == self.launch {
+            return;
+        }
+        self.update_context_rules(|rules| rules.set_launch(&launch), cx);
+        self.launch = launch;
+    }
+
+    /// SOLO: a hook of the agent reported this of this session's context.
+    pub fn context_reported(&mut self, report: &ContextReport, cx: &mut Context<Self>) {
+        self.update_context_rules(|rules| rules.add_report(report), cx);
+    }
+
+    /// SOLO: what the agent's hooks have reported of this session's context.
+    pub fn set_reported_context(&mut self, reported: ReportedContext, cx: &mut Context<Self>) {
+        self.update_context_rules(|rules| rules.set_reported(reported), cx);
+    }
+
+    fn update_context_rules(
+        &mut self,
+        update: impl FnOnce(&mut ContextRules),
+        cx: &mut Context<Self>,
+    ) {
+        let window = self.state.usage.context_window;
+        update(&mut self.state.context_rules);
+        self.state.refresh_context_window();
+        if self.state.usage.context_window != window {
+            self.usage_updated(cx);
+        }
     }
 
     /// Whether the transcript has been read at least once.
@@ -401,8 +476,8 @@ mod tests {
             (
                 Some("claude-opus-5-6".into()),
                 Some(150_000),
-                Some(1_000_000),
-                Some(0.15)
+                Some(400_000),
+                Some(0.375)
             )
         );
         // A report sent before that one comes late: nothing changes.
@@ -543,7 +618,200 @@ mod tests {
         });
         assert_eq!(
             shown(cx),
-            (Some("claude-opus-5-6".into()), Some(150_000), Some(1_000_000))
+            (Some("claude-opus-5-6".into()), Some(150_000), Some(400_000))
         );
+    }
+
+    /// An answer of `model` with 150K tokens of context, as recorded.
+    fn answer(id: &str, model: &str) -> String {
+        format!(
+            r#"{{"type":"assistant","version":"2.1.358","message":{{"model":"{model}","id":"{id}","content":[],"usage":{{"input_tokens":150000,"output_tokens":1}}}}}}
+"#
+        )
+    }
+
+    /// The session `id` of `agent`, whose transcript, in the config folder
+    /// `config`, starts with `text`.
+    fn session_in(
+        config: &std::path::Path,
+        agent: AgentKind,
+        id: &str,
+        text: &str,
+        cx: &mut TestAppContext,
+    ) -> (gpui::Entity<AgentSession>, std::path::PathBuf) {
+        let project = config.join("projects").join("p");
+        std::fs::create_dir_all(&project).unwrap();
+        let path = project.join(format!("{id}.jsonl"));
+        std::fs::write(&path, text).unwrap();
+        let location = SessionLocation {
+            agent,
+            session_id: id.into(),
+            path: path.clone(),
+            modified: None,
+            matched_by: MatchedBy::Reported,
+        };
+        (cx.new(|cx| AgentSession::new(location, cx)), path)
+    }
+
+    /// The context window of `session` after the next poll.
+    fn window(session: &gpui::Entity<AgentSession>, cx: &mut TestAppContext) -> Option<u64> {
+        cx.executor().advance_clock(POLL_INTERVAL);
+        cx.run_until_parked();
+        session.read_with(cx, |session, _| session.state().usage.context_window)
+    }
+
+    fn append(path: &std::path::Path, line: &str) {
+        let mut file = std::fs::OpenOptions::new().append(true).open(path).unwrap();
+        file.write_all(format!("{line}\n").as_bytes()).unwrap();
+    }
+
+    fn launched(command: &str) -> SessionLaunch {
+        SessionLaunch {
+            arguments: crate::command_arguments(command),
+            ..Default::default()
+        }
+    }
+
+    /// SOLO: Claude Code's settings, how it was started and what its hooks
+    /// reported decide the context window; a change shows without a new
+    /// answer, and stays when the transcript is read again from its start.
+    #[gpui::test]
+    async fn test_context_window_follows_its_sources(cx: &mut TestAppContext) {
+        let dir = tempfile::tempdir().unwrap();
+        let (session, path) = session_in(
+            dir.path(),
+            AgentKind::ClaudeCode,
+            "s",
+            &answer("m1", "claude-opus-5-6"),
+            cx,
+        );
+        let updates = std::rc::Rc::new(std::cell::Cell::new(0));
+        cx.update(|cx| {
+            let updates = updates.clone();
+            cx.subscribe(&session, move |_, _: &AgentSessionEvent, _| {
+                updates.set(updates.get() + 1)
+            })
+            .detach();
+        });
+        assert_eq!(window(&session, cx), Some(400_000));
+
+        // The size for every model, edited while it runs.
+        let settings = dir.path().join("settings.json");
+        let before = updates.get();
+        std::fs::write(&settings, r#"{ "autoCompactWindow": 300000 }"#).unwrap();
+        assert_eq!(window(&session, cx), Some(300_000));
+        assert_eq!(updates.get(), before + 1);
+        assert_eq!(window(&session, cx), Some(300_000));
+        assert_eq!(updates.get(), before + 1);
+
+        // `/model`.
+        let switch = |model: &str, sent_at_ms: u64, cx: &mut TestAppContext| {
+            session.update(cx, |session, cx| {
+                session.model_switched(model.into(), Some(sent_at_ms), cx)
+            })
+        };
+        switch("claude-sonnet-4-5", 1, cx);
+        assert_eq!(window(&session, cx), Some(200_000));
+        switch("claude-opus-5-6", 2, cx);
+        assert_eq!(window(&session, cx), Some(300_000));
+
+        // Started with a size of its own.
+        session.update(cx, |session, cx| {
+            session.set_launch(launched("claude --autocompact 500k"), cx)
+        });
+        assert_eq!(window(&session, cx), Some(500_000));
+        // What a hook reported of its environment.
+        let report = ContextReport::parse("auto_compact_window=200000");
+        session.update(cx, |session, cx| session.context_reported(&report, cx));
+        assert_eq!(window(&session, cx), Some(200_000));
+
+        // Rewritten shorter: read again from its start.
+        std::fs::write(&path, answer("m", "claude-opus-5-6")).unwrap();
+        assert_eq!(window(&session, cx), Some(200_000));
+        session.read_with(cx, |session, _| {
+            assert_eq!(session.state().usage.context_tokens, Some(150_000))
+        });
+    }
+
+    /// SOLO: `/autocompact` in one session is for it and later ones, not for
+    /// another that runs, whether its settings are written before or after
+    /// the command is recorded.
+    #[gpui::test]
+    async fn test_autocompact_changes_only_its_own_session(cx: &mut TestAppContext) {
+        let dir = tempfile::tempdir().unwrap();
+        let first_answer = answer("m1", "claude-opus-5-6");
+        let new_session = |id: &str, cx: &mut TestAppContext| {
+            session_in(dir.path(), AgentKind::ClaudeCode, id, &first_answer, cx)
+        };
+        let save = |size: u64| {
+            std::fs::write(
+                dir.path().join("settings.json"),
+                // Each size has a length of its own, so that a write is seen
+                // even within the clock's resolution.
+                format!(
+                    r#"{{"modelSettings":{{"claude-opus-5-6":{{"autoCompactWindow":{size}}}}}}}{}"#,
+                    " ".repeat((size / 100_000) as usize)
+                ),
+            )
+            .unwrap()
+        };
+        let command = r#"{"type":"user","message":{"role":"user","content":"<command-name>/autocompact</command-name>"}}"#;
+        let (one, one_path) = new_session("one", cx);
+        let (other, _) = new_session("other", cx);
+        assert_eq!(window(&one, cx), Some(400_000));
+        assert_eq!(window(&other, cx), Some(400_000));
+
+        // Saved, then recorded.
+        save(300_000);
+        assert_eq!(window(&one, cx), Some(400_000));
+        append(&one_path, command);
+        assert_eq!(window(&one, cx), Some(300_000));
+        assert_eq!(window(&other, cx), Some(400_000));
+
+        // Recorded, then saved.
+        append(&one_path, command);
+        assert_eq!(window(&one, cx), Some(300_000));
+        save(500_000);
+        assert_eq!(window(&one, cx), Some(500_000));
+        assert_eq!(window(&other, cx), Some(400_000));
+
+        // One seen from now on has what's saved.
+        let (later, _) = new_session("later", cx);
+        assert_eq!(window(&later, cx), Some(500_000));
+    }
+
+    /// SOLO: a Codex session's window is the one it records, whatever Claude
+    /// Code's settings, flags and hooks say.
+    #[gpui::test]
+    async fn test_codex_keeps_its_recorded_window(cx: &mut TestAppContext) {
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::write(
+            dir.path().join("settings.json"),
+            r#"{ "autoCompactWindow": 100000, "autoCompactEnabled": false }"#,
+        )
+        .unwrap();
+        let (session, _) = session_in(
+            dir.path(),
+            AgentKind::Codex,
+            "s",
+            r#"{"timestamp":"2026-11-09T10:00:05.000Z","type":"event_msg","payload":{"type":"token_count","info":{"total_token_usage":{"input_tokens":12000,"cached_input_tokens":8000,"cache_write_input_tokens":0,"output_tokens":300,"total_tokens":12300},"last_token_usage":{"input_tokens":12000,"cached_input_tokens":8000,"cache_write_input_tokens":0,"output_tokens":300,"total_tokens":12300},"model_context_window":258400}}}
+"#,
+            cx,
+        );
+        assert_eq!(window(&session, cx), Some(258_400));
+        let report = ContextReport::parse(
+            "model=gpt-5,context_window_size=1000000,auto_compact_window=100000",
+        );
+        session.update(cx, |session, cx| {
+            session.set_launch(launched("codex --autocompact 150k"), cx);
+            session.context_reported(&report, cx);
+        });
+        assert_eq!(window(&session, cx), Some(258_400));
+        session.update(cx, |session, cx| {
+            let mut reported = ReportedContext::default();
+            reported.add(&report);
+            session.set_reported_context(reported, cx)
+        });
+        assert_eq!(window(&session, cx), Some(258_400));
     }
 }

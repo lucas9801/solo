@@ -13,15 +13,18 @@ use std::{
 };
 
 use agent_sessions::{
-    AgentAdapter, AgentKind, AgentSession, AgentSessionEvent, MatchedBy, ResponseSummary,
-    ResponseTiming, SessionLocation, SessionState, TerminalProbe, TranscriptReader,
+    AgentAdapter, AgentKind, AgentSession, AgentSessionEvent, MatchedBy, ReportedContext,
+    ResponseSummary, ResponseTiming, SessionLaunch, SessionLocation, SessionState, TerminalProbe,
+    TranscriptReader,
 };
 use gpui::{
     App, AppContext as _, Context, DismissEvent, Entity, EventEmitter, FocusHandle, Focusable,
     Stateful, Subscription, Task, WeakEntity, Window, actions,
 };
 use picker::{Picker, PickerDelegate};
-use terminal::shell_integration::{AgentModelSwitch, AgentResponse, AgentSessionId};
+use terminal::shell_integration::{
+    AgentContextReport, AgentModelSwitch, AgentResponse, AgentSessionId, CommandBlock,
+};
 use ui::{ListItem, ListItemSpacing, prelude::*};
 use workspace::ModalView;
 
@@ -49,6 +52,8 @@ const COPILOT_TELEMETRY_POLL: Duration = Duration::from_secs(1);
 /// A session whose first prompt came this long before the agent's run
 /// started was resumed: its earlier turns' time isn't known.
 const RESUMED_SLACK: Duration = Duration::from_secs(5);
+/// SOLO: how many sessions' reported contexts a terminal keeps.
+const MAX_REPORTED_SESSIONS: usize = 16;
 
 /// SOLO: what's shown of how the agent works, besides its tokens: its
 /// reasoning effort, how fast its model answers, and how long it worked.
@@ -71,14 +76,56 @@ pub(crate) struct AgentSessionBinding {
     run_started_at: Option<Instant>,
     /// The session id the agent's hook last reported.
     reported: Option<AgentSessionId>,
+    /// SOLO: whether the agent's hooks will report one, as Codex's do from
+    /// its first turn on.
+    hooked: bool,
+    /// SOLO: when the command had started that ran when the hooks were last
+    /// heard of: the agent.
+    hooks_in: Option<Instant>,
+    /// SOLO: when the last command started, as of when its session was first
+    /// looked for.
+    kept_for: Option<Instant>,
     /// The session the user picked for this run.
     chosen: Option<SessionLocation>,
     last_attempt: Option<Instant>,
     finding: bool,
+    /// SOLO: what the agent's hooks reported of its sessions' context, the
+    /// last reported last. A session's reports can come before it's found.
+    reported_contexts: Vec<SessionContext>,
+    /// SOLO: when the last command started, as of when the session was told
+    /// how its agent was started.
+    launched_at: Option<Instant>,
     _subscription: Option<Subscription>,
     /// SOLO: the files the session touched, for the links hovered or
     /// clicked, until the session records another tool call.
     pub(crate) touched_files: std::cell::RefCell<Option<crate::session_files::TouchedFilesCache>>,
+}
+
+impl AgentSessionBinding {
+    /// SOLO: the session, unless it's a guess, an earlier run reported it, or
+    /// the agent has reported another since: one can be reported before it has
+    /// a transcript (Claude Code writes it once the first prompt is sent), and
+    /// is looked for until it does.
+    fn sure_session(&self, cx: &App) -> Option<&Entity<AgentSession>> {
+        self.session.as_ref().filter(|session| {
+            let location = session.read(cx).location();
+            match (&location.matched_by, self.reported) {
+                (MatchedBy::Recent { .. }, _) | (MatchedBy::Reported, None) => false,
+                (_, None) => true,
+                (_, Some(reported)) => reported.to_string() == location.session_id,
+            }
+        })
+    }
+}
+
+/// SOLO: what the agent's hooks reported of one session's context.
+#[derive(Default)]
+struct SessionContext {
+    /// In lower case.
+    session_id: String,
+    /// When the last report was sent, in milliseconds since the epoch.
+    sent_at_ms: Option<u64>,
+    reported: ReportedContext,
 }
 
 /// The agent a terminal runs or last ran, and what's known to find its session.
@@ -86,6 +133,16 @@ struct AgentRun {
     adapter: &'static dyn AgentAdapter,
     probe: TerminalProbe,
     started_at: Option<Instant>,
+}
+
+/// SOLO: the last command started in `terminal`, running or not.
+fn last_started_command(terminal: &terminal::Terminal) -> Option<&CommandBlock> {
+    terminal
+        .shell_integration()
+        .blocks()
+        .iter()
+        .rev()
+        .find(|block| block.started_at.is_some())
 }
 
 impl TerminalView {
@@ -198,6 +255,104 @@ impl TerminalView {
             activity.reported_effort = Some(effort.clone());
         }
         cx.notify();
+    }
+
+    /// SOLO: the agent's hook reported how much context its session has room
+    /// for: it counts for that session only.
+    pub(crate) fn agent_context_reported(
+        &mut self,
+        report: &AgentContextReport,
+        cx: &mut Context<Self>,
+    ) {
+        let session_id = report.raw_session_id.to_lowercase();
+        // A report can't make the ones sent from now on late.
+        let now_ms = SystemTime::now()
+            .duration_since(SystemTime::UNIX_EPOCH)
+            .ok()
+            .and_then(|elapsed| u64::try_from(elapsed.as_millis()).ok());
+        let sent_at_ms = report
+            .sent_at_ms
+            .map(|sent_at| now_ms.map_or(sent_at, |now| sent_at.min(now)));
+
+        let contexts = &mut self.agent_session.reported_contexts;
+        let mut context = match contexts
+            .iter()
+            .position(|context| context.session_id == session_id)
+        {
+            Some(ix) => contexts.remove(ix),
+            None => SessionContext {
+                session_id: session_id.clone(),
+                ..Default::default()
+            },
+        };
+        let is_late = context
+            .sent_at_ms
+            .zip(sent_at_ms)
+            .is_some_and(|(last, sent_at)| sent_at < last);
+        if !is_late {
+            context.sent_at_ms = sent_at_ms.or(context.sent_at_ms);
+            context.reported.add(&report.context);
+        }
+        contexts.push(context);
+        if contexts.len() > MAX_REPORTED_SESSIONS {
+            contexts.remove(0);
+        }
+        if is_late {
+            return;
+        }
+
+        self.refresh_agent_launch(cx);
+        if let Some(session) = &self.agent_session.session {
+            session.update(cx, |session, cx| {
+                if session
+                    .location()
+                    .session_id
+                    .eq_ignore_ascii_case(&session_id)
+                {
+                    session.context_reported(&report.context, cx);
+                }
+            });
+        }
+    }
+
+    /// SOLO: tells the session how its agent was started, which decides how
+    /// much context it has room for.
+    fn refresh_agent_launch(&mut self, cx: &mut Context<Self>) {
+        let Some(session) = self.agent_session.session.clone() else {
+            return;
+        };
+        let starts_agent = |command: &str| agent_sessions::adapter_for_command(command).is_some();
+        let terminal = self.terminal.read(cx);
+        let last_command = last_started_command(terminal);
+        let mut launch = SessionLaunch {
+            working_directory: self
+                .agent_reported_directory()
+                .cloned()
+                .or_else(|| last_command?.working_directory.clone())
+                .or_else(|| terminal.working_directory()),
+            ..Default::default()
+        };
+        // A terminal connected again to its host knows what runs from the
+        // processes. Else it's the last command, if that names the agent (it
+        // can start it otherwise, by an alias, say): what an earlier one
+        // started has ended, and its options with it.
+        if let Some(program) = terminal
+            .reconnected_programs()
+            .iter()
+            .find(|program| starts_agent(&program.command))
+        {
+            launch.arguments = program.arguments.clone();
+        } else if let Some(block) = last_command {
+            launch.started_at = block.started_at;
+            launch.arguments = block
+                .command
+                .as_deref()
+                .filter(|command| starts_agent(command))
+                .map(agent_sessions::command_arguments)
+                .unwrap_or_default();
+        }
+        self.agent_session.launched_at = last_command.and_then(|block| block.started_at);
+        session.update(cx, |session, cx| session.set_launch(launch, cx));
     }
 
     /// SOLO: the agent's hook reported it switched its model (Claude Code's
@@ -361,28 +516,30 @@ impl TerminalView {
         &mut self,
         cx: &mut Context<Self>,
     ) -> Task<Option<Entity<AgentSession>>> {
-        let Some(run) = self.agent_run(cx) else {
+        let Some(mut run) = self.agent_run(cx) else {
             return Task::ready(self.agent_session.session.clone());
         };
         let binding = &mut self.agent_session;
         if binding.run_started_at != run.started_at {
             binding.run_started_at = run.started_at;
             binding.chosen = None;
+            // SOLO: what the hooks of an earlier run said.
+            if binding.hooks_in < run.started_at {
+                binding.reported = None;
+                binding.hooked = false;
+                run.probe.reported_session_id = None;
+            }
+            // SOLO: nor is another agent's session this one's.
             if binding.session.as_ref().is_some_and(|session| {
-                session.read(cx).location().matched_by != MatchedBy::Reported
+                let location = session.read(cx).location();
+                location.matched_by != MatchedBy::Reported || location.agent != run.adapter.kind()
             }) {
                 binding.session = None;
                 binding._subscription = None;
             }
         }
-        if let Some(session) = &binding.session {
-            let location = session.read(cx).location();
-            let reported_elsewhere = binding
-                .reported
-                .is_some_and(|reported| reported.to_string() != location.session_id);
-            if !matches!(location.matched_by, MatchedBy::Recent { .. }) && !reported_elsewhere {
-                return Task::ready(Some(session.clone()));
-            }
+        if let Some(session) = binding.sure_session(cx) {
+            return Task::ready(Some(session.clone()));
         }
         if let Some(chosen) = binding.chosen.clone() {
             return Task::ready(Some(self.set_agent_session(chosen, cx)));
@@ -395,14 +552,40 @@ impl TerminalView {
             let location = find.await;
             this.update(cx, |this, cx| {
                 this.agent_session.finding = false;
-                match location {
-                    Some(location) => Some(this.set_agent_session(location, cx)),
-                    None => this.agent_session.session.clone(),
-                }
+                this.agent_session_found(location, cx)
             })
             .ok()
             .flatten()
         })
+    }
+
+    /// SOLO: a guess isn't the session the agent reported, which isn't
+    /// recorded yet: it would be that of another terminal, as it is while the
+    /// agent starts. The last run's isn't replaced by one either, when the
+    /// hooks will tell.
+    fn agent_session_found(
+        &mut self,
+        location: Option<SessionLocation>,
+        cx: &mut Context<Self>,
+    ) -> Option<Entity<AgentSession>> {
+        let is_guess =
+            |location: &SessionLocation| matches!(location.matched_by, MatchedBy::Recent { .. });
+        let binding = &self.agent_session;
+        let is_starting = binding
+            .run_started_at
+            .is_some_and(|started_at| started_at.elapsed() < RETRY_AFTER);
+        let keeps_last = binding.hooked
+            && binding
+                .session
+                .as_ref()
+                .is_some_and(|session| !is_guess(session.read(cx).location()));
+        let takes_guesses = binding.reported.is_none() && !is_starting && !keeps_last;
+        match location {
+            Some(location) if takes_guesses || !is_guess(&location) => {
+                Some(self.set_agent_session(location, cx))
+            }
+            _ => self.agent_session.session.clone(),
+        }
     }
 
     pub(crate) fn set_agent_session(
@@ -431,6 +614,18 @@ impl TerminalView {
         let session = cx.new(|cx| AgentSession::new(location, cx));
         self.agent_session._subscription = Some(cx.subscribe(&session, Self::agent_session_event));
         self.agent_session.session = Some(session.clone());
+        self.refresh_agent_launch(cx);
+        session.update(cx, |session, cx| {
+            let session_id = session.location().session_id.to_lowercase();
+            if let Some(context) = self
+                .agent_session
+                .reported_contexts
+                .iter()
+                .find(|context| context.session_id == session_id)
+            {
+                session.set_reported_context(context.reported.clone(), cx);
+            }
+        });
         session
     }
 
@@ -450,31 +645,68 @@ impl TerminalView {
         session_id: AgentSessionId,
         cx: &mut Context<Self>,
     ) {
-        if self.agent_session.reported == Some(session_id) {
+        let run = last_started_command(self.terminal.read(cx)).and_then(|block| block.started_at);
+        let binding = &mut self.agent_session;
+        if binding.reported == Some(session_id) && binding.hooks_in == run {
             return;
         }
-        self.agent_session.reported = Some(session_id);
+        binding.reported = Some(session_id);
+        binding.hooks_in = run;
+        // A guess made before it said so.
+        if binding.session.as_ref().is_some_and(|session| {
+            let location = session.read(cx).location();
+            matches!(location.matched_by, MatchedBy::Recent { .. })
+                && location.session_id != session_id.to_string()
+        }) {
+            binding.session = None;
+            binding._subscription = None;
+        }
         self.find_agent_session(cx).detach();
+    }
+
+    /// SOLO: the shell started the agent with Solo's hooks, or without.
+    pub(crate) fn agent_session_hooks_known(&mut self, hooked: bool, cx: &mut Context<Self>) {
+        let run = last_started_command(self.terminal.read(cx)).and_then(|block| block.started_at);
+        let binding = &mut self.agent_session;
+        if binding.hooks_in != run {
+            binding.reported = None;
+        }
+        binding.hooked = hooked;
+        binding.hooks_in = run;
+    }
+
+    /// SOLO: the agent's turn ended, so its session is recorded by now: it's
+    /// looked for at once if it wasn't found, as nothing may follow.
+    pub(crate) fn agent_turn_recorded(&mut self, cx: &mut Context<Self>) {
+        if !self.agent_session.finding && self.agent_session.sure_session(cx).is_none() {
+            self.find_agent_session(cx).detach();
+        }
     }
 
     /// Keeps looking for the session of a running agent until one is found
     /// for sure.
     pub(crate) fn keep_agent_session(&mut self, cx: &mut Context<Self>) {
-        let binding = &self.agent_session;
-        if binding.finding
-            || binding
+        // SOLO: started again in the same session: with other options.
+        let started_at =
+            last_started_command(self.terminal.read(cx)).and_then(|block| block.started_at);
+        if started_at != self.agent_session.launched_at {
+            self.refresh_agent_launch(cx);
+        }
+        let binding = &mut self.agent_session;
+        if binding.finding {
+            return;
+        }
+        // SOLO: another run, whose session may be another.
+        let is_new_run = binding.kept_for != started_at;
+        binding.kept_for = started_at;
+        if !is_new_run
+            && binding
                 .last_attempt
                 .is_some_and(|attempt| attempt.elapsed() < RETRY_AFTER)
         {
             return;
         }
-        let sure = binding.session.as_ref().is_some_and(|session| {
-            !matches!(
-                session.read(cx).location().matched_by,
-                MatchedBy::Recent { .. }
-            )
-        });
-        if !sure {
+        if is_new_run || binding.sure_session(cx).is_none() {
             self.find_agent_session(cx).detach();
         }
     }
@@ -1245,7 +1477,7 @@ mod tests {
         cx.run_until_parked();
         assert_eq!(
             shown(cx),
-            (context("150k / 1M", 0.15), "opus-5-5 · high".to_string())
+            (context("150k / 400k", 0.375), "opus-5-5 · high".to_string())
         );
 
         // `/model` to a model of 200K tokens.
@@ -1274,12 +1506,12 @@ mod tests {
             (context("150k / 200k", 0.75), "sonnet-4-5 · max".to_string())
         );
 
-        // Back to a model of 1M tokens.
+        // Back to a model compacted at 400K tokens.
         write(
             format!("\x1b]6973;agent;nonce=n;model;3;{session_id};;claude-opus-5-6\x07"),
             cx,
         );
-        let switched = (context("150k / 1M", 0.15), "opus-5-6 · max".to_string());
+        let switched = (context("150k / 400k", 0.375), "opus-5-6 · max".to_string());
         assert_eq!(shown(cx), switched);
 
         // A report for a session whose transcript isn't found (the terminal
@@ -1307,8 +1539,554 @@ mod tests {
         record(answer("m2", "claude-opus-5-6", 160_000, "medium"), cx);
         assert_eq!(
             shown(cx),
-            (context("160k / 1M", 0.16), "opus-5-6 · medium".to_string())
+            (context("160k / 400k", 0.4), "opus-5-6 · medium".to_string())
         );
+    }
+
+    const CLAUDE_SESSION: &str = "0b6f2c1e-8a8e-4c1a-9a51-3c3f2a0d9e11";
+
+    /// SOLO: a terminal (nonce `n`) that follows the Claude Code session
+    /// recorded in `transcript`.
+    async fn claude_terminal<'a>(
+        transcript: &std::path::Path,
+        cx: &'a mut gpui::TestAppContext,
+    ) -> (
+        Entity<terminal::Terminal>,
+        Entity<TerminalView>,
+        &'a mut gpui::VisualTestContext,
+    ) {
+        let (project, workspace) = crate::tests::init_test(cx).await;
+        let terminal = cx.new(|cx| {
+            let mut terminal = terminal::TerminalBuilder::new_display_only(
+                Default::default(),
+                settings::AlternateScroll::On,
+                None,
+                0,
+                cx.background_executor(),
+                util::paths::PathStyle::local(),
+            )
+            .subscribe(cx);
+            terminal.set_shell_nonce("n");
+            terminal
+        });
+        let (view, cx) = cx.add_window_view(|window, cx| {
+            TerminalView::new(
+                terminal.clone(),
+                workspace.downgrade(),
+                None,
+                project.downgrade(),
+                window,
+                cx,
+            )
+        });
+        view.update(cx, |view, cx| {
+            view.set_agent_session(
+                SessionLocation {
+                    agent: AgentKind::ClaudeCode,
+                    session_id: CLAUDE_SESSION.to_string(),
+                    path: transcript.to_path_buf(),
+                    modified: None,
+                    matched_by: MatchedBy::Reported,
+                },
+                cx,
+            );
+        });
+        cx.run_until_parked();
+        (terminal, view, cx)
+    }
+
+    /// SOLO: the context as the usage bar, the tab's ring and its card show
+    /// it.
+    fn shown_context(
+        view: &Entity<TerminalView>,
+        cx: &mut gpui::VisualTestContext,
+    ) -> (String, Option<f64>, String) {
+        view.update(cx, |view, cx| {
+            view.set_agent_status_for_test("claude", crate::agent_status::AgentStatus::Working);
+            let metrics = view.agent_metrics(cx);
+            let state = view.agent_session().expect("a session").read(cx).state();
+            let bar = UsageBar::new(Some(&state.usage), &metrics).expect("a usage bar");
+            let card = crate::agent_tab::AgentCard::new(
+                "claude",
+                None,
+                Some((state, MatchedBy::Reported)),
+                &metrics,
+            );
+            let (text, fraction) = bar.context.expect("the context");
+            assert_eq!(view.agent_context_fraction(cx), fraction);
+            let card = card.context.expect("the card's context");
+            assert_eq!(card.fraction, fraction);
+            (text, fraction, card.text)
+        })
+    }
+
+    fn claude_answer(id: &str, model: &str, context: u64) -> String {
+        format!(
+            r#"{{"type":"assistant","message":{{"model":"{model}","id":"{id}","content":[{{"type":"text","text":"{id}"}}],"usage":{{"input_tokens":{context},"output_tokens":10}}}}}}
+"#
+        )
+    }
+
+    /// SOLO: the usage bar, the tab's ring and its card count the context to
+    /// where Claude Code compacts it.
+    #[gpui::test]
+    async fn test_context_counts_to_the_auto_compact_window(cx: &mut gpui::TestAppContext) {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join(format!("{CLAUDE_SESSION}.jsonl"));
+        std::fs::write(&path, claude_answer("m1", "claude-opus-5-6", 169_000)).unwrap();
+        let (_, view, cx) = claude_terminal(&path, cx).await;
+        assert_eq!(
+            shown_context(&view, cx),
+            (
+                "169k / 400k".to_string(),
+                Some(0.4225),
+                "169.0k / 400.0k · 42%".to_string()
+            )
+        );
+    }
+
+    /// SOLO: a model Solo doesn't know has the limit Claude Code's hook
+    /// reports for it, as the hook writes it to the terminal.
+    #[gpui::test]
+    async fn test_reported_limit_of_an_unknown_model(cx: &mut gpui::TestAppContext) {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join(format!("{CLAUDE_SESSION}.jsonl"));
+        std::fs::write(&path, claude_answer("m1", "some-new-model", 169_000)).unwrap();
+        let (terminal, view, cx) = claude_terminal(&path, cx).await;
+        assert_eq!(
+            shown_context(&view, cx),
+            ("169k".to_string(), None, "169.0k".to_string())
+        );
+        terminal.update(cx, |terminal, cx| {
+            terminal.write_raw_output(
+                format!(
+                    "\x1b]6973;agent;nonce=n;context;2;{CLAUDE_SESSION};;model=some-new-model,context_window_size=1000000\x07"
+                )
+                .as_bytes(),
+                cx,
+            )
+        });
+        cx.run_until_parked();
+        assert_eq!(
+            shown_context(&view, cx),
+            (
+                "169k / 1M".to_string(),
+                Some(0.169),
+                "169.0k / 1.0M · 17%".to_string()
+            )
+        );
+    }
+
+    /// SOLO: what a hook reports of the context counts for the session it
+    /// names and the model it was on, and only with the terminal's nonce.
+    #[gpui::test]
+    async fn test_context_reports_count_for_their_session_and_model(
+        cx: &mut gpui::TestAppContext,
+    ) {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join(format!("{CLAUDE_SESSION}.jsonl"));
+        std::fs::write(&path, claude_answer("m1", "claude-opus-5-6", 169_000)).unwrap();
+        let (terminal, view, cx) = claude_terminal(&path, cx).await;
+        let report = |parameters: String, cx: &mut gpui::VisualTestContext| {
+            terminal.update(cx, |terminal, cx| {
+                terminal
+                    .write_raw_output(format!("\x1b]6973;agent;{parameters}\x07").as_bytes(), cx)
+            });
+            cx.run_until_parked();
+            shown_context(&view, cx).0
+        };
+        let opus = "model=claude-opus-5-6,context_window_size";
+        let other = "11111111-2222-3333-4444-555555555555";
+        assert_eq!(
+            report(
+                format!("nonce=n;context;1;{CLAUDE_SESSION};;{opus}=250000"),
+                cx
+            ),
+            "169k / 250k"
+        );
+        // Each would change that, if it counted.
+        for ignored in [
+            format!("nonce=x;context;2;{CLAUDE_SESSION};;{opus}=300000"),
+            format!("nonce=n;context;2;{other};;{opus}=300000"),
+            format!("nonce=n;context;2;;;{opus}=300000"),
+            format!("nonce=n;context;2;{CLAUDE_SESSION};;{opus}=0"),
+            format!("nonce=n;context;2;{CLAUDE_SESSION};;{opus}=999999999999"),
+            format!("nonce=n;context;2;{CLAUDE_SESSION};;{opus}=lots"),
+        ] {
+            assert_eq!(report(ignored.clone(), cx), "169k / 250k", "{ignored}");
+        }
+        // With nothing set in the environment any more, the limit is back; a
+        // report cut short doesn't say that.
+        for (parameters, shown) in [
+            (";;auto_compact_window=200000", "169k / 200k"),
+            ("", "169k / 200k"),
+            (";;", "169k / 250k"),
+        ] {
+            assert_eq!(
+                report(
+                    format!("nonce=n;context;5;{CLAUDE_SESSION}{parameters}"),
+                    cx
+                ),
+                shown,
+                "{parameters:?}"
+            );
+        }
+        // Sent before that one, so it came late.
+        assert_eq!(
+            report(
+                format!("nonce=n;context;4;{CLAUDE_SESSION};;{opus}=300000"),
+                cx
+            ),
+            "169k / 250k"
+        );
+        // From a clock far ahead: the ones after it still count.
+        let ahead = u64::MAX;
+        assert_eq!(
+            report(
+                format!("nonce=n;context;{ahead};{CLAUDE_SESSION};;{opus}=350000"),
+                cx
+            ),
+            "169k / 350k"
+        );
+        let now_ms = SystemTime::now()
+            .duration_since(SystemTime::UNIX_EPOCH)
+            .unwrap()
+            .as_millis()
+            + 1_000;
+        assert_eq!(
+            report(
+                format!("nonce=n;context;{now_ms};{CLAUDE_SESSION};;{opus}=250000"),
+                cx
+            ),
+            "169k / 250k"
+        );
+        // Switched to another model: that one's limit, until it's reported.
+        assert_eq!(
+            report(
+                format!("nonce=n;model;6;{CLAUDE_SESSION};;claude-sonnet-5-6"),
+                cx
+            ),
+            "169k / 400k"
+        );
+        assert_eq!(
+            report(
+                format!("nonce=n;model;7;{CLAUDE_SESSION};;claude-opus-5-6"),
+                cx
+            ),
+            "169k / 250k"
+        );
+        // And the environment Claude Code runs in.
+        assert_eq!(
+            report(
+                format!("nonce=n;context;;{CLAUDE_SESSION};;auto_compact_window=200000"),
+                cx
+            ),
+            "169k / 200k"
+        );
+        // Of the sessions reported, only so many are kept, the last ones.
+        for ix in 0..MAX_REPORTED_SESSIONS * 2 {
+            report(format!("nonce=n;context;1;other-{ix};;{opus}=300000"), cx);
+        }
+        view.read_with(cx, |view, _| {
+            assert_eq!(
+                view.agent_session.reported_contexts.len(),
+                MAX_REPORTED_SESSIONS
+            )
+        });
+        assert_eq!(
+            report(
+                format!("nonce=n;context;;{CLAUDE_SESSION};;auto_compact_window=200000"),
+                cx
+            ),
+            "169k / 200k"
+        );
+
+        // The session followed again from the start still has them.
+        let session = view.update(cx, |view, cx| {
+            view.agent_session.session = None;
+            view.set_agent_session(
+                SessionLocation {
+                    agent: AgentKind::ClaudeCode,
+                    session_id: CLAUDE_SESSION.to_uppercase(),
+                    path,
+                    modified: None,
+                    matched_by: MatchedBy::Reported,
+                },
+                cx,
+            )
+        });
+        cx.run_until_parked();
+        session.read_with(cx, |session, _| {
+            assert_eq!(session.state().usage.context_window, Some(200_000))
+        });
+    }
+
+    /// A command run at the prompt, as the shell reports it with the nonce `n`.
+    fn run_command(command: &str) -> String {
+        format!(
+            "\x1b]133;A\x07$ \x1b]133;B\x07{command}\r\n\x1b]633;E;{command};n\x07\x1b]133;C\x07"
+        )
+    }
+
+    /// Writes `output` to the terminal, and waits until the session's settings
+    /// were looked at again.
+    fn write_output(
+        terminal: &Entity<terminal::Terminal>,
+        output: &str,
+        cx: &mut gpui::VisualTestContext,
+    ) {
+        terminal.update(cx, |terminal, cx| {
+            terminal.write_raw_output(output.as_bytes(), cx)
+        });
+        cx.run_until_parked();
+        cx.executor().advance_clock(Duration::from_secs(1));
+        cx.run_until_parked();
+    }
+
+    /// The transcript of a session in the config folder `config`, whose
+    /// settings it goes by.
+    fn transcript_in(config: &std::path::Path) -> std::path::PathBuf {
+        let project = config.join("projects").join("p");
+        std::fs::create_dir_all(&project).unwrap();
+        let path = project.join(format!("{CLAUDE_SESSION}.jsonl"));
+        std::fs::write(&path, claude_answer("m1", "claude-opus-5-6", 169_000)).unwrap();
+        path
+    }
+
+    /// SOLO: the settings of the project the agent runs in count: of where its
+    /// shell was, or else of where its hook says it works.
+    #[gpui::test]
+    async fn test_context_window_from_the_projects_settings(cx: &mut gpui::TestAppContext) {
+        let dir = tempfile::tempdir().unwrap();
+        let project = |name: &str, file: &str, window: u64| {
+            let directory = dir.path().join(name);
+            let settings = directory.join(".claude");
+            std::fs::create_dir_all(&settings).unwrap();
+            std::fs::write(
+                settings.join(file),
+                format!(r#"{{ "autoCompactWindow": {window} }}"#),
+            )
+            .unwrap();
+            directory.to_string_lossy().into_owned()
+        };
+        let shell_directory = project("one", "settings.json", 300_000);
+        let hook_directory = project("other", "settings.local.json", 350_000);
+        let path = transcript_in(&dir.path().join("config"));
+        let (terminal, view, cx) = claude_terminal(&path, cx).await;
+        assert_eq!(shown_context(&view, cx).0, "169k / 400k");
+
+        let uri = shell_directory.replace('\\', "/");
+        let uri = uri.trim_start_matches('/');
+        write_output(
+            &terminal,
+            &format!("\x1b]7;file:///{uri}\x07{}", run_command("claude")),
+            cx,
+        );
+        assert_eq!(shown_context(&view, cx).0, "169k / 300k");
+
+        // As the hook writes them when the session starts.
+        write_output(
+            &terminal,
+            &format!(
+                "\x1b]6973;agent;nonce=n;start;1;{CLAUDE_SESSION};;{hook_directory}\x07\x1b]6973;agent;nonce=n;context;1;{CLAUDE_SESSION};;\x07"
+            ),
+            cx,
+        );
+        assert_eq!(shown_context(&view, cx).0, "169k / 350k");
+    }
+
+    /// SOLO: an agent started again reports its session before that has a
+    /// transcript (Claude Code writes it once the first prompt is sent): it's
+    /// looked for until it's found, rather than the last one followed on.
+    #[gpui::test]
+    async fn test_a_session_reported_before_its_transcript(cx: &mut gpui::TestAppContext) {
+        let dir = tempfile::tempdir().unwrap();
+        let path = transcript_in(&dir.path().join("config"));
+        let (terminal, view, cx) = claude_terminal(&path, cx).await;
+        let looks_for_it = |cx: &mut gpui::VisualTestContext| {
+            let looks = view.update(cx, |view, cx| {
+                view.agent_session.last_attempt = None;
+                view.keep_agent_session(cx);
+                view.agent_session.last_attempt.is_some()
+            });
+            cx.run_until_parked();
+            looks
+        };
+        // What's found once the agent has run for so long.
+        let found_after = |ran_for: Duration,
+                           agent: AgentKind,
+                           session: &str,
+                           matched_by,
+                           cx: &mut gpui::VisualTestContext| {
+            let location = SessionLocation {
+                agent,
+                session_id: session.to_string(),
+                path: path.with_file_name(format!("{session}.jsonl")),
+                modified: None,
+                matched_by,
+            };
+            view.update(cx, |view, cx| {
+                let started_at = view.agent_session.run_started_at.expect("a run");
+                view.agent_session.run_started_at = started_at.checked_sub(ran_for);
+                let session = view.agent_session_found(Some(location), cx);
+                view.agent_session.run_started_at = Some(started_at);
+                Some(session?.read(cx).location().session_id.clone())
+            })
+        };
+        // The session of another terminal, in the same folder.
+        let guessed_after = |ran_for, agent, cx: &mut gpui::VisualTestContext| {
+            let guess = MatchedBy::Recent { ambiguous: false };
+            found_after(ran_for, agent, "other", guess, cx)
+        };
+        let reported = |agent, session: &str, cx: &mut gpui::VisualTestContext| {
+            let found = found_after(Duration::ZERO, agent, session, MatchedBy::Reported, cx);
+            assert_eq!(found.as_deref(), Some(session));
+        };
+        let claude = AgentKind::ClaudeCode;
+        let codex = AgentKind::Codex;
+        let report =
+            |kind: &str, session: &str| format!("\x1b]6973;agent;nonce=n;{kind};1;{session};\x07");
+        let ended = "\x1b]133;D;0\x07";
+        write_output(
+            &terminal,
+            &(run_command("claude") + &report("start", CLAUDE_SESSION)),
+            cx,
+        );
+        assert!(!looks_for_it(cx));
+
+        let next = "7d1e5a90-3b7c-4f0e-8a55-91c2d4e6f708";
+        let again = format!("{ended}{}{}", run_command("claude"), report("start", next));
+        write_output(&terminal, &again, cx);
+        assert!(looks_for_it(cx));
+        assert!(looks_for_it(cx));
+        assert_eq!(
+            guessed_after(RETRY_AFTER, claude, cx).as_deref(),
+            Some(CLAUDE_SESSION)
+        );
+        assert!(looks_for_it(cx));
+
+        // Its turn ends right after it was looked for in vain.
+        let attempt = view.read_with(cx, |view, _| view.agent_session.last_attempt);
+        assert!(attempt.is_some());
+        write_output(&terminal, &report("stop", next), cx);
+        view.read_with(cx, |view, _| {
+            assert!(view.agent_session.last_attempt > attempt)
+        });
+        reported(claude, next, cx);
+        assert!(!looks_for_it(cx));
+
+        // Without Solo's hooks: a guess is all there is, once it has started.
+        let without_hooks = format!("{ended}{}", run_command("claude --settings s.json"));
+        write_output(&terminal, &without_hooks, cx);
+        assert!(looks_for_it(cx));
+        assert_eq!(
+            guessed_after(Duration::ZERO, claude, cx).as_deref(),
+            Some(next)
+        );
+        assert_eq!(
+            guessed_after(RETRY_AFTER, claude, cx).as_deref(),
+            Some("other")
+        );
+        write_output(&terminal, &again, cx);
+        reported(claude, next, cx);
+
+        // Codex's hooks report its session with its first turn, or never, if
+        // they aren't trusted. Claude Code's session isn't Codex's.
+        let hooked = "\x1b]6973;agent;nonce=n;hooked;codex\x07";
+        let run_codex = format!("{ended}{}{hooked}", run_command("codex"));
+        write_output(&terminal, &run_codex, cx);
+        assert!(looks_for_it(cx));
+        assert_eq!(guessed_after(Duration::ZERO, codex, cx), None);
+        assert_eq!(
+            guessed_after(RETRY_AFTER, codex, cx).as_deref(),
+            Some("other")
+        );
+        reported(codex, "codex-1", cx);
+        write_output(&terminal, &run_codex, cx);
+        assert!(looks_for_it(cx));
+        assert_eq!(
+            guessed_after(RETRY_AFTER, codex, cx).as_deref(),
+            Some("codex-1")
+        );
+
+        // The first session of a terminal, reported after a guess.
+        view.update(cx, |view, _| view.agent_session = Default::default());
+        write_output(&terminal, ended, cx);
+        write_output(&terminal, &run_command("claude"), cx);
+        assert!(looks_for_it(cx));
+        assert_eq!(
+            guessed_after(RETRY_AFTER, claude, cx).as_deref(),
+            Some("other")
+        );
+        write_output(&terminal, &report("start", next), cx);
+        assert_eq!(guessed_after(RETRY_AFTER, claude, cx), None);
+        reported(claude, next, cx);
+
+        // Started by a command that doesn't name it, after one that did.
+        view.update(cx, |view, _| view.agent_session = Default::default());
+        let unnamed = format!(
+            "{ended}{}{}",
+            run_command("cd x && claude"),
+            report("start", next)
+        );
+        write_output(&terminal, &unnamed, cx);
+        assert!(looks_for_it(cx));
+        assert_eq!(guessed_after(RETRY_AFTER, claude, cx), None);
+    }
+
+    /// SOLO: `--autocompact` in the command that started the agent, as typed
+    /// at the prompt, or as its process has it in a terminal connected again
+    /// to its host; not in the command of an earlier run.
+    #[gpui::test]
+    async fn test_context_window_from_the_command_line(cx: &mut gpui::TestAppContext) {
+        let dir = tempfile::tempdir().unwrap();
+        let path = transcript_in(&dir.path().join("config"));
+        let (terminal, view, cx) = claude_terminal(&path, cx).await;
+        let shown_after = |output: &str, cx: &mut gpui::VisualTestContext| {
+            write_output(&terminal, output, cx);
+            shown_context(&view, cx).0
+        };
+        // What the hook reports when the session starts: nothing's set.
+        let started = format!("\x1b]6973;agent;nonce=n;context;1;{CLAUDE_SESSION};;\x07");
+        let ended = "\x1b]133;D;0\x07";
+        let with_flag = run_command("claude --autocompact 500k") + &started;
+        assert_eq!(shown_after(&with_flag, cx), "169k / 500k");
+
+        // Run again without it: seen from the command alone, when it's the
+        // agent's.
+        shown_after(ended, cx);
+        assert_eq!(
+            shown_after(&run_command("claude --continue"), cx),
+            "169k / 400k"
+        );
+
+        // Or from the hook, when the command doesn't name the agent.
+        shown_after(ended, cx);
+        assert_eq!(shown_after(&with_flag, cx), "169k / 500k");
+        shown_after(ended, cx);
+        assert_eq!(
+            shown_after(&(run_command("cd x && claude") + &started), cx),
+            "169k / 400k"
+        );
+
+        // A path with a space, which the joined command line doesn't tell
+        // from two arguments.
+        let given = dir.path().join("my settings");
+        std::fs::create_dir_all(&given).unwrap();
+        let given = given.join("s.json");
+        std::fs::write(&given, r#"{ "autoCompactWindow": 600000 }"#).unwrap();
+        let given = given.to_string_lossy().into_owned();
+        let command = format!("claude --settings {given}");
+        terminal.update(cx, |terminal, _| {
+            terminal.set_reconnected_programs_for_test(vec![terminal::ShellProgram {
+                pid: 1,
+                start_time: 1,
+                command: command.clone(),
+                arguments: vec!["--settings".to_string(), given],
+                command_line: command,
+            }])
+        });
+        assert_eq!(shown_after(&started, cx), "169k / 600k");
     }
 
     #[gpui::test]

@@ -63,12 +63,36 @@ fn main() {
         return;
     }
     let input = read_hook_input(std::io::stdin().lock());
+    report_hook(
+        args,
+        input,
+        nonce,
+        sent_at_ms,
+        |name| std::env::var(name).ok(),
+        write_to_terminal,
+    );
+}
+
+/// SOLO: Writes the reports of the hook event `input` to the terminal, with
+/// `write_to_terminal`. `variable` reads the environment variables of a
+/// context report.
+fn report_hook(
+    args: Vec<String>,
+    input: String,
+    nonce: String,
+    sent_at_ms: String,
+    variable: impl Fn(&str) -> Option<String>,
+    write_to_terminal: impl Fn(&[u8]) -> std::io::Result<()>,
+) {
     let (argument, agent) = hook_arguments(&args);
     let Some(kind) = kind_of(&input, argument) else {
         return;
     };
     let session_id = session_id_of(&input).unwrap_or_default();
     let agent = agent.filter(|agent| is_agent_name(agent));
+    // SOLO: goes after the report itself, in one write.
+    let context = context_sequence(&input, &nonce, &sent_at_ms, &session_id, agent, variable)
+        .unwrap_or_default();
     // SOLO: the file the agent edited, in place of the working directory.
     if kind == "edit" {
         // SOLO: and each of the files one patch edited (R3 M5).
@@ -84,6 +108,7 @@ fn main() {
         if sequence.is_empty() {
             return;
         }
+        let sequence = sequence + &context;
         if let Err(error) = write_to_terminal(sequence.as_bytes()) {
             eprintln!("solo-agent-hook: failed to write to the terminal: {error}");
         }
@@ -120,6 +145,7 @@ fn main() {
             format!("\x1b]6973;agent;nonce={nonce};{kind};{sent_at_ms};{session_id}\x07")
         }
     };
+    let sequence = sequence + &context;
     // SOLO: with a session start that continues a session, the report that
     // says so (G88).
     let sequence = if kind == "start" {
@@ -411,6 +437,81 @@ fn kind_of(input: &str, argument: Option<&str>) -> Option<&'static str> {
     kind.or_else(|| if known { None } else { from_argument() })
 }
 
+/// SOLO: The context limits a context report gives, in tokens; a hook's input
+/// with one outside this has none.
+const CONTEXT_LIMITS: std::ops::RangeInclusive<u64> = 1_000..=100_000_000;
+
+/// SOLO: The environment variables that decide when Claude Code compacts the
+/// conversation, which its hooks inherit, and what a context report calls
+/// them.
+const CONTEXT_VARIABLES: [(&str, &str); 5] = [
+    ("CLAUDE_CODE_AUTO_COMPACT_WINDOW", "auto_compact_window"),
+    ("DISABLE_AUTO_COMPACT", "disable_auto_compact"),
+    ("DISABLE_COMPACT", "disable_compact"),
+    ("CLAUDE_CODE_DISABLE_1M_CONTEXT", "disable_1m_context"),
+    ("CLAUDE_AUTOCOMPACT_PCT_OVERRIDE", "autocompact_pct_override"),
+];
+
+/// SOLO: The report of the context limit Claude Code gives its hooks (`model`
+/// and `context_window.context_window_size`, since 2.1.345, not for every
+/// event) and of [`CONTEXT_VARIABLES`], read with `variable`: `OSC 6973 ;
+/// agent ; nonce=<nonce> ; context ; <order> ; <session id> ; ;
+/// <key>=<value>,...` (parsed by `agent_sessions::ContextReport`). What isn't
+/// set isn't in it, so it may have no fields. `None` for a subagent's or a
+/// teammate's hook (with an `agent_id`), whose model and limit aren't the
+/// session's, for another agent's, and without a session.
+fn context_sequence(
+    input: &str,
+    nonce: &str,
+    sent_at_ms: &str,
+    session_id: &str,
+    agent: Option<&str>,
+    variable: impl Fn(&str) -> Option<String>,
+) -> Option<String> {
+    if agent.is_some() || session_id.is_empty() {
+        return None;
+    }
+    let event = serde_json::from_str::<serde_json::Value>(input).ok()?;
+    if event.get("agent_id").is_some_and(|id| !id.is_null()) {
+        return None;
+    }
+    let model = event
+        .get("model")
+        .and_then(|model| model.as_str())
+        .filter(|model| is_model_id(model));
+    let limit = event
+        .pointer("/context_window/context_window_size")
+        .and_then(|limit| limit.as_u64())
+        .filter(|limit| CONTEXT_LIMITS.contains(limit));
+    let mut fields = Vec::new();
+    if let (Some(model), Some(limit)) = (model, limit) {
+        fields.push(format!("model={model},context_window_size={limit}"));
+    }
+    for (name, key) in CONTEXT_VARIABLES {
+        // A number or a switch: anything else isn't one of its values.
+        let value = variable(name).unwrap_or_default();
+        let value = value.trim();
+        if (1..=24).contains(&value.len())
+            && value.chars().all(|c| c.is_ascii_alphanumeric() || c == '.')
+        {
+            fields.push(format!("{key}={value}"));
+        }
+    }
+    Some(format!(
+        "\x1b]6973;agent;nonce={nonce};context;{sent_at_ms};{session_id};;{}\x07",
+        fields.join(",")
+    ))
+}
+
+/// SOLO: Whether `model` can go into the escape sequence as a model's id: up
+/// to 128 ASCII letters, digits, `-`, `_`, `.`, `:`, `@`, `/`, `[` or `]`.
+fn is_model_id(model: &str) -> bool {
+    (1..=128).contains(&model.len())
+        && model.chars().all(|c| {
+            c.is_ascii_alphanumeric() || matches!(c, '-' | '_' | '.' | ':' | '@' | '/' | '[' | ']')
+        })
+}
+
 /// SOLO: The report of the model Claude Code's `PostModelSwitch` input says
 /// it switched to (`to_model`), with `[1m]` when the switch asked for the
 /// larger window (`requested_model`, as `/model sonnet[1m]` does), or nothing
@@ -429,12 +530,7 @@ fn model_sequence(
     {
         model.push_str("[1m]");
     }
-    let is_model = (1..=128).contains(&model.len())
-        && model.chars().all(|c| {
-            c.is_ascii_alphanumeric()
-                || matches!(c, '-' | '_' | '.' | ':' | '@' | '/' | '[' | ']')
-        });
-    if !is_model {
+    if !is_model_id(&model) {
         return None;
     }
     let session_id = session_id_of(input).unwrap_or_default();
@@ -1493,6 +1589,138 @@ mod tests {
         ] {
             assert_eq!(model_sequence(input, "n", "1", None), None, "{input}");
         }
+    }
+
+    /// SOLO: Claude Code's hooks report the context limit from their input
+    /// and what the environment says about compacting; a subagent's don't.
+    #[test]
+    fn hooks_report_the_context_limit() {
+        let report = |input: &str, variables: &[(&str, &str)]| {
+            let session_id = session_id_of(input).unwrap_or_default();
+            let sequence = context_sequence(input, "n", "7", &session_id, None, |name| {
+                variables
+                    .iter()
+                    .find(|(variable, _)| *variable == name)
+                    .map(|(_, value)| value.to_string())
+            })?;
+            let fields = sequence
+                .strip_prefix("\x1b]6973;agent;nonce=n;context;7;s1;;")?
+                .strip_suffix('\x07')?;
+            Some(fields.to_string())
+        };
+        // The shape of Claude Code 2.1.358's inputs.
+        let stop = r#"{"session_id":"s1","transcript_path":"C:\\s1.jsonl","cwd":"D:\\repo","permission_mode":"default","hook_event_name":"Stop","model":"claude-opus-5-6","context_window":{"context_window_size":1000000},"stop_hook_active":false}"#;
+        let limit = "model=claude-opus-5-6,context_window_size=1000000";
+        assert_eq!(report(stop, &[]).as_deref(), Some(limit));
+        // In an agent started with `--agent`, too, but not in a subagent.
+        assert_eq!(
+            report(
+                &stop.replace("\"cwd\"", "\"agent_type\":\"reviewer\",\"cwd\""),
+                &[]
+            )
+            .as_deref(),
+            Some(limit)
+        );
+        assert_eq!(
+            report(
+                &stop.replace("\"cwd\"", "\"agent_id\":\"a1\",\"cwd\""),
+                &[("DISABLE_COMPACT", "1")]
+            ),
+            None
+        );
+        // Another agent's hook, or no session.
+        assert_eq!(
+            context_sequence(stop, "n", "7", "s1", Some("qwen"), |_| None),
+            None
+        );
+        assert_eq!(report(r#"{"hook_event_name":"Stop"}"#, &[]), None);
+        assert_eq!(report("", &[]), None);
+
+        // A start has no limit yet, but the environment.
+        let start = r#"{"session_id":"s1","hook_event_name":"SessionStart","source":"startup","model":"claude-opus-5-6"}"#;
+        assert_eq!(report(start, &[]).as_deref(), Some(""));
+        assert_eq!(
+            report(
+                start,
+                &[
+                    ("CLAUDE_CODE_AUTO_COMPACT_WINDOW", " 300000 "),
+                    ("CLAUDE_CODE_DISABLE_1M_CONTEXT", "1"),
+                    ("ANTHROPIC_API_KEY", "secret"),
+                ]
+            )
+            .as_deref(),
+            Some("auto_compact_window=300000,disable_1m_context=1")
+        );
+        // Nothing that could end the sequence or split its fields.
+        for value in ["", "a;b", "1,model=x", "1\u{7}", "1234567890123456789012345"] {
+            assert_eq!(
+                report(start, &[("CLAUDE_CODE_AUTO_COMPACT_WINDOW", value)]).as_deref(),
+                Some(""),
+                "{value:?}"
+            );
+        }
+
+        // A limit that isn't one, or without its model.
+        for bad in ["0", "-1", "999", "100000001", "1e6", "\"1000000\"", "null", "[1]"] {
+            let input = stop.replace(":1000000}", &format!(":{bad}}}"));
+            assert_ne!(input, stop);
+            assert_eq!(report(&input, &[]).as_deref(), Some(""), "{bad}");
+        }
+        for model in ["\"a;b\"", "\"\"", "7", "null", "\"my model\""] {
+            let input = stop.replace("\"claude-opus-5-6\"", model);
+            assert_eq!(report(&input, &[]).as_deref(), Some(""), "{model}");
+        }
+    }
+
+    /// SOLO: the context report is written right after the report of the
+    /// event, in one write, for an edit too.
+    #[test]
+    fn the_context_report_follows_the_events() {
+        let written = |input: serde_json::Value| {
+            let writes = std::cell::RefCell::new(Vec::new());
+            report_hook(
+                Vec::new(),
+                input.to_string(),
+                "n".to_string(),
+                "7".to_string(),
+                |name| (name == "DISABLE_COMPACT").then(|| "1".to_string()),
+                |bytes| {
+                    writes
+                        .borrow_mut()
+                        .push(String::from_utf8_lossy(bytes).into_owned());
+                    Ok(())
+                },
+            );
+            writes.into_inner()
+        };
+        let context = "\x1b]6973;agent;nonce=n;context;7;s1;;model=claude-opus-5-6,context_window_size=1000000,disable_compact=1\x07";
+        let file = std::env::temp_dir().join("a.rs");
+        let event = |name: &str| {
+            serde_json::json!({
+                "session_id": "s1",
+                "hook_event_name": name,
+                "model": "claude-opus-5-6",
+                "context_window": { "context_window_size": 1_000_000 },
+                "tool_name": "Edit",
+                "tool_input": { "file_path": file },
+            })
+        };
+        for (name, kind) in [("Stop", "stop"), ("PostToolUse", "edit")] {
+            let writes = written(event(name));
+            assert_eq!(writes.len(), 1, "{writes:?}");
+            let reports = &writes[0];
+            assert!(
+                reports.starts_with(&format!("\x1b]6973;agent;nonce=n;{kind};7;s1")),
+                "{reports:?}"
+            );
+            assert!(reports.ends_with(&format!("\x07{context}")), "{reports:?}");
+        }
+        // A subagent's edit is the session's; its model and limit aren't.
+        let mut event = event("PostToolUse");
+        event["agent_id"] = "a1".into();
+        let writes = written(event);
+        assert_eq!(writes.len(), 1, "{writes:?}");
+        assert!(!writes[0].contains(";context;"), "{writes:?}");
     }
 
     #[test]

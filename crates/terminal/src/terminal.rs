@@ -729,6 +729,9 @@ pub enum Event {
     /// SOLO: an AI agent (or Solo's plugin for it) reported how fast its
     /// model answered a request (see [`shell_integration::AgentResponse`]).
     AgentResponse(shell_integration::AgentResponse),
+    /// SOLO: an AI agent's hook reported how much context its session has
+    /// room for (see [`shell_integration::AgentContextReport`]).
+    AgentContextReported(shell_integration::AgentContextReport),
     /// SOLO: an AI agent's hook reported the agent switched its model (see
     /// [`shell_integration::AgentModelSwitch`]).
     AgentModelSwitched(shell_integration::AgentModelSwitch),
@@ -2270,6 +2273,11 @@ impl Terminal {
                 }
                 if let Some(response) = shell_integration::AgentResponse::parse(params) {
                     cx.emit(Event::AgentResponse(response));
+                    return;
+                }
+                if let Some(report) = shell_integration::AgentContextReport::parse(params) {
+                    log::debug!("agent context report {report:?}");
+                    cx.emit(Event::AgentContextReported(report));
                     return;
                 }
                 if let Some(switch) = shell_integration::AgentModelSwitch::parse(params) {

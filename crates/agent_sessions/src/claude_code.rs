@@ -33,6 +33,7 @@
 //!   `toolInputStreamMs`). `message.usage.output_tokens` is the whole
 //!   response's on every block. `perTurnEffort` (or else `effort`) is the
 //!   reasoning effort the request ran at.
+//! - `version`, on most entries: Claude Code's version.
 //!
 //! Others (`attachment`, `file-history-snapshot`, `last-prompt`, `mode`, ...)
 //! are skipped, as are fields not named here.
@@ -98,10 +99,6 @@ impl AgentAdapter for ClaudeCode {
     fn parse_line(&self, line: &str) -> Vec<TranscriptEntry> {
         parse_line(line)
     }
-
-    fn context_window(&self, model: &str) -> Option<u64> {
-        context_window(model)
-    }
 }
 
 fn config_dir() -> Option<PathBuf> {
@@ -157,7 +154,7 @@ fn find_session_in(config_dir: &Path, probe: &TerminalProbe) -> Option<SessionLo
 
 /// A path as Claude, a native program, sees it: Git Bash and MSYS report
 /// `/d/work` for `D:\work`.
-fn native_path(path: &Path) -> PathBuf {
+pub(crate) fn native_path(path: &Path) -> PathBuf {
     if cfg!(windows)
         && let Some(path) = path.to_str()
         && let Some(rest) = path.strip_prefix('/')
@@ -285,7 +282,7 @@ fn transcripts_in(dir: &Path) -> Vec<SessionLocation> {
 
 /// SOLO: a file of Claude Code's that's meant to be small, such as the record
 /// of a running instance, or `None` if it's not (R3 L-A3).
-fn read_small_file(path: &Path) -> Option<String> {
+pub(crate) fn read_small_file(path: &Path) -> Option<String> {
     const MAX_BYTES: u64 = 1024 * 1024;
     let mut text = String::new();
     std::fs::File::open(path)
@@ -408,6 +405,14 @@ pub(crate) fn parse_line(line: &str) -> Vec<TranscriptEntry> {
                 .and_then(Value::as_u64);
             vec![TranscriptEntry::Compacted { tokens_after }]
         }
+        // SOLO: some of the user's commands are recorded this way.
+        Some("system")
+            if field("subtype") == Some("local_command")
+                && !sidechain
+                && field("content").is_some_and(is_settings_command) =>
+        {
+            vec![TranscriptEntry::SettingsCommand]
+        }
         _ => Vec::new(),
     }
 }
@@ -463,6 +468,9 @@ fn parse_user(entry: &Value, sidechain: bool) -> Vec<TranscriptEntry> {
     if !sidechain && let Some(effort) = effort_set(&prompt) {
         entries.push(TranscriptEntry::Effort(effort));
     }
+    if !sidechain && is_settings_command(&prompt) {
+        entries.push(TranscriptEntry::SettingsCommand);
+    }
     // SOLO: a prompt of only images is one too; images in a tool's result
     // aren't the user's.
     let only_images = prompt.trim().is_empty() && images > 0 && entries.is_empty();
@@ -510,6 +518,17 @@ fn effort_set(text: &str) -> Option<String> {
         return None;
     }
     effort_level(level)
+}
+
+/// SOLO: whether `text` records that the user ran `/autocompact` or
+/// `/config`, which save settings the session goes by. No record of these
+/// two has been seen: the form is assumed from others, such as
+/// `<command-name>/login</command-name>`.
+fn is_settings_command(text: &str) -> bool {
+    text.trim_start()
+        .strip_prefix("<command-name>")
+        .and_then(|rest| rest.split_once("</command-name>"))
+        .is_some_and(|(name, _)| matches!(name.trim(), "/autocompact" | "/config"))
 }
 
 /// SOLO: `text` without the color and style escapes (`ESC [ … m`) a
@@ -623,6 +642,9 @@ fn parse_assistant(entry: &Value, sidechain: bool) -> Vec<TranscriptEntry> {
         {
             model.push_str("[1m]");
         }
+        if let Some(version) = string_field(entry, "version") {
+            entries.push(TranscriptEntry::AgentVersion(version));
+        }
         entries.push(TranscriptEntry::Usage {
             api_message_id,
             model,
@@ -728,36 +750,6 @@ fn parse_cost_state(entry: &Value) -> ReportedUsage {
     ReportedUsage {
         estimated_cost_usd: entry.get("totalCostUSD").and_then(Value::as_f64),
         models,
-    }
-}
-
-/// Context windows of the models Claude Code runs, as Anthropic documents
-/// them. A model not listed has none, rather than a guess.
-fn context_window(model: &str) -> Option<u64> {
-    const MILLION: u64 = 1_000_000;
-    if model.ends_with("[1m]") {
-        return Some(MILLION);
-    }
-    // Dated ids, e.g. `claude-sonnet-4-5-20250929`.
-    let model = match model.rsplit_once('-') {
-        Some((base, date)) if date.len() == 8 && date.chars().all(|c| c.is_ascii_digit()) => base,
-        _ => model,
-    };
-    match model {
-        // SOLO: Fable 5.2, Opus 5.6, Sonnet 5.6 and Mythos 5.2 take 1M
-        // tokens, per platform.claude.com/docs/en/models/overview (read
-        // 2026-12-22, G89).
-        "claude-fable-5-2" | "claude-opus-5-6" | "claude-sonnet-5-6" | "claude-mythos-5-2" => {
-            Some(MILLION)
-        }
-        "claude-fable-5-1" | "claude-mythos-5-1" | "claude-fable-5" | "claude-opus-5-5"
-        | "claude-opus-5" | "claude-opus-4-8" | "claude-opus-4-7" | "claude-opus-4-6"
-        | "claude-sonnet-5-5" | "claude-sonnet-5" | "claude-sonnet-4-6" | "claude-haiku-5-5" => {
-            Some(MILLION)
-        }
-        "claude-haiku-4-5" | "claude-sonnet-4-5" | "claude-opus-4-5" | "claude-opus-4-1"
-        | "claude-opus-4" | "claude-sonnet-4" => Some(200_000),
-        _ => None,
     }
 }
 
@@ -946,7 +938,7 @@ mod tests {
         assert_eq!(state.usage.turn, TokenUsage::default());
         assert_eq!(state.usage.model.as_deref(), Some("claude-sonnet-5-5"));
         assert_eq!(state.usage.context_tokens, Some(2 + 46685 + 1643));
-        assert_eq!(state.usage.context_window, Some(1_000_000));
+        assert_eq!(state.usage.context_window, Some(400_000));
         assert!(!state.usage.context_nearly_full());
 
         let reported = state.reported_usage.as_ref().unwrap();
@@ -988,20 +980,6 @@ mod tests {
 
     #[test]
     fn test_context_window() {
-        assert_eq!(context_window("claude-opus-5-5"), Some(1_000_000));
-        assert_eq!(context_window("claude-haiku-4-5-20251001"), Some(200_000));
-        assert_eq!(context_window("claude-sonnet-4-5[1m]"), Some(1_000_000));
-        assert_eq!(context_window("some-new-model"), None);
-        // SOLO: the models of 2026-12 (G89).
-        for model in [
-            "claude-opus-5-6",
-            "claude-sonnet-5-6",
-            "claude-fable-5-2",
-            "claude-mythos-5-2",
-        ] {
-            assert_eq!(context_window(model), Some(1_000_000), "{model}");
-        }
-
         let usage = UsageSummary {
             context_tokens: Some(170_000),
             context_window: Some(200_000),
@@ -1024,7 +1002,79 @@ mod tests {
         state.apply_all(parse_line(
             r#"{"type":"assistant","requestedModel":"sonnet[1m]","message":{"model":"claude-sonnet-4-5-20250929","id":"m2","content":[],"usage":{"input_tokens":1,"output_tokens":1,"cache_read_input_tokens":300000,"cache_creation_input_tokens":0}}}"#,
         ));
+        // Only the models that take 1M by default are compacted at 400K.
         assert_eq!(state.usage.context_window, Some(1_000_000));
+    }
+
+    /// SOLO: with nothing set, the context counts to where Claude Code
+    /// compacts it: 400K tokens on the models that take 1M by default.
+    #[test]
+    fn test_context_counts_to_the_auto_compact_window() {
+        let mut state = SessionState::new(AgentKind::ClaudeCode);
+        let answer = |id: &str, context: u64| {
+            format!(
+                r#"{{"type":"assistant","message":{{"model":"claude-opus-5-6","id":"{id}","content":[],"usage":{{"input_tokens":{context},"output_tokens":1}}}}}}"#
+            )
+        };
+        state.apply_all(parse_line(&answer("m1", 169_000)));
+        assert_eq!(state.usage.context_window, Some(400_000));
+        assert_eq!(state.usage.context_fraction(), Some(0.4225));
+        // Past it, so this conversation's window is larger: the model's limit.
+        state.apply_all(parse_line(&answer("m2", 450_000)));
+        assert_eq!(state.usage.context_window, Some(1_000_000));
+        // Past the limit: no window rather than a wrong one.
+        state.apply_all(parse_line(&answer("m3", 1_000_001)));
+        assert_eq!(state.usage.context_window, None);
+        // Compacted: its window again.
+        state.apply_all(parse_line(
+            r#"{"type":"system","subtype":"compact_boundary","compactMetadata":{"trigger":"auto","preTokens":450000,"postTokens":30000}}"#,
+        ));
+        assert_eq!(state.usage.context_window, Some(400_000));
+    }
+
+    /// SOLO: the commands that save settings, in both of the forms commands
+    /// are recorded in.
+    #[test]
+    fn test_settings_commands() {
+        let user = |text: &str, sidechain: bool| {
+            parse_line(
+                &serde_json::json!({
+                    "type": "user",
+                    "isSidechain": sidechain,
+                    "message": { "role": "user", "content": text },
+                })
+                .to_string(),
+            )
+        };
+        let system = |text: &str| {
+            parse_line(
+                &serde_json::json!({
+                    "type": "system",
+                    "subtype": "local_command",
+                    "content": text,
+                })
+                .to_string(),
+            )
+        };
+        let ran = |entries: Vec<TranscriptEntry>| {
+            entries
+                .iter()
+                .any(|entry| matches!(entry, TranscriptEntry::SettingsCommand))
+        };
+        let autocompact = "<command-name>/autocompact</command-name>\n            <command-message>autocompact</command-message>\n            <command-args>300k</command-args>";
+        assert!(ran(user(autocompact, false)));
+        assert!(ran(system(autocompact)));
+        assert!(ran(user("<command-name>/config</command-name>", false)));
+        for other in [
+            "<command-name>/effort</command-name>",
+            "<command-name>/compact</command-name>",
+            "/autocompact 300k",
+            "What does <command-name>/autocompact</command-name> do?",
+        ] {
+            assert!(!ran(user(other, false)), "{other}");
+            assert!(!ran(system(other)), "{other}");
+        }
+        assert!(!ran(user(autocompact, true)));
     }
 
     /// SOLO: what `/effort` printed is the effort right away; the next
@@ -1110,10 +1160,10 @@ mod tests {
             r#"{"type":"assistant","message":{"model":"claude-opus-5-5","id":"m","content":[],"usage":{"input_tokens":1,"output_tokens":1,"cache_read_input_tokens":299999,"cache_creation_input_tokens":0}}}"#,
         ));
         let session = state.usage.session;
-        assert_eq!(state.usage.context_fraction(), Some(0.3));
+        assert_eq!(state.usage.context_fraction(), Some(0.75));
         state.switch_model("claude-fable-5-2".into());
         assert_eq!(state.usage.model.as_deref(), Some("claude-fable-5-2"));
-        assert_eq!(state.usage.context_fraction(), Some(0.3));
+        assert_eq!(state.usage.context_fraction(), Some(0.75));
         // More context than the model takes: no window rather than a wrong one.
         state.switch_model("claude-sonnet-4-5".into());
         assert_eq!(state.usage.model.as_deref(), Some("claude-sonnet-4-5"));

@@ -18,6 +18,11 @@ pub struct ShellProgram {
     /// `claude --resume` for `node …\claude-code\cli.js --resume`, or for
     /// `cmd /c "…\claude.cmd" --resume`.
     pub command: String,
+    /// The arguments of the program `command` names, each as the program got
+    /// it: `command` has them joined. Of a program that `cmd` or PowerShell
+    /// runs, and that isn't found below it, a value with a space can be in
+    /// pieces.
+    pub arguments: Vec<String>,
     /// Its whole command line.
     pub command_line: String,
 }
@@ -174,10 +179,24 @@ fn descendants(root: u32, processes: &[Process]) -> Vec<ShellProgram> {
             if CONSOLE_PROGRAMS.contains(&name) {
                 continue;
             }
+            // `cmd` and PowerShell have the command line they run without its
+            // inner quotes; the program itself has its arguments as given.
+            let runs_program = |child: &&Process| {
+                child.parent == process.pid
+                    && child.pid != process.pid
+                    && child.start_time >= process.start_time
+                    && program_command(&child.argv)
+                        .is_some_and(|command| command.split(' ').next() == Some(name))
+            };
+            let program = runs_command_line(&process.argv)
+                .then(|| processes.iter().find(runs_program))
+                .flatten();
+            let arguments = program_arguments(&program.unwrap_or(process).argv);
             found.push(ShellProgram {
                 pid: process.pid,
                 start_time: process.start_time,
                 command,
+                arguments,
                 command_line: process.argv.join(" "),
             });
         }
@@ -204,13 +223,11 @@ pub(crate) fn program_command(argv: &[String]) -> Option<String> {
     };
     match name.as_str() {
         "cmd" => {
-            let ix = rest
-                .iter()
-                .position(|arg| arg.eq_ignore_ascii_case("/c") || arg.eq_ignore_ascii_case("/k"))?;
+            let ix = script_index(&name, rest)?;
             // What follows `/c` is one command line, often in one argument.
-            let line = rest_from(ix + 1);
+            let line = rest_from(ix);
             let line = line.trim().trim_start_matches('"');
-            let quoted = rest_from(ix + 1).trim().starts_with('"');
+            let quoted = rest_from(ix).trim().starts_with('"');
             let end = if quoted {
                 line.find('"')
             } else {
@@ -222,28 +239,116 @@ pub(crate) fn program_command(argv: &[String]) -> Option<String> {
             };
             Some(joined(file_name(program)?, args.to_string()))
         }
-        "powershell" | "pwsh" => {
-            let ix = rest.iter().position(|arg| {
-                ["-file", "-f", "-command", "-c"].contains(&arg.to_ascii_lowercase().as_str())
-            });
-            match ix {
-                Some(ix) => {
-                    let script = rest.get(ix + 1)?;
-                    let script = script.split_whitespace().next().unwrap_or(script);
-                    Some(joined(file_name(script)?, rest_from(ix + 2)))
-                }
-                None => Some(name),
+        "powershell" | "pwsh" => match script_index(&name, rest) {
+            Some(ix) => {
+                let script = rest.get(ix)?;
+                let script = script.split_whitespace().next().unwrap_or(script);
+                Some(joined(file_name(script)?, rest_from(ix + 1)))
             }
-        }
-        "node" | "bun" | "deno" | "python" | "python3" => {
-            let ix = rest.iter().position(|arg| !arg.starts_with('-'));
-            match ix {
-                Some(ix) => Some(joined(script_name(&rest[ix])?, rest_from(ix + 1))),
-                None => Some(name),
-            }
-        }
+            None => Some(name),
+        },
+        "node" | "bun" | "deno" | "python" | "python3" => match script_index(&name, rest) {
+            Some(ix) => Some(joined(script_name(&rest[ix])?, rest_from(ix + 1))),
+            None => Some(name),
+        },
         _ => Some(joined(name, rest_from(0))),
     }
+}
+
+/// Where the script or the command line that `runner` runs is in its
+/// arguments.
+fn script_index(runner: &str, arguments: &[String]) -> Option<usize> {
+    let after = |flags: &[&str]| {
+        arguments
+            .iter()
+            .position(|argument| flags.contains(&argument.to_ascii_lowercase().as_str()))
+            .map(|ix| ix + 1)
+    };
+    match runner {
+        "cmd" => after(&["/c", "/k"]),
+        "powershell" | "pwsh" => after(&["-file", "-f", "-command", "-c"]),
+        "node" | "bun" | "deno" | "python" | "python3" => arguments
+            .iter()
+            .position(|argument| !argument.starts_with('-')),
+        _ => None,
+    }
+}
+
+/// Whether `argv` runs a shell that takes the command line to run.
+fn runs_command_line(argv: &[String]) -> bool {
+    argv.first()
+        .and_then(|program| file_name(program))
+        .is_some_and(|name| matches!(name.as_str(), "cmd" | "powershell" | "pwsh"))
+}
+
+/// The arguments of the program that [`program_command`] names.
+fn program_arguments(argv: &[String]) -> Vec<String> {
+    let Some((first, rest)) = argv.split_first() else {
+        return Vec::new();
+    };
+    let name = file_name(first).unwrap_or_default();
+    match name.as_str() {
+        "cmd" | "powershell" | "pwsh" => script_index(&name, rest)
+            .and_then(|ix| rest.get(ix..))
+            .map(command_line_arguments)
+            .unwrap_or_default(),
+        "node" | "bun" | "deno" | "python" | "python3" => script_index(&name, rest)
+            .and_then(|ix| rest.get(ix + 1..))
+            .unwrap_or_default()
+            .to_vec(),
+        _ => rest.to_vec(),
+    }
+}
+
+/// The arguments of the program in `words`, the command line a shell was
+/// given to run, as Windows splits it: of `/c ""C:\npm\x.cmd" --a b"`, all of
+/// `C:\npm\x.cmd --a b` is one word, and a space in a path or a value inside
+/// starts another.
+fn command_line_arguments(words: &[String]) -> Vec<String> {
+    let Some(first) = words.first() else {
+        return Vec::new();
+    };
+    let program = first.split_whitespace().next().unwrap_or_default();
+    // A path can have spaces in it: it ends with its extension.
+    let path_end = program
+        .contains(['\\', '/'])
+        .then(|| {
+            words
+                .iter()
+                .enumerate()
+                .find_map(|(ix, word)| Some((ix, script_path_end(word)?)))
+        })
+        .flatten();
+    let (ix, end) = path_end.unwrap_or_else(|| {
+        let start = first.len() - first.trim_start().len();
+        (0, start + program.len())
+    });
+    let after_program = words
+        .get(ix)
+        .and_then(|word| word.get(end..))
+        .unwrap_or_default();
+    let after_program = after_program.strip_prefix('"').unwrap_or(after_program);
+    let others = words.get(ix + 1..).unwrap_or_default();
+    if after_program.trim().is_empty() {
+        return others.to_vec();
+    }
+    agent_sessions::split_command_line(&format!("{after_program} {}", others.join(" ")))
+}
+
+/// Where the path of a program or a script at the start of `text` ends, by
+/// its extension.
+fn script_path_end(text: &str) -> Option<usize> {
+    let lowercase = text.to_ascii_lowercase();
+    let ends = [".cmd", ".bat", ".exe", ".ps1"]
+        .into_iter()
+        .flat_map(|extension| lowercase.match_indices(extension))
+        .map(|(ix, extension)| ix + extension.len());
+    ends.filter(|end| {
+        text.get(*end..).is_some_and(|rest| {
+            rest.is_empty() || rest.starts_with(|next: char| next == '"' || next.is_whitespace())
+        })
+    })
+    .min()
 }
 
 /// The lowercase name of the program at `path`, without its extension.
@@ -323,6 +428,63 @@ mod tests {
         assert_eq!(command(&[]), None);
     }
 
+    #[test]
+    fn test_program_arguments() {
+        let settings = r"D:\my cfg\s.json";
+        for args in [
+            &[r"C:\Users\a\.local\bin\claude.exe", "--settings", settings][..],
+            &["node", r"C:\npm\claude-code\cli.js", "--settings", settings][..],
+            &["cmd.exe", "/c", "claude", "--settings", settings][..],
+            &[
+                "cmd.exe",
+                "/d",
+                "/c",
+                r#""E:\my bin\claude.cmd" --settings "D:\my cfg\s.json""#,
+            ][..],
+            &["pwsh", "-File", r"C:\npm\claude.ps1", "--settings", settings][..],
+            &["pwsh", "-Command", r#"claude --settings "D:\my cfg\s.json""#][..],
+        ] {
+            assert_eq!(
+                program_arguments(&argv(args)),
+                ["--settings", settings],
+                "{args:?}"
+            );
+        }
+        // A script, as Windows runs it and splits that: the quotes around the
+        // script and all of what follows `/c` leave one argument, and those
+        // around a path with a space none.
+        for args in [
+            &["cmd.exe", "/c", r"C:\npm\claude.cmd --autocompact 500k"][..],
+            &["cmd.exe", "/c", r"C:\my npm\claude.cmd --autocompact 500k"][..],
+            &[
+                "cmd.exe",
+                "/c",
+                r"C:\my",
+                r"npm\claude.cmd --autocompact 500k",
+            ][..],
+            &["cmd.exe", "/c", r"C:\npm\claude.cmd", "--autocompact", "500k"][..],
+            &["cmd.exe", "/d", "/s", "/c", "claude --autocompact 500k"][..],
+            &["cmd.exe", "/c", "claude.cmd --autocompact 500k & pause"][..],
+        ] {
+            assert_eq!(
+                program_arguments(&argv(args)),
+                ["--autocompact", "500k"],
+                "{args:?}"
+            );
+        }
+        for args in [
+            &["claude"][..],
+            &["cmd.exe", "/c", r"C:\npm\claude.cmd"][..],
+            &["cmd.exe", "/c", r"C:\my", r"npm\claude.cmd"][..],
+            &["node", "claude-code/cli.js"][..],
+            &["powershell.exe"][..],
+            &["cmd.exe", "/c"][..],
+            &[][..],
+        ] {
+            assert_eq!(program_arguments(&argv(args)), [""; 0], "{args:?}");
+        }
+    }
+
     fn process(pid: u32, parent: u32, start_time: u64, args: &[&str]) -> Process {
         Process {
             pid,
@@ -351,5 +513,47 @@ mod tests {
             .map(|program| program.command)
             .collect();
         assert_eq!(commands, ["claude -c", "fake claude", "ping 127.0.0.1"]);
+    }
+
+    /// What `cmd` has of `/c ""C:\npm\claude.cmd" --settings "D:\my cfg\s.json""`
+    /// doesn't tell where the value ends; the program it runs does.
+    #[test]
+    fn test_arguments_with_spaces_below_cmd() {
+        let cli = r"C:\npm\node_modules\@anthropic-ai\claude-code\cli.js";
+        let settings = r"D:\my cfg\s.json";
+        let claude_arguments = |cmd: &[&str], child: &[&str]| -> Vec<String> {
+            descendants(
+                10,
+                &[
+                    process(10, 1, 100, &["pwsh.exe"]),
+                    process(11, 10, 101, cmd),
+                    process(12, 11, 102, child),
+                    // What Claude starts has its own.
+                    process(13, 12, 103, &["node.exe", cli, "-p", "hi"]),
+                ],
+            )
+            .into_iter()
+            .find(|program| program.command.starts_with("claude"))
+            .map(|program| program.arguments)
+            .unwrap_or_default()
+        };
+        let node = ["node.exe", cli, "--settings", settings];
+        let line = r"C:\npm\claude.cmd --settings D:\my";
+        assert_eq!(
+            claude_arguments(&["cmd.exe", "/c", line, r"cfg\s.json"], &node),
+            ["--settings", settings]
+        );
+        // The same with a space in the script's path.
+        let line = r"npm\claude.cmd --settings D:\my";
+        assert_eq!(
+            claude_arguments(&["cmd.exe", "/c", r"C:\my", line, r"cfg\s.json"], &node),
+            ["--settings", settings]
+        );
+        // Another program below it says nothing of Claude's arguments.
+        let line = r"C:\npm\claude.cmd --autocompact 500k";
+        assert_eq!(
+            claude_arguments(&["cmd.exe", "/c", line], &["ping", "127.0.0.1"]),
+            ["--autocompact", "500k"]
+        );
     }
 }

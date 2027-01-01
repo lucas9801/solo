@@ -1647,6 +1647,42 @@ impl AgentResponse {
     }
 }
 
+/// SOLO: The kind of an agent report about how much context Claude Code's
+/// session has room for: `OSC 6973 ; agent ; nonce=<nonce> ; context ;
+/// <order> ; <session id> ; <agent> ; <key>=<value>,...`, with the fields of
+/// [`agent_sessions::ContextReport`].
+pub const AGENT_CONTEXT_REPORT: &str = "context";
+
+/// SOLO: What an agent's hook reported about its session's context.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct AgentContextReport {
+    /// When the hook started (ms since the epoch): hooks run in the
+    /// background and can arrive out of order.
+    pub sent_at_ms: Option<u64>,
+    pub raw_session_id: String,
+    pub context: agent_sessions::ContextReport,
+}
+
+impl AgentContextReport {
+    /// Parses the parameters after the nonce, if it's a context report that
+    /// names its session.
+    pub fn parse(params: &[String]) -> Option<Self> {
+        let (kind, rest) = params.split_first()?;
+        if kind.trim() != AGENT_CONTEXT_REPORT {
+            return None;
+        }
+        let raw_session_id = rest.get(1)?.trim();
+        if !is_session_id(raw_session_id) {
+            return None;
+        }
+        Some(Self {
+            sent_at_ms: rest.first().and_then(|sent_at| sent_at.trim().parse().ok()),
+            raw_session_id: raw_session_id.to_string(),
+            context: agent_sessions::ContextReport::parse(rest.get(3)?),
+        })
+    }
+}
+
 /// SOLO: The kind of an agent report that the agent switched its model
 /// (Claude Code's `PostModelSwitch` hook): `OSC 6973 ; agent ; nonce=<nonce>
 /// ; model ; <order> ; <session id> ; <agent> ; <model id>` (G89).
@@ -1976,27 +2012,7 @@ impl AgentHook {
     }
 }
 
-/// SOLO: Whether `path` names a network location (`\\server\share`,
-/// `//server/share`, `\\?\UNC\...`) or a device (`\\.\...`), where looking
-/// at it could connect to another machine. Drive letters mapped to network
-/// shares aren't detected here.
-pub fn is_network_path(path: &Path) -> bool {
-    let text = path.to_string_lossy();
-    let bytes = text.as_bytes();
-    let is_separator = |byte: u8| byte == b'\\' || byte == b'/';
-    if bytes.len() < 2 || !is_separator(bytes[0]) || !is_separator(bytes[1]) {
-        return false;
-    }
-    // `\\?\C:\...` is a local path in verbatim form.
-    let rest = &text[2..];
-    match rest.strip_prefix("?\\").or_else(|| rest.strip_prefix("?/")) {
-        Some(verbatim) => {
-            let verbatim = verbatim.as_bytes();
-            !(verbatim.len() >= 2 && verbatim[0].is_ascii_alphabetic() && verbatim[1] == b':')
-        }
-        None => true,
-    }
-}
+pub use agent_sessions::is_network_path;
 
 /// SOLO: Whether `id` can be an agent's session id: up to 128 letters,
 /// digits, `-` or `_`.
@@ -4169,6 +4185,8 @@ mod tests {
         for network in [
             r"\\attacker\share",
             "//attacker/share",
+            r"/\attacker\share",
+            r"\/attacker/share",
             r"\\?\UNC\attacker\share",
             r"\\.\pipe\x",
         ] {
@@ -4584,6 +4602,48 @@ mod tests {
             parse_agent_edit(&params(&["edit", "1", "s", "", r"\\host\share\a.rs"])),
             None
         );
+    }
+
+    /// SOLO: a context report names its session; its fields are checked.
+    #[test]
+    fn parses_agent_context_reports() {
+        let params = |params: &[&str]| -> Vec<String> {
+            params.iter().map(|param| param.to_string()).collect()
+        };
+        let session = "0b6f2c1e-8a8e-4c1a-9a51-3c3f2a0d9e11";
+        let fields = "model=claude-opus-5-6,context_window_size=1000000";
+        let context = agent_sessions::ContextReport::parse(fields);
+        assert_ne!(context, Default::default());
+        assert_eq!(
+            AgentContextReport::parse(&params(&["context", "17", session, "", fields])),
+            Some(AgentContextReport {
+                sent_at_ms: Some(17),
+                raw_session_id: session.to_string(),
+                context,
+            })
+        );
+        // Nothing set: still a report, as something may have been before.
+        assert_eq!(
+            AgentContextReport::parse(&params(&["context", "", session, "", ""])),
+            Some(AgentContextReport {
+                sent_at_ms: None,
+                raw_session_id: session.to_string(),
+                context: Default::default(),
+            })
+        );
+        for report in [
+            &["context"][..],
+            &["context", "17", session, ""],
+            &["context", "17", "", "", fields],
+            &["context", "17", "a b", "", fields],
+            &["model", "17", session, "", fields],
+        ] {
+            assert_eq!(
+                AgentContextReport::parse(&params(report)),
+                None,
+                "{report:?}"
+            );
+        }
     }
 
     /// SOLO: Claude reports the model it switches to, in the background

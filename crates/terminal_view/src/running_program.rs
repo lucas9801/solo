@@ -337,6 +337,7 @@ mod tests {
             pid: 1,
             start_time: 0,
             command: command.to_string(),
+            arguments: agent_sessions::command_arguments(command),
             command_line: command_line.to_string(),
         }
     }
