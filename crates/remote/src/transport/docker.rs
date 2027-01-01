@@ -447,7 +447,7 @@ impl DockerExecConnection {
         command.arg(&src_path);
         command.arg(format!("{}:{}", connection_options.container_id, dst_path));
 
-        let output = command.output().await?;
+        let output = util::command::output_in_background(command).await?;
 
         if !output.status.success() {
             let stderr = String::from_utf8_lossy(&output.stderr);
@@ -471,7 +471,7 @@ impl DockerExecConnection {
         ));
         chown_command.arg(&dst_path);
 
-        let output = chown_command.output().await?;
+        let output = util::command::output_in_background(chown_command).await?;
 
         if output.status.success() {
             return Ok(());
@@ -516,7 +516,7 @@ impl DockerExecConnection {
         for arg in args {
             command.arg(arg.as_ref());
         }
-        let output = command.output().await?;
+        let output = util::command::output_in_background(command).await?;
         log::debug!(
             "{}: {:?}",
             redact_arguments(self.docker_cli(), subcommand, args),
@@ -740,7 +740,7 @@ impl RemoteConnection for DockerExecConnection {
                 incoming_tx,
                 outgoing_rx,
                 connection_activity_tx,
-                cx,
+                cx.background_executor(),
             )
             .await
             .and_then(|status| {

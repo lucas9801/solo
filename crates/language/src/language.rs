@@ -38,7 +38,7 @@ use collections::{HashMap, HashSet};
 use futures::Future;
 use futures::future::LocalBoxFuture;
 use futures::lock::OwnedMutexGuard;
-use gpui::{App, AsyncApp, Entity, EntityId, SharedString};
+use gpui::{App, AppContext as _, AsyncApp, Entity, EntityId, SharedString, Task};
 use http_client::HttpClient;
 
 pub use language_core::{
@@ -751,7 +751,7 @@ pub trait LspInstaller {
         &self,
         container_dir: PathBuf,
         delegate: &dyn LspAdapterDelegate,
-    ) -> impl Future<Output = Option<LanguageServerBinary>>;
+    ) -> impl Send + Future<Output = Option<LanguageServerBinary>>;
 }
 
 #[async_trait(?Send)]
@@ -872,12 +872,12 @@ where
                 );
             };
 
-            let last_downloaded_binary = self
-                .cached_server_binary(container_dir.to_path_buf(), delegate.as_ref())
-                .await
-                .context(
-                    "did not find existing language server binary, falling back to downloading",
-                );
+            let last_downloaded_binary =
+                cached_server_binary(&self, &container_dir, &delegate, &cx)
+                    .await
+                    .context(
+                        "did not find existing language server binary, falling back to downloading",
+                    );
             // SOLO: Solo's download rules: ask first, nothing offline, and
             // updates only as `downloads.check_updates` says. When they say
             // no, the downloaded binary (if any) is used, as when a download
@@ -901,9 +901,8 @@ where
                 };
 
                 if let Err(error) = binary.as_ref() {
-                    if let Some(prev_downloaded_binary) = self
-                        .cached_server_binary(container_dir.to_path_buf(), delegate.as_ref())
-                        .await
+                    if let Some(prev_downloaded_binary) =
+                        cached_server_binary(&self, &container_dir, &delegate, &cx).await
                     {
                         log::info!(
                             "failed to fetch newest version of language server {:?}. \
@@ -934,6 +933,27 @@ where
         }
         .boxed_local()
     }
+}
+
+/// SOLO: looks at the disk and can run Node.js to check it, so this mustn't run
+/// on the UI thread.
+fn cached_server_binary<LI>(
+    installer: &Arc<LI>,
+    container_dir: &Arc<Path>,
+    delegate: &Arc<dyn LspAdapterDelegate>,
+    cx: &AsyncApp,
+) -> Task<Option<LanguageServerBinary>>
+where
+    LI: LspInstaller + LspAdapter,
+{
+    let installer = installer.clone();
+    let container_dir = container_dir.to_path_buf();
+    let delegate = delegate.clone();
+    cx.background_spawn(async move {
+        installer
+            .cached_server_binary(container_dir, delegate.as_ref())
+            .await
+    })
 }
 
 /// Represents a language for the given range. Some languages (e.g. HTML)

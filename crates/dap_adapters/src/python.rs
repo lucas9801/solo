@@ -20,7 +20,7 @@ use std::{
     ffi::OsStr,
     path::{Path, PathBuf},
 };
-use util::command::new_command;
+use util::command::{new_command, output_in_background, spawn_in_background};
 use util::{ResultExt, paths::PathStyle, rel_path::RelPath};
 
 enum DebugpyLaunchMode<'a> {
@@ -186,17 +186,17 @@ impl PythonDebugAdapter {
         std::fs::create_dir_all(&download_dir)?;
         let venv_python = self.base_venv_path(toolchain, delegate).await?;
 
-        let installation_succeeded = util::command::new_command(venv_python.as_ref())
-            .args([
-                "-m",
-                "pip",
-                "download",
-                "debugpy",
-                "--only-binary=:all:",
-                "-d",
-                download_dir.to_string_lossy().as_ref(),
-            ])
-            .output()
+        let mut download = new_command(venv_python.as_ref());
+        download.args([
+            "-m",
+            "pip",
+            "download",
+            "debugpy",
+            "--only-binary=:all:",
+            "-d",
+            download_dir.to_string_lossy().as_ref(),
+        ]);
+        let installation_succeeded = output_in_background(download)
             .await
             .context("spawn system python")?
             .status
@@ -349,12 +349,12 @@ impl PythonDebugAdapter {
                 };
 
                 let debug_adapter_path = paths::debug_adapters_dir().join(Self::DEBUG_ADAPTER_NAME.as_ref());
-                let output = util::command::new_command(&base_python)
+                let mut create_venv = new_command(&base_python);
+                create_venv
                     .args(["-m", "venv", "zed_base_venv"])
-                    .current_dir(
-                        &debug_adapter_path,
-                    )
-                    .spawn()
+                    .current_dir(&debug_adapter_path);
+                let output = spawn_in_background(create_venv)
+                    .await
                     .map_err(|e| format!("{e:#?}"))?
                     .output()
                     .await
@@ -398,12 +398,9 @@ impl PythonDebugAdapter {
             // Try to detect situations where `python3` exists but is not a real Python interpreter.
             // Notably, on fresh Windows installs, `python3` is a shim that opens the Microsoft Store app
             // when run with no arguments, and just fails otherwise.
-            let Some(output) = new_command(&path)
-                .args(["-c", "print(1 + 2)"])
-                .output()
-                .await
-                .ok()
-            else {
+            let mut check = new_command(&path);
+            check.args(["-c", "print(1 + 2)"]);
+            let Some(output) = output_in_background(check).await.ok() else {
                 continue;
             };
             if output.stdout.trim_ascii() != b"3" {

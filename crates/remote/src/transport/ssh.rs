@@ -306,11 +306,12 @@ struct MasterProcess {
 
 #[cfg(not(windows))]
 impl MasterProcess {
-    pub fn new(
+    pub async fn new(
         askpass_script_path: &std::ffi::OsStr,
         additional_args: Vec<String>,
         socket_path: &std::path::Path,
         destination_args: Vec<String>,
+        cx: &AsyncApp,
     ) -> Result<Self> {
         let args = [
             "-N",
@@ -332,9 +333,15 @@ impl MasterProcess {
             .args(additional_args)
             .args(args);
 
-        master_process.arg(format!("ControlPath={}", socket_path.display()));
+        master_process
+            .arg(format!("ControlPath={}", socket_path.display()))
+            .args(destination_args);
 
-        let process = master_process.args(destination_args).spawn()?;
+        // SOLO: the UI thread waits for this, and starting a process can take
+        // hundreds of milliseconds.
+        let process = cx
+            .background_spawn(async move { master_process.spawn() })
+            .await?;
 
         Ok(MasterProcess { process })
     }
@@ -354,11 +361,12 @@ impl MasterProcess {
 impl MasterProcess {
     const CONNECTION_ESTABLISHED_MAGIC: &str = "ZED_SSH_CONNECTION_ESTABLISHED";
 
-    pub fn new(
+    pub async fn new(
         askpass_script_path: &std::ffi::OsStr,
         askpass_socket_path: &std::ffi::OsStr,
         additional_args: Vec<String>,
         destination_args: Vec<String>,
+        cx: &AsyncApp,
     ) -> Result<Self> {
         // On Windows, `ControlMaster` and `ControlPath` are not supported:
         // https://github.com/PowerShell/Win32-OpenSSH/issues/405
@@ -382,7 +390,11 @@ impl MasterProcess {
             .args(destination_args)
             .arg(remote_command);
 
-        let process = master_process.spawn()?;
+        // SOLO: the UI thread waits for this, and starting a process can take
+        // hundreds of milliseconds.
+        let process = cx
+            .background_spawn(async move { master_process.spawn() })
+            .await?;
 
         Ok(MasterProcess { process })
     }
@@ -645,7 +657,7 @@ impl RemoteConnection for SshRemoteConnection {
             return Task::ready(Err(anyhow!("Remote binary path not set")));
         };
 
-        let mut ssh_command = if self.ssh_platform.os.is_windows() {
+        let ssh_command = if self.ssh_platform.os.is_windows() {
             // TODO: Set the `VARS` environment variables, we do not have `env` on windows
             // so this needs a different approach
             let mut proxy_args = vec![];
@@ -681,21 +693,8 @@ impl RemoteConnection for SshRemoteConnection {
                 .ssh_command(self.ssh_shell_kind, "env", &proxy_args, false)
         };
 
-        let ssh_proxy_process = match ssh_command
-            // IMPORTANT: we kill this process when we drop the task that uses it.
-            .kill_on_drop(true)
-            .spawn()
-        {
-            Ok(process) => process,
-            Err(error) => {
-                return Task::ready(Err(
-                    anyhow::Error::new(error).context("failed to spawn remote server")
-                ));
-            }
-        };
-
-        super::handle_rpc_messages_over_child_process_stdio(
-            ssh_proxy_process,
+        super::start_proxy_process(
+            ssh_command,
             incoming_tx,
             outgoing_rx,
             connection_activity_tx,
@@ -730,16 +729,12 @@ async fn find_existing_control_master(
     let destination_args = connection_options.ssh_destination_args();
     // Use `ssh -G` to resolve the user's effective SSH config for this host.
     // This expands ControlPath tokens (%h, %p, %r, %C, etc.) into actual paths.
-    let output = match util::command::new_command("ssh")
+    let mut resolve_config = util::command::new_command("ssh");
+    resolve_config
         .args(&additional_args)
         .arg("-G")
-        .args(&destination_args)
-        .stdin(Stdio::null())
-        .stdout(Stdio::piped())
-        .stderr(Stdio::null())
-        .output()
-        .await
-    {
+        .args(&destination_args);
+    let output = match util::command::output_in_background(resolve_config).await {
         Ok(output) => output,
         Err(e) => {
             log::debug!("failed to run ssh -G: {e}");
@@ -766,18 +761,14 @@ async fn find_existing_control_master(
     })?;
 
     // Verify the master is actually alive by sending a control command.
-    let check = match util::command::new_command("ssh")
+    let mut check_master = util::command::new_command("ssh");
+    check_master
         .args(additional_args)
         .args(["-O", "check"])
         .arg("-o")
         .arg(format!("ControlPath={}", control_path.display()))
-        .args(&destination_args)
-        .stdin(Stdio::null())
-        .stdout(Stdio::null())
-        .stderr(Stdio::null())
-        .output()
-        .await
-    {
+        .args(&destination_args);
+    let check = match util::command::output_in_background(check_master).await {
         Ok(output) => output,
         Err(e) => {
             log::debug!("failed to run ssh -O check: {e}");
@@ -847,7 +838,9 @@ impl SshRemoteConnection {
                 connection_options.additional_args(),
                 &socket_path,
                 connection_options.ssh_destination_args(),
-            )?;
+                cx,
+            )
+            .await?;
 
             let result = select_biased! {
                 result = askpass.run(Some(SSH_CONNECTION_PROMPT_TIMEOUT)).fuse() => {
@@ -907,7 +900,9 @@ impl SshRemoteConnection {
                 askpass.socket_path().as_ref(),
                 connection_options.additional_args(),
                 connection_options.ssh_destination_args(),
-            )?;
+                cx,
+            )
+            .await?;
 
             let result = select_biased! {
                 result = askpass.run(Some(SSH_CONNECTION_PROMPT_TIMEOUT)).fuse() => {
@@ -1447,10 +1442,10 @@ impl SshRemoteConnection {
         // https://github.com/PowerShell/openssh-portable/blob/b8c08ef9da9450a94a9c5ef717d96a7bd83f3332/sshconnect2.c#L417
         if Self::is_sftp_available().await {
             log::debug!("using SFTP for file upload");
-            let mut command = self.build_sftp_command();
+            let command = self.build_sftp_command();
             let sftp_batch = sftp_put_command(&src_path_display, &dest_path_str);
 
-            let mut child = command.spawn()?;
+            let mut child = util::command::spawn_in_background(command).await?;
             if let Some(mut stdin) = child.stdin.take() {
                 use futures::AsyncWriteExt;
                 stdin.write_all(sftp_batch.as_bytes()).await?;
@@ -1469,8 +1464,11 @@ impl SshRemoteConnection {
         }
 
         log::debug!("using SCP for file upload");
-        let mut command = self.build_scp_command(src_path, &dest_path_str, None);
-        let output = command.output().await?;
+        let command = self.build_scp_command(src_path, &dest_path_str, None);
+        let output = util::command::spawn_in_background(command)
+            .await?
+            .output()
+            .await?;
 
         if output.status.success() {
             return Ok(());
@@ -1762,8 +1760,12 @@ impl SshSocket {
 }
 
 async fn command_output(mut command: Command, input: Option<&[u8]>) -> Result<String> {
+    let description = format!("{command:?}");
+    if input.is_some() {
+        command.kill_on_drop(true);
+    }
+    let mut child = util::command::spawn_in_background(command).await?;
     let (output, write_result) = if let Some(input) = input {
-        let mut child = command.kill_on_drop(true).spawn()?;
         let mut stdin = child.stdin.take().context("Command did not expose stdin")?;
         futures::join!(child.output(), async move {
             let result = async {
@@ -1775,16 +1777,16 @@ async fn command_output(mut command: Command, input: Option<&[u8]>) -> Result<St
             result
         })
     } else {
-        (command.output().await, Ok(()))
+        (child.output().await, Ok(()))
     };
     let output = output?;
-    log::debug!("{command:?}: {output:?}");
+    log::debug!("{description}: {output:?}");
     anyhow::ensure!(
         output.status.success(),
-        "failed to run command {command:?}: {}",
+        "failed to run command {description}: {}",
         String::from_utf8_lossy(&output.stderr)
     );
-    write_result.with_context(|| format!("writing stdin for command {command:?}"))?;
+    write_result.with_context(|| format!("writing stdin for command {description}"))?;
     Ok(String::from_utf8_lossy(&output.stdout).to_string())
 }
 
@@ -2299,6 +2301,8 @@ fn build_command_windows(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::ffi::OsStr;
+    use util::command::ProcessStarts;
 
     #[cfg(not(windows))]
     #[test]
@@ -2548,6 +2552,41 @@ mod tests {
             }
             assert_eq!(remote_command, "cd; sh -s");
         }
+        Ok(())
+    }
+
+    /// The UI thread waits for these commands while it connects, and starting one
+    /// can take hundreds of milliseconds.
+    #[test]
+    fn command_output_starts_programs_on_another_thread() -> Result<()> {
+        let command = |program: &OsStr, arguments: [&str; 2]| {
+            let mut command = util::command::new_command(program);
+            command
+                .args(arguments)
+                .stdin(Stdio::piped())
+                .stdout(Stdio::piped())
+                .stderr(Stdio::piped());
+            command
+        };
+        let starts = ProcessStarts::watch("slow-ssh-command", Duration::from_millis(300), || true);
+
+        // Lists the tests with this name, so none.
+        let test_program = std::env::current_exe()?;
+        let list = command(test_program.as_os_str(), ["--list", "slow-ssh-command"]);
+        smol::block_on(command_output(list, None))?;
+
+        // Prints all lines but those with this text.
+        let (program, option) = if cfg!(windows) {
+            ("findstr", "/V")
+        } else {
+            ("grep", "-v")
+        };
+        let filter = command(program.as_ref(), [option, "slow-ssh-command"]);
+        let output = smol::block_on(command_output(filter, Some(b"input\n")))?;
+        assert_eq!(output.trim_end(), "input");
+
+        assert_eq!(starts.count(), 2);
+        starts.assert_off_ui_thread();
         Ok(())
     }
 

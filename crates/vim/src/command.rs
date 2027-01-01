@@ -2562,7 +2562,9 @@ impl ShellExec {
                 process.stdin(Stdio::null());
             };
 
-            let Some(mut running) = process.spawn().log_err() else {
+            // SOLO: starting a process can take hundreds of milliseconds.
+            let running = cx.background_spawn(async move { process.spawn() }).await;
+            let Some(mut running) = running.log_err() else {
                 vim.update_in(cx, |vim, window, cx| {
                     vim.cancel_running_command(window, cx);
                 })

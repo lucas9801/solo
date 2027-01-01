@@ -72,8 +72,8 @@ use futures::{
 };
 use globset::{Glob, GlobBuilder, GlobMatcher, GlobSet, GlobSetBuilder};
 use gpui::{
-    App, AppContext, AsyncApp, Context, Entity, EventEmitter, PromptLevel, SharedString,
-    Subscription, Task, TaskExt, WeakEntity,
+    App, AppContext, AsyncApp, BackgroundExecutor, Context, Entity, EventEmitter, PromptLevel,
+    SharedString, Subscription, Task, TaskExt, WeakEntity,
 };
 use http_client::HttpClient;
 use itertools::Itertools as _;
@@ -579,21 +579,29 @@ impl LocalLspStore {
         let update_binary_status = wait_until_worktree_trust.is_none();
         // SOLO: the trust dialog lists the language servers Solo will ask to
         // download once the project is trusted.
-        if wait_until_worktree_trust.is_some()
+        if let Some(worktree_trust) = wait_until_worktree_trust.clone()
             && !adapter.adapter.is_extension()
             && settings
                 .binary
                 .as_ref()
                 .and_then(|binary| binary.path.as_ref())
                 .is_none()
-            && self
-                .languages
-                .language_server_download_dir(&adapter.name)
-                .is_none_or(|dir| {
+        {
+            let component = net_guard::Component::language_server(&adapter.name.0);
+            let download_dir = self.languages.language_server_download_dir(&adapter.name);
+            let is_missing = cx.background_spawn(async move {
+                download_dir.is_none_or(|dir| {
                     std::fs::read_dir(dir).map_or(true, |mut entries| entries.next().is_none())
                 })
-        {
-            net_guard::note_before_trust(net_guard::Component::language_server(&adapter.name.0));
+            });
+            cx.spawn(async move |_| {
+                // An open dialog shows this right away. When the user trusted
+                // the project meanwhile, the download asks for itself.
+                if is_missing.await && !*worktree_trust.borrow() {
+                    net_guard::note_before_trust(component);
+                }
+            })
+            .detach();
         }
 
         let binary = self.get_language_server_binary(
@@ -644,6 +652,7 @@ impl LocalLspStore {
                     Some(pending_workspace_folders),
                     cx,
                 )
+                .await
             }
         });
 
@@ -2892,11 +2901,11 @@ impl LocalLspStore {
             }));
         }
 
-        let mut child = child
+        child
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())
-            .stderr(Stdio::piped())
-            .spawn()?;
+            .stderr(Stdio::piped());
+        let mut child = util::command::spawn_in_background(child).await?;
 
         let stdin = child.stdin.as_mut().context("failed to acquire stdin")?;
         let text = buffer
@@ -17025,6 +17034,7 @@ pub struct LocalLspAdapterDelegate {
     http_client: Arc<dyn HttpClient>,
     language_registry: Arc<LanguageRegistry>,
     load_shell_env_task: Shared<Task<Option<HashMap<String, String>>>>,
+    executor: BackgroundExecutor,
 }
 
 impl LocalLspAdapterDelegate {
@@ -17047,6 +17057,7 @@ impl LocalLspAdapterDelegate {
             http_client,
             language_registry,
             load_shell_env_task,
+            executor: cx.background_executor().clone(),
         })
     }
 
@@ -17119,12 +17130,12 @@ impl LspAdapterDelegate for LocalLspAdapterDelegate {
         };
 
         let env = self.shell_env().await;
-        let output = util::command::new_command(&npm)
+        let mut command = util::command::new_command(&npm);
+        command
             .args(["root", "-g"])
             .envs(env)
-            .current_dir(local_package_directory)
-            .output()
-            .await?;
+            .current_dir(local_package_directory);
+        let output = util::command::output_in_background(command).await?;
         let global_node_modules =
             PathBuf::from(String::from_utf8_lossy(&output.stdout).trim().to_string());
 
@@ -17146,7 +17157,12 @@ impl LspAdapterDelegate for LocalLspAdapterDelegate {
 
         let shell_path = env.get("PATH").cloned();
 
-        which::which_in(command, shell_path.as_ref(), worktree_abs_path).ok()
+        // SOLO: looks into every folder of PATH, some of which can be slow or
+        // on the network, and callers wait for this on the UI thread.
+        let command = command.to_os_string();
+        self.executor
+            .spawn(async move { which::which_in(command, shell_path, worktree_abs_path).ok() })
+            .await
     }
 
     async fn try_exec(&self, command: LanguageServerBinary) -> Result<()> {
@@ -17154,12 +17170,12 @@ impl LspAdapterDelegate for LocalLspAdapterDelegate {
         if self.fs.is_file(&working_dir).await {
             working_dir.pop();
         }
-        let output = util::command::new_command(&command.path)
+        let mut process = util::command::new_command(&command.path);
+        process
             .args(command.arguments)
-            .envs(command.env.clone().unwrap_or_default())
-            .current_dir(working_dir)
-            .output()
-            .await?;
+            .envs(command.env.unwrap_or_default())
+            .current_dir(working_dir);
+        let output = util::command::output_in_background(process).await?;
 
         anyhow::ensure!(
             output.status.success(),
@@ -17195,7 +17211,11 @@ impl LspAdapterDelegate for LocalLspAdapterDelegate {
     async fn language_server_download_dir(&self, name: &LanguageServerName) -> Option<Arc<Path>> {
         let dir = self.language_registry.language_server_download_dir(name)?;
 
-        if !dir.exists() {
+        let exists = self.executor.spawn({
+            let dir = dir.clone();
+            async move { dir.exists() }
+        });
+        if !exists.await {
             smol::fs::create_dir_all(&dir)
                 .await
                 .context("failed to create container directory")

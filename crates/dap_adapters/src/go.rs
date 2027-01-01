@@ -473,12 +473,12 @@ impl DebugAdapter for GoDebugAdapter {
                     .await
                     .context("Go not found in path. Please install Go first, then Dlv will be installed automatically.")?;
 
-                let install_output = util::command::new_command(&go)
+                let mut install = util::command::new_command(&go);
+                install
                     .env("GO111MODULE", "on")
                     .env("GOBIN", &adapter_path)
-                    .args(&["install", "github.com/go-delve/delve/cmd/dlv@latest"])
-                    .output()
-                    .await?;
+                    .args(&["install", "github.com/go-delve/delve/cmd/dlv@latest"]);
+                let install_output = util::command::output_in_background(install).await?;
 
                 if !install_output.status.success() {
                     bail!(

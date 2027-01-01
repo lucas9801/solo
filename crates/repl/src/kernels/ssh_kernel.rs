@@ -119,8 +119,12 @@ impl SshRunningKernel {
             let mut command = util::command::new_command(&command_template.program);
             command.args(&command_template.args);
             command.envs(&command_template.env);
+            // SOLO: the kernel can be closed while this starts.
+            command.kill_on_drop(true);
 
-            let mut ssh_tunnel_process = command.spawn().context("failed to spawn ssh tunnel")?;
+            let mut ssh_tunnel_process = util::command::spawn_in_background(command)
+                .await
+                .context("failed to spawn ssh tunnel")?;
 
             let stderr = ssh_tunnel_process.stderr.take();
             cx.spawn(async move |_cx| {

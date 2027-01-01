@@ -542,11 +542,9 @@ async fn path_exists(connection: &Arc<dyn RemoteConnection>, path: &Path) -> boo
     ) else {
         return false;
     };
-    let Ok(mut child) = util::command::new_command(command.program)
-        .args(command.args)
-        .envs(command.env)
-        .spawn()
-    else {
+    let mut process = util::command::new_command(command.program);
+    process.args(command.args).envs(command.env);
+    let Ok(mut child) = util::command::spawn_in_background(process).await else {
         return false;
     };
     child.status().await.is_ok_and(|status| status.success())

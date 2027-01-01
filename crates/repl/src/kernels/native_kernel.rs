@@ -148,12 +148,18 @@ impl NativeRunningKernel {
             let mut cmd = kernel_specification.command(&connection_path)?;
             cmd.current_dir(&working_directory);
 
-            let mut process = util::process::Child::spawn(
-                cmd,
-                std::process::Stdio::piped(),
-                std::process::Stdio::piped(),
-                std::process::Stdio::piped(),
-            )?;
+            let mut process = cx
+                .background_executor()
+                .spawn(async move {
+                    util::process::UnclaimedChild::spawn(
+                        cmd,
+                        std::process::Stdio::piped(),
+                        std::process::Stdio::piped(),
+                        std::process::Stdio::piped(),
+                    )
+                })
+                .await?
+                .claim()?;
 
             let session_id = Uuid::new_v4().to_string();
 

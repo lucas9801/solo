@@ -296,18 +296,22 @@ impl Prettier {
         use lsp::{LanguageServerBinary, LanguageServerName};
 
         let executor = cx.background_executor().clone();
-        anyhow::ensure!(
-            prettier_dir.is_dir(),
-            "Prettier dir {prettier_dir:?} is not a directory"
-        );
-        let prettier_server = default_prettier_dir().join(PRETTIER_SERVER_FILE);
-        anyhow::ensure!(
-            prettier_server.is_file(),
-            "no prettier server package found at {prettier_server:?}"
-        );
-
-        let node_path = executor
-            .spawn(async move { node.binary_path().await })
+        let (prettier_server, node_path) = executor
+            .spawn({
+                let prettier_dir = prettier_dir.clone();
+                async move {
+                    anyhow::ensure!(
+                        prettier_dir.is_dir(),
+                        "Prettier dir {prettier_dir:?} is not a directory"
+                    );
+                    let prettier_server = default_prettier_dir().join(PRETTIER_SERVER_FILE);
+                    anyhow::ensure!(
+                        prettier_server.is_file(),
+                        "no prettier server package found at {prettier_server:?}"
+                    );
+                    anyhow::Ok((prettier_server, node.binary_path().await?))
+                }
+            })
             .await?;
         let server_name = LanguageServerName("prettier".into());
         let server_binary = LanguageServerBinary {
@@ -326,6 +330,7 @@ impl Prettier {
             Default::default(),
             &mut cx,
         )
+        .await
         .context("prettier server creation")?;
 
         let server = cx

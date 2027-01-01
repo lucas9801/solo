@@ -7,10 +7,10 @@ use futures::io::{BufReader, BufWriter};
 use futures::{
     AsyncBufReadExt as _, AsyncRead, AsyncWrite, AsyncWriteExt as _, Stream, StreamExt as _,
 };
-use gpui::AsyncApp;
+use gpui::{AppContext as _, AsyncApp};
 
 use util::TryFutureExt as _;
-use util::process::Child;
+use util::process::{Child, UnclaimedChild};
 use util::shell::Shell;
 use util::shell_builder::ShellBuilder;
 
@@ -25,7 +25,7 @@ pub struct StdioTransport {
 }
 
 impl StdioTransport {
-    pub fn new(
+    pub async fn new(
         binary: ModelContextServerBinary,
         working_directory: &Option<PathBuf>,
         cx: &AsyncApp,
@@ -42,12 +42,17 @@ impl StdioTransport {
             command.current_dir(working_directory);
         }
 
-        let mut server = Child::spawn(
-            command,
-            std::process::Stdio::piped(),
-            std::process::Stdio::piped(),
-            std::process::Stdio::piped(),
-        )?;
+        let mut server = cx
+            .background_spawn(async move {
+                UnclaimedChild::spawn(
+                    command,
+                    std::process::Stdio::piped(),
+                    std::process::Stdio::piped(),
+                    std::process::Stdio::piped(),
+                )
+            })
+            .await?
+            .claim()?;
 
         let stdin = server.stdin.take().unwrap();
         let stdout = server.stdout.take().unwrap();
@@ -156,5 +161,63 @@ impl Transport for StdioTransport {
 impl Drop for StdioTransport {
     fn drop(&mut self) {
         let _ = self.server.kill();
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::client::{Client, ContextServerId};
+    use gpui::TestAppContext;
+    use std::time::Duration;
+    use util::command::ProcessStarts;
+
+    #[gpui::test]
+    async fn test_starts_servers_off_the_ui_thread(cx: &mut TestAppContext) {
+        // The servers are real processes.
+        cx.executor().allow_parking();
+        // An option of the program that this test doesn't need.
+        let marker = "61236";
+        let (program, arguments) = if cfg!(windows) {
+            ("ping", vec!["-n", "60", "-w", marker, "127.0.0.1"])
+        } else {
+            ("sleep", vec![marker])
+        };
+        let start = |cx: &TestAppContext| {
+            let binary = ModelContextServerBinary {
+                executable: program.into(),
+                args: arguments
+                    .iter()
+                    .map(|argument| argument.to_string())
+                    .collect(),
+                env: None,
+                timeout: None,
+                stdin_prefix: None,
+            };
+            cx.spawn(async move |cx| {
+                Client::stdio(ContextServerId("server".into()), binary, &None, cx.clone()).await
+            })
+        };
+        let watch = |cx: &TestAppContext| {
+            let executor = cx.executor();
+            ProcessStarts::watch(marker, Duration::from_millis(300), move || {
+                executor.is_main_thread()
+            })
+        };
+
+        let starts = watch(cx);
+        let client = start(cx).await.expect("start the server");
+        assert_eq!(starts.count(), 1);
+        starts.assert_off_ui_thread();
+        drop(client);
+        starts.wait_until_exited(|| cx.executor().tick());
+        drop(starts);
+
+        let starts = watch(cx);
+        // The server has started, but nobody has received it yet.
+        let cancelled = start(cx);
+        starts.wait_until_started(|| cx.executor().tick());
+        drop(cancelled);
+        starts.wait_until_exited(|| cx.executor().tick());
     }
 }

@@ -10,9 +10,9 @@ use futures::{
     AsyncReadExt as _, FutureExt as _, StreamExt as _,
     channel::mpsc::{Sender, UnboundedReceiver, UnboundedSender},
 };
-use gpui::{AppContext as _, AsyncApp, Task};
+use gpui::{AppContext as _, AsyncApp, BackgroundExecutor, Task};
 use rpc::proto::Envelope;
-use util::command::Child;
+use util::command::{Child, Command};
 
 pub mod docker;
 #[cfg(any(test, feature = "test-support"))]
@@ -141,12 +141,39 @@ fn parse_home_dir(output: &str) -> Option<String> {
     (home_dir.starts_with('/') && !home_dir.contains('\u{FFFD}')).then(|| home_dir.to_owned())
 }
 
+/// Starts the remote server's proxy and passes messages to and from it. Dropping
+/// the task ends the proxy.
+fn start_proxy_process(
+    mut command: Command,
+    incoming_tx: UnboundedSender<Envelope>,
+    outgoing_rx: UnboundedReceiver<Envelope>,
+    connection_activity_tx: Sender<()>,
+    cx: &AsyncApp,
+) -> Task<Result<i32>> {
+    // IMPORTANT: we kill this process when we drop the task that uses it.
+    command.kill_on_drop(true);
+    let executor = cx.background_executor().clone();
+    // SOLO: starting a process can take hundreds of milliseconds, so that
+    // happens on the background thread too.
+    cx.background_spawn(async move {
+        let process = command.spawn().context("failed to spawn remote server")?;
+        handle_rpc_messages_over_child_process_stdio(
+            process,
+            incoming_tx,
+            outgoing_rx,
+            connection_activity_tx,
+            &executor,
+        )
+        .await
+    })
+}
+
 fn handle_rpc_messages_over_child_process_stdio(
     mut remote_proxy_process: Child,
     incoming_tx: UnboundedSender<Envelope>,
     mut outgoing_rx: UnboundedReceiver<Envelope>,
     mut connection_activity_tx: Sender<()>,
-    cx: &AsyncApp,
+    executor: &BackgroundExecutor,
 ) -> Task<Result<i32>> {
     let mut child_stderr = remote_proxy_process.stderr.take().unwrap();
     let mut child_stdout = remote_proxy_process.stdout.take().unwrap();
@@ -157,14 +184,14 @@ fn handle_rpc_messages_over_child_process_stdio(
     let mut stderr_buffer = Vec::new();
     let mut stderr_offset = 0;
 
-    let stdin_task = cx.background_spawn(async move {
+    let stdin_task = executor.spawn(async move {
         while let Some(outgoing) = outgoing_rx.next().await {
             write_message(&mut child_stdin, &mut stdin_buffer, outgoing).await?;
         }
         anyhow::Ok(())
     });
 
-    let stdout_task = cx.background_spawn({
+    let stdout_task = executor.spawn({
         let mut connection_activity_tx = connection_activity_tx.clone();
         async move {
             loop {
@@ -189,7 +216,7 @@ fn handle_rpc_messages_over_child_process_stdio(
         }
     });
 
-    let stderr_task: Task<anyhow::Result<()>> = cx.background_spawn(async move {
+    let stderr_task: Task<anyhow::Result<()>> = executor.spawn(async move {
         loop {
             stderr_buffer.resize(stderr_offset + 1024, 0);
 
@@ -227,7 +254,7 @@ fn handle_rpc_messages_over_child_process_stdio(
         }
     });
 
-    cx.background_spawn(async move {
+    executor.spawn(async move {
         let result = futures::select! {
             result = stdin_task.fuse() => {
                 result.context("stdin")
@@ -544,6 +571,110 @@ async fn which(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use futures::channel::mpsc;
+    use gpui::TestAppContext;
+    use parking_lot::Mutex;
+    use std::{sync::Arc, time::Duration};
+    use util::command::{ProcessStarts, Stdio, new_command};
+
+    #[gpui::test]
+    async fn test_proxy_starts_off_the_ui_thread_and_ends_with_its_task(cx: &mut TestAppContext) {
+        // The proxy is a real process.
+        cx.executor().allow_parking();
+        let executor = cx.executor();
+        let starts = ProcessStarts::watch("61240", Duration::from_millis(300), move || {
+            executor.is_main_thread()
+        });
+
+        let (task, _incoming, _outgoing) = start_proxy(silent_program("61240"), cx);
+        starts.wait_until_started(|| cx.executor().tick());
+        assert_eq!(starts.count(), 1);
+        starts.assert_off_ui_thread();
+
+        drop(task);
+        starts.wait_until_exited(|| cx.executor().tick());
+    }
+
+    #[gpui::test]
+    async fn test_proxy_ends_when_its_start_is_cancelled(cx: &mut TestAppContext) {
+        // The proxy is a real process.
+        cx.executor().allow_parking();
+        let task = Arc::new(Mutex::new(None));
+        let starts = ProcessStarts::watch("61241", Duration::ZERO, {
+            let task = task.clone();
+            // This is called right before the system is asked to start the
+            // process, while the task is busy with that.
+            move || {
+                drop(task.lock().take());
+                false
+            }
+        });
+
+        let (proxy_task, _incoming, _outgoing) = start_proxy(silent_program("61241"), cx);
+        *task.lock() = Some(proxy_task);
+        starts.wait_until_started(|| cx.executor().tick());
+        assert!(task.lock().is_none(), "dropped during the start");
+        starts.wait_until_exited(|| cx.executor().tick());
+    }
+
+    #[gpui::test]
+    async fn test_proxy_that_is_missing(cx: &mut TestAppContext) {
+        let (task, mut incoming, _outgoing) = start_proxy(new_command("a-missing-proxy"), cx);
+        // The client notices that no messages can come anymore, and then asks the
+        // task why.
+        assert!(incoming.next().await.is_none());
+        let error = task
+            .now_or_never()
+            .expect("the task has ended")
+            .expect_err("the program is missing");
+        assert_eq!(error.to_string(), "failed to spawn remote server");
+        assert_eq!(
+            error
+                .downcast_ref::<std::io::Error>()
+                .map(|error| error.kind()),
+            Some(std::io::ErrorKind::NotFound),
+            "{error:#}"
+        );
+    }
+
+    fn start_proxy(
+        command: Command,
+        cx: &TestAppContext,
+    ) -> (
+        Task<Result<i32>>,
+        UnboundedReceiver<Envelope>,
+        UnboundedSender<Envelope>,
+    ) {
+        let (incoming_tx, incoming_rx) = mpsc::unbounded();
+        let (outgoing_tx, outgoing_rx) = mpsc::unbounded();
+        let (connection_activity_tx, _) = mpsc::channel(1);
+        let task = start_proxy_process(
+            command,
+            incoming_tx,
+            outgoing_rx,
+            connection_activity_tx,
+            &cx.to_async(),
+        );
+        (task, incoming_rx, outgoing_tx)
+    }
+
+    /// Runs for a minute if nobody ends it. It prints nothing, since that would
+    /// be read as messages, and doesn't end when its input is closed.
+    fn silent_program(marker: &str) -> Command {
+        let mut command;
+        if cfg!(windows) {
+            command = new_command("waitfor");
+            command.args(["/T", "60"]).arg(format!("solo{marker}"));
+        } else {
+            command = new_command("sleep");
+            command.arg(format!("60.{marker}"));
+        }
+        command
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped());
+        command
+    }
 
     #[test]
     fn test_parse_platform() {

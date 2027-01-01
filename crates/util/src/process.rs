@@ -1,5 +1,9 @@
+use crate::ResultExt as _;
 use anyhow::{Context as _, Result};
 use std::process::Stdio;
+
+#[cfg(any(test, feature = "test-support"))]
+use crate::command::start_observer::{self, ProcessStart};
 
 /// A wrapper around `smol::process::Child` that attempts to clean up subprocess
 /// trees: on Unix by using process groups, and on Windows by using job objects.
@@ -38,6 +42,8 @@ impl Child {
     ) -> Result<Self> {
         crate::set_pre_exec_to_start_new_session(&mut command);
         let mut command = smol::process::Command::from(command);
+        #[cfg(any(test, feature = "test-support"))]
+        notify_observers(&command, ProcessStart::Starting);
         let process = command
             .stdin(stdin)
             .stdout(stdout)
@@ -49,6 +55,8 @@ impl Child {
                     crate::redact::redact_command(&format!("{command:?}"))
                 )
             })?;
+        #[cfg(any(test, feature = "test-support"))]
+        notify_observers(&command, ProcessStart::Started { pid: process.id() });
         Ok(Self { process })
     }
 
@@ -60,6 +68,8 @@ impl Child {
         stderr: Stdio,
     ) -> Result<Self> {
         let mut command = smol::process::Command::from(command);
+        #[cfg(any(test, feature = "test-support"))]
+        notify_observers(&command, ProcessStart::Starting);
         let process = command
             .stdin(stdin)
             .stdout(stdout)
@@ -71,6 +81,8 @@ impl Child {
                     crate::redact::redact_command(&format!("{command:?}"))
                 )
             })?;
+        #[cfg(any(test, feature = "test-support"))]
+        notify_observers(&command, ProcessStart::Started { pid: process.id() });
 
         // Assign the child to a job object configured to kill the entire
         // process tree when the last job handle is closed, so descendants
@@ -143,6 +155,41 @@ impl Child {
             .map(windows_job::JobObject::has_running_processes)
             .transpose()
     }
+}
+
+/// A process that is killed unless somebody claims it.
+///
+/// SOLO: starting a process can take hundreds of milliseconds, so that happens
+/// on a background thread. What asked for the process can be gone by the time it
+/// was started, and then nothing else would stop it.
+pub struct UnclaimedChild(Option<Child>);
+
+impl UnclaimedChild {
+    pub fn spawn(
+        command: std::process::Command,
+        stdin: Stdio,
+        stdout: Stdio,
+        stderr: Stdio,
+    ) -> Result<Self> {
+        Child::spawn(command, stdin, stdout, stderr).map(|child| Self(Some(child)))
+    }
+
+    pub fn claim(mut self) -> Result<Child> {
+        self.0.take().context("the process was already claimed")
+    }
+}
+
+impl Drop for UnclaimedChild {
+    fn drop(&mut self) {
+        if let Some(mut child) = self.0.take() {
+            child.kill().log_err();
+        }
+    }
+}
+
+#[cfg(any(test, feature = "test-support"))]
+fn notify_observers(command: &smol::process::Command, start: ProcessStart) {
+    start_observer::notify(command.get_program(), command.get_args(), start);
 }
 
 #[cfg(windows)]
@@ -233,9 +280,67 @@ mod windows_job {
     }
 }
 
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::command::ProcessStarts;
+    use std::{sync::mpsc, time::Duration};
+
+    /// On Windows, the first half also passes without `UnclaimedChild` killing the
+    /// process: dropping the `Child` closes its job object, which ends it. Only on
+    /// Unix does this show that `UnclaimedChild` is needed.
+    #[test]
+    fn test_ends_a_process_when_its_start_is_cancelled() {
+        cancel_while_starting("61238", |program, arguments| {
+            let mut command = crate::command::new_std_command(program);
+            command.args(arguments);
+            UnclaimedChild::spawn(command, Stdio::null(), Stdio::null(), Stdio::null())
+        });
+        cancel_while_starting("61239", |program, arguments| {
+            let mut command = crate::command::new_command(program);
+            command
+                .args(arguments)
+                .stdout(crate::command::Stdio::null())
+                .kill_on_drop(true);
+            Ok(command.spawn()?)
+        });
+    }
+
+    /// Cancels `start` while another thread is busy with it, like when a project
+    /// is closed while the system is still starting its language server.
+    fn cancel_while_starting<T: Send + 'static>(
+        marker: &'static str,
+        start: impl FnOnce(&'static str, Vec<&'static str>) -> Result<T> + Send + 'static,
+    ) {
+        // The marker is an option of the program that this test doesn't need.
+        let (program, arguments) = if cfg!(windows) {
+            ("ping", vec!["-n", "60", "-w", marker, "127.0.0.1"])
+        } else {
+            ("sleep", vec![marker])
+        };
+        let starts = ProcessStarts::watch(marker, Duration::ZERO, || false);
+        let (starting_sender, starting) = mpsc::channel();
+        let (cancelled_sender, cancelled) = mpsc::channel();
+        let task = smol::spawn(async move {
+            starting_sender.send(()).ok();
+            cancelled.recv().ok();
+            start(program, arguments)
+        });
+
+        starting.recv().expect("the task runs");
+        drop(task);
+        assert_eq!(starts.count(), 0, "cancelled before the process exists");
+        cancelled_sender.send(()).expect("the task still runs");
+
+        starts.wait_until_started(|| false);
+        starts.wait_until_exited(|| false);
+    }
+}
+
 #[cfg(all(test, windows))]
 mod windows_tests {
     use super::*;
+    use crate::command::start_observer::process_is_alive;
     use std::time::{Duration, Instant};
 
     #[test]
@@ -335,26 +440,6 @@ mod windows_tests {
             "grandchild should be alive after spawning"
         );
         (child, grandchild_pid)
-    }
-
-    fn process_is_alive(pid: u32) -> bool {
-        use windows::Win32::{
-            Foundation::{CloseHandle, STILL_ACTIVE},
-            System::Threading::{
-                GetExitCodeProcess, OpenProcess, PROCESS_QUERY_LIMITED_INFORMATION,
-            },
-        };
-
-        unsafe {
-            let Ok(handle) = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, false, pid) else {
-                return false;
-            };
-            let mut exit_code = 0u32;
-            let alive = GetExitCodeProcess(handle, &mut exit_code).is_ok()
-                && exit_code == STILL_ACTIVE.0 as u32;
-            CloseHandle(handle).expect("failed to close process handle");
-            alive
-        }
     }
 
     fn assert_process_exits(pid: u32, message: &str) {

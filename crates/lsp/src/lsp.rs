@@ -513,7 +513,7 @@ pub const SEMANTIC_TOKEN_MODIFIERS: &[SemanticTokenModifier] = &[
 impl LanguageServer {
     /// Starts a language server process.
     /// A request_timeout of zero or Duration::MAX indicates an indefinite timeout.
-    pub fn new(
+    pub async fn new(
         stderr_capture: Arc<Mutex<Option<String>>>,
         server_id: LanguageServerId,
         server_name: LanguageServerName,
@@ -523,33 +523,16 @@ impl LanguageServer {
         workspace_folders: Option<Arc<Mutex<BTreeSet<Uri>>>>,
         cx: &mut AsyncApp,
     ) -> Result<Self> {
-        let working_dir = if root_path.is_dir() {
-            root_path
-        } else {
-            root_path.parent().unwrap_or_else(|| Path::new("/"))
-        };
-        let root_uri = Uri::from_file_path(&working_dir)
-            .map_err(|()| anyhow!("{working_dir:?} is not a valid URI"))?;
-        log::info!(
-            "starting language server process. binary path: \
-            {:?}, working directory: {:?}, args: {:?}",
-            binary.path,
-            working_dir,
-            binary.arguments
-        );
-        let mut command = util::command::new_command(&binary.path);
-        command
-            .current_dir(working_dir)
-            .args(&binary.arguments)
-            .envs(binary.env.clone().unwrap_or_default())
-            .stdin(Stdio::piped())
-            .stdout(Stdio::piped())
-            .stderr(Stdio::piped())
-            .kill_on_drop(true);
-
-        let mut server = command
-            .spawn()
-            .with_context(|| format!("failed to spawn command {command:?}",))?;
+        // SOLO: starting a process can take hundreds of milliseconds, for one
+        // because the virus scanner reads the program first. When the caller
+        // stops waiting, `kill_on_drop` ends the server.
+        let root_path = root_path.to_path_buf();
+        let (mut server, root_uri, binary) = cx
+            .background_spawn(async move {
+                let (server, root_uri) = Self::spawn_process(&binary, &root_path)?;
+                anyhow::Ok((server, root_uri, binary))
+            })
+            .await?;
 
         let stdin = server.stdin.take().unwrap();
         let stdout = server.stdout.take().unwrap();
@@ -579,6 +562,37 @@ impl LanguageServer {
         );
 
         Ok(server)
+    }
+
+    fn spawn_process(binary: &LanguageServerBinary, root_path: &Path) -> Result<(Child, Uri)> {
+        let working_dir = if root_path.is_dir() {
+            root_path
+        } else {
+            root_path.parent().unwrap_or_else(|| Path::new("/"))
+        };
+        let root_uri = Uri::from_file_path(&working_dir)
+            .map_err(|()| anyhow!("{working_dir:?} is not a valid URI"))?;
+        log::info!(
+            "starting language server process. binary path: \
+            {:?}, working directory: {:?}, args: {:?}",
+            binary.path,
+            working_dir,
+            binary.arguments
+        );
+        let mut command = util::command::new_command(&binary.path);
+        command
+            .current_dir(working_dir)
+            .args(&binary.arguments)
+            .envs(binary.env.clone().unwrap_or_default())
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .kill_on_drop(true);
+
+        let server = command
+            .spawn()
+            .with_context(|| format!("failed to spawn command {command:?}",))?;
+        Ok((server, root_uri))
     }
 
     fn new_internal<Stdin, Stdout, Stderr, F>(

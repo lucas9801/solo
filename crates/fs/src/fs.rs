@@ -17,7 +17,7 @@ use gpui::ReadGlobal as _;
 use gpui::SharedString;
 #[cfg(unix)]
 use std::ffi::CString;
-use util::command::{Stdio, new_command};
+use util::command::{Stdio, new_command, spawn_in_background};
 
 #[cfg(unix)]
 use std::os::fd::{AsFd, AsRawFd};
@@ -1283,13 +1283,14 @@ impl Fs for RealFs {
         };
 
         let job_tracker = JobTracker::new(job_info, self.job_event_subscribers.clone());
-        let mut child = new_command("git")
+        let mut clone = new_command("git");
+        clone
             .current_dir(abs_work_directory)
             .args(["clone", "--progress", repo_url])
             .stdout(Stdio::null())
             .stderr(Stdio::piped())
-            .kill_on_drop(true)
-            .spawn()?;
+            .kill_on_drop(true);
+        let mut child = spawn_in_background(clone).await?;
         let stderr = child
             .stderr
             .take()

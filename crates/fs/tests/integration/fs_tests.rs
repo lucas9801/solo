@@ -15,7 +15,7 @@ use fs::*;
 use gpui::{BackgroundExecutor, TestAppContext};
 use serde_json::json;
 use tempfile::TempDir;
-use util::path;
+use util::{command::ProcessStarts, path};
 
 #[gpui::test]
 async fn test_watcher_diagnostics_do_not_change_event_delivery(executor: BackgroundExecutor) {
@@ -874,6 +874,33 @@ async fn test_realfs_broken_symlink_metadata(executor: BackgroundExecutor) {
     assert!(!metadata.is_fifo);
     assert!(!metadata.is_executable);
     // don't care about len or mtime on symlinks?
+}
+
+/// The UI thread waits for a clone, and starting Git can take hundreds of
+/// milliseconds.
+#[gpui::test]
+async fn test_realfs_starts_git_clone_on_another_thread(executor: BackgroundExecutor) {
+    let temp_dir = TempDir::new().unwrap();
+    let source = temp_dir.path().join("slow-clone-source");
+    let destination = temp_dir.path().join("destination");
+    std::fs::create_dir(&source).unwrap();
+    std::fs::create_dir(&destination).unwrap();
+    let fs = RealFs::new(None, executor);
+    gpui::block_on(fs.git_init(&source, "main".to_string())).unwrap();
+
+    let starts = ProcessStarts::watch("slow-clone-source", Duration::from_millis(300), || true);
+    gpui::block_on(fs.git_clone(&destination, &source.to_string_lossy())).unwrap();
+    assert!(destination.join("slow-clone-source/.git").exists());
+
+    let missing = temp_dir.path().join("slow-clone-source-that-is-missing");
+    let error = gpui::block_on(fs.git_clone(&destination, &missing.to_string_lossy())).unwrap_err();
+    assert!(
+        error.to_string().starts_with("git clone failed: "),
+        "{error:#}"
+    );
+
+    assert_eq!(starts.count(), 2);
+    starts.assert_off_ui_thread();
 }
 
 #[gpui::test]

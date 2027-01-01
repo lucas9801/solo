@@ -128,7 +128,7 @@ impl WslRunningKernel {
                 .arg("-u")
                 .arg(&connection_path_str);
 
-            let output = wslpath_cmd.output().await?;
+            let output = util::command::output_in_background(wslpath_cmd).await?;
             if !output.status.success() {
                 anyhow::bail!("Failed to convert path to WSL path: {:?}", output);
             }
@@ -160,7 +160,7 @@ impl WslRunningKernel {
                     .arg("-u")
                     .arg(&working_directory_str);
 
-                let wd_output = wslpath_wd_cmd.output().await;
+                let wd_output = util::command::output_in_background(wslpath_wd_cmd).await;
                 if let Ok(output) = wd_output {
                     if output.status.success() {
                         Some(String::from_utf8_lossy(&output.stdout).trim().to_string())
@@ -271,12 +271,12 @@ impl WslRunningKernel {
                 .arg("-c")
                 .arg(&shell_command);
 
-            let mut process = cmd
-                .stdout(util::command::Stdio::piped())
+            cmd.stdout(util::command::Stdio::piped())
                 .stderr(util::command::Stdio::piped())
                 .stdin(util::command::Stdio::piped())
-                .kill_on_drop(true)
-                .spawn()
+                .kill_on_drop(true);
+            let mut process = util::command::spawn_in_background(cmd)
+                .await
                 .context("failed to start the kernel process")?;
 
             let session_id = Uuid::new_v4().to_string();

@@ -37,6 +37,7 @@ which.workspace = true
 
 [dev-dependencies]
 tempfile.workspace = true
+util = { workspace = true, features = ["test-support"] }
 
 [target.'cfg(windows)'.dependencies]
 async-std.workspace = true

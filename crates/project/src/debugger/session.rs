@@ -63,7 +63,7 @@ use task::SharedTaskContext;
 use text::{PointUtf16, ToPointUtf16};
 use url::Url;
 use util::command::Stdio;
-use util::command::new_command;
+use util::command::{new_command, spawn_in_background};
 use util::{ResultExt, debug_panic, maybe};
 use worktree::Worktree;
 
@@ -3086,15 +3086,14 @@ impl Session {
                     port_forwards.push((frontend_port, "localhost".to_owned(), frontend_port));
                 }
 
-                let child = remote_client.update(cx, |client, _| {
-                    let command = client.build_forward_ports_command(port_forwards)?;
-                    let child = new_command(command.program)
-                        .args(command.args)
-                        .envs(command.env)
-                        .spawn()
-                        .context("spawning port forwarding process")?;
-                    anyhow::Ok(child)
+                let command = remote_client.update(cx, |client, _| {
+                    client.build_forward_ports_command(port_forwards)
                 })?;
+                let mut process = new_command(command.program);
+                process.args(command.args).envs(command.env);
+                let child = spawn_in_background(process)
+                    .await
+                    .context("spawning port forwarding process")?;
                 Some(child)
             };
 
@@ -3294,7 +3293,8 @@ async fn spawn_companion(
         .to_string_lossy()
         .to_string();
 
-    let child = new_command(binary_path)
+    let mut command = new_command(binary_path);
+    command
         .arg(path)
         .args([
             format!("--listen=127.0.0.1:{port}"),
@@ -3302,8 +3302,9 @@ async fn spawn_companion(
         ])
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
-        .stderr(Stdio::piped())
-        .spawn()
+        .stderr(Stdio::piped());
+    let child = spawn_in_background(command)
+        .await
         .context("spawning companion child process")?;
 
     Ok((port, child))

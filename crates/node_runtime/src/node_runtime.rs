@@ -690,16 +690,15 @@ impl ManagedNodeRuntime {
         let node_ca_certs = env::var(NODE_CA_CERTS_ENV_VAR).unwrap_or_else(|_| String::new());
 
         let valid = if fs::metadata(&node_binary).await.is_ok() {
-            let result = util::command::new_command(&node_binary)
+            let mut command = util::command::new_command(&node_binary);
+            command
                 .env(NODE_CA_CERTS_ENV_VAR, node_ca_certs)
                 .arg(npm_file)
                 .arg("--version")
                 .args(["--cache".into(), node_dir.join("cache")])
                 .args(["--userconfig".into(), node_dir.join("blank_user_npmrc")])
-                .args(["--globalconfig".into(), node_dir.join("blank_global_npmrc")])
-                .output()
-                .await;
-            match result {
+                .args(["--globalconfig".into(), node_dir.join("blank_global_npmrc")]);
+            match util::command::output_in_background(command).await {
                 Ok(output) => {
                     if output.status.success() {
                         true
@@ -826,7 +825,9 @@ impl NodeRuntimeTrait for ManagedNodeRuntime {
             command.args(npm_command.args);
             command.envs(npm_command.env);
             command.current_dir(npm_command.current_dir);
-            command.output().await.map_err(|e| anyhow!("{e}"))
+            util::command::output_in_background(command)
+                .await
+                .map_err(|e| anyhow!("{e}"))
         };
 
         let mut output = attempt().await;
@@ -999,8 +1000,7 @@ impl SystemNode {
         if let Some(search_path) = search_path {
             command.env("PATH", search_path);
         }
-        let output = command
-            .output()
+        let output = util::command::output_in_background(command)
             .await
             .map_err(|source| NodeDiscoveryError::Probe {
                 path: path.clone(),
@@ -1092,8 +1092,11 @@ impl SystemNodeRuntime {
     }
 
     async fn detect() -> std::result::Result<Self, DetectError> {
-        let node = which::which("node").map_err(DetectError::NotInPath)?;
-        let npm = which::which("npm").map_err(DetectError::NotInPath)?;
+        // SOLO: looks into every folder of PATH, and callers wait for this on
+        // the UI thread.
+        let (node, npm) = smol::unblock(|| Ok((which::which("node")?, which::which("npm")?)))
+            .await
+            .map_err(DetectError::NotInPath)?;
         Self::new(node, npm).await.map_err(DetectError::Other)
     }
 }
@@ -1146,7 +1149,7 @@ impl NodeRuntimeTrait for SystemNodeRuntime {
         command.args(npm_command.args);
         command.envs(npm_command.env);
         command.current_dir(npm_command.current_dir);
-        let output = command.output().await?;
+        let output = util::command::output_in_background(command).await?;
         anyhow::ensure!(
             output.status.success(),
             "failed to execute npm {subcommand} subcommand:\nstdout: {:?}\nstderr: {:?}",
@@ -1422,18 +1425,39 @@ mod tests {
         env, fs,
         path::{Path, PathBuf},
         process::{ExitStatus, Output},
+        time::Duration,
     };
 
     use anyhow::{Result, bail};
     use http_client::Url;
     use semver::{Version, VersionReq};
+    use util::command::ProcessStarts;
 
     use super::{
-        ManagedNodeRuntime, NodeDiscoveryError, NodeRuntimeTrait, NpmInfo, SystemNodeRuntime,
-        VersionStrategy, build_npm_command_args, check_node_version,
+        ManagedNodeRuntime, NodeDiscoveryError, NodeRuntimeTrait, NpmInfo, SystemNode,
+        SystemNodeRuntime, VersionStrategy, build_npm_command_args, check_node_version,
         deserialize_npm_info_from_response, find_node_path, find_npm_path, npm_command_directory,
         proxy_argument, select_npm_package_version, should_install_npm_package_version,
     };
+
+    #[test]
+    fn test_checks_node_on_another_thread() -> Result<()> {
+        // Any program will do. This one doesn't know `--version`.
+        let program = env::current_exe()?;
+        let starts = ProcessStarts::watch(
+            program.to_string_lossy(),
+            Duration::from_millis(300),
+            || true,
+        );
+        let result = smol::block_on(SystemNode::discover(Some(program), None));
+        assert!(matches!(
+            result,
+            Err(NodeDiscoveryError::UnsuccessfulExit { .. })
+        ));
+        assert_eq!(starts.count(), 1);
+        starts.assert_off_ui_thread();
+        Ok(())
+    }
 
     #[test]
     fn test_npm_commands_use_an_isolated_default_directory() -> Result<()> {

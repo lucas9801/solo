@@ -146,9 +146,9 @@ impl RustLspAdapter {
         use futures::pin_mut;
 
         async fn from_ldd_version() -> Option<LibcType> {
-            use util::command::new_command;
-
-            let ldd_output = new_command("ldd").arg("--version").output().await.ok()?;
+            let mut command = util::command::new_command("ldd");
+            command.arg("--version");
+            let ldd_output = util::command::output_in_background(command).await.ok()?;
             let ldd_version = String::from_utf8_lossy(&ldd_output.stdout);
 
             if ldd_version.contains("GNU libc") || ldd_version.contains("GLIBC") {
@@ -211,15 +211,12 @@ impl RustLspAdapter {
         let rustup = delegate.which("rustup".as_ref()).await?;
         let env = delegate.shell_env().await;
         let worktree_root = delegate.worktree_root_path();
-        let output = new_command(rustup)
+        let mut command = new_command(rustup);
+        command
             .args(["which", "rust-analyzer"])
             .envs(env.iter())
-            .current_dir(worktree_root)
-            .stdout(Stdio::piped())
-            .stderr(Stdio::piped())
-            .output()
-            .await;
-        let output = match output {
+            .current_dir(worktree_root);
+        let output = match util::command::output_in_background(command).await {
             Ok(output) if output.status.success() => output,
             Ok(output) => {
                 log::debug!(
@@ -626,14 +623,15 @@ impl LspAdapter for RustLspAdapter {
             .arg("--print-config-schema")
             .stdout(Stdio::piped())
             .stderr(Stdio::piped());
-        let cmd = command
-            .spawn()
-            .map_err(|e| log::debug!("failed to spawn command {command:?}: {e}"))
+        let command_description = format!("{command:?}");
+        let cmd = util::command::spawn_in_background(command)
+            .await
+            .map_err(|e| log::debug!("failed to spawn command {command_description}: {e}"))
             .ok()?;
         let output = cmd
             .output()
             .await
-            .map_err(|e| log::debug!("failed to execute command {command:?}: {e}"))
+            .map_err(|e| log::debug!("failed to execute command {command_description}: {e}"))
             .ok()?;
         if !output.status.success() {
             return None;

@@ -1,7 +1,9 @@
 use std::{cell::RefCell, path::PathBuf, rc::Rc};
 
 use collections::HashSet;
-use gpui::{Entity, TestAppContext};
+use futures::{FutureExt as _, StreamExt as _, stream};
+use gpui::{Entity, TestAppContext, UpdateGlobal as _};
+use language::{FakeLspAdapter, rust_lang};
 use serde_json::json;
 use settings::SettingsStore;
 use util::path;
@@ -31,6 +33,86 @@ fn init_trust_global(
         track_worktree_trust(worktree_store, None, None, None, cx);
         TrustedWorktrees::try_get_global(cx).expect("global should be set")
     })
+}
+
+/// The trust dialog lists what Solo will ask to download for the project, and no
+/// language server starts before the project is trusted.
+#[gpui::test]
+async fn test_notes_missing_language_servers_of_an_untrusted_project(cx: &mut TestAppContext) {
+    init_test(cx);
+    cx.update(|cx| init(DbTrustedPaths::default(), cx));
+
+    let missing = "missing-server-of-an-untrusted-project";
+    let configured = "configured-server-of-an-untrusted-project";
+    // Solo downloads a server to a folder with the server's name. An absolute
+    // path as the name makes that a folder that exists.
+    let download = tempfile::tempdir().unwrap();
+    std::fs::write(download.path().join("server"), "").unwrap();
+    let downloaded: &'static str = String::leak(download.path().to_string_lossy().into_owned());
+    cx.update(|cx| {
+        SettingsStore::update_global(cx, |store, cx| {
+            let settings = json!({
+                "lsp": { configured: { "binary": { "path": "configured-server" } } },
+            });
+            store
+                .set_user_settings(&settings.to_string(), cx)
+                .expect("valid settings");
+        });
+    });
+
+    let fs = FakeFs::new(cx.executor());
+    fs.insert_tree(path!("/root"), json!({ "main.rs": "fn main() {}" }))
+        .await;
+    let project = Project::test_with_worktree_trust(fs, [path!("/root").as_ref()], cx).await;
+    let mut started_servers = project.read_with(cx, |project, _| {
+        let languages = project.languages();
+        languages.add(rust_lang());
+        stream::select_all([missing, configured, downloaded].map(|name| {
+            languages.register_fake_lsp(
+                "Rust",
+                FakeLspAdapter {
+                    name,
+                    ..Default::default()
+                },
+            )
+        }))
+    });
+    let _buffer = project
+        .update(cx, |project, cx| {
+            project.open_local_buffer_with_lsp(path!("/root/main.rs"), cx)
+        })
+        .await
+        .unwrap();
+    cx.run_until_parked();
+
+    let noted = net_guard::before_trust()
+        .into_iter()
+        .map(|component| component.id)
+        .collect::<Vec<_>>();
+    assert!(noted.iter().any(|id| id == missing), "{noted:?}");
+    assert!(!noted.iter().any(|id| id == configured), "{noted:?}");
+    assert!(!noted.iter().any(|id| id == downloaded), "{noted:?}");
+    assert!(
+        started_servers.next().now_or_never().is_none(),
+        "nothing starts before the project is trusted"
+    );
+
+    let worktree_store = project.read_with(cx, |project, _| project.worktree_store());
+    let worktree_id = worktree_store.read_with(cx, |store, cx| {
+        store.worktrees().next().unwrap().read(cx).id()
+    });
+    let trusted_worktrees =
+        cx.update(|cx| TrustedWorktrees::try_get_global(cx).expect("trust global should be set"));
+    trusted_worktrees.update(cx, |store, cx| {
+        store.trust(
+            &worktree_store,
+            HashSet::from_iter([PathTrust::Worktree(worktree_id)]),
+            cx,
+        );
+    });
+    for _ in [missing, configured, downloaded] {
+        started_servers.next().await.unwrap();
+    }
 }
 
 #[gpui::test]

@@ -24,7 +24,10 @@ use std::{
     time::Duration,
 };
 use task::TcpArgumentsTemplate;
-use util::{ConnectionResult, ResultExt, process::Child};
+use util::{
+    ConnectionResult, ResultExt,
+    process::{Child, UnclaimedChild},
+};
 
 use crate::{
     adapters::{DebugAdapterBinary, TcpArguments},
@@ -574,8 +577,13 @@ impl TcpTransport {
             command.args(&binary.arguments);
             command.envs(&binary.envs);
 
-            let mut p = Child::spawn(command, Stdio::null(), Stdio::piped(), Stdio::piped())
-                .with_context(|| "failed to start debug adapter.")?;
+            let mut p = cx
+                .background_spawn(async move {
+                    UnclaimedChild::spawn(command, Stdio::null(), Stdio::piped(), Stdio::piped())
+                })
+                .await
+                .with_context(|| "failed to start debug adapter.")?
+                .claim()?;
 
             stdout_task = p.stdout.take().map(|stdout| {
                 cx.background_executor()
@@ -723,7 +731,12 @@ impl StdioTransport {
         command.args(&binary.arguments);
         command.envs(&binary.envs);
 
-        let mut process = Child::spawn(command, Stdio::piped(), Stdio::piped(), Stdio::piped())?;
+        let mut process = cx
+            .background_spawn(async move {
+                UnclaimedChild::spawn(command, Stdio::piped(), Stdio::piped(), Stdio::piped())
+            })
+            .await?
+            .claim()?;
 
         let _stderr_task = process.stderr.take().map(|stderr| {
             cx.background_spawn(TransportDelegate::handle_adapter_log(
@@ -1073,7 +1086,74 @@ impl Transport for FakeTransport {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use dap_types::{StartDebuggingRequestArguments, StartDebuggingRequestArgumentsRequest};
+    use gpui::TestAppContext;
     use serde_json::json;
+    use util::command::ProcessStarts;
+
+    #[gpui::test]
+    async fn test_starts_debug_adapters_off_the_ui_thread(cx: &mut TestAppContext) {
+        // The adapters are real processes.
+        cx.executor().allow_parking();
+        let tcp = TcpArguments {
+            host: std::net::Ipv4Addr::LOCALHOST.into(),
+            port: 1,
+            timeout: Some(1_000),
+        };
+        // The marker is an option of the program that this test doesn't need.
+        for (connection, marker) in [(None, "61234"), (Some(tcp), "61235")] {
+            let uses_tcp = connection.is_some();
+            let (command, arguments) = if cfg!(windows) {
+                ("ping", vec!["-n", "60", "-w", marker, "127.0.0.1"])
+            } else {
+                ("sleep", vec![marker])
+            };
+            let binary = DebugAdapterBinary {
+                command: Some(command.to_string()),
+                arguments: arguments.into_iter().map(str::to_string).collect(),
+                envs: HashMap::default(),
+                cwd: None,
+                connection,
+                request_args: StartDebuggingRequestArguments {
+                    configuration: json!({}),
+                    request: StartDebuggingRequestArgumentsRequest::Launch,
+                },
+            };
+            let start = |cx: &TestAppContext| {
+                let binary = binary.clone();
+                cx.spawn(async move |mut cx| {
+                    let log_handlers = LogHandlers::default();
+                    let transport: Box<dyn Transport> = if uses_tcp {
+                        Box::new(TcpTransport::start(&binary, log_handlers, &mut cx).await?)
+                    } else {
+                        Box::new(StdioTransport::start(&binary, log_handlers, &mut cx).await?)
+                    };
+                    anyhow::Ok(transport)
+                })
+            };
+            let watch = |cx: &TestAppContext| {
+                let executor = cx.executor();
+                ProcessStarts::watch(marker, Duration::from_millis(300), move || {
+                    executor.is_main_thread()
+                })
+            };
+
+            let starts = watch(cx);
+            let transport = start(cx).await.expect("start the adapter");
+            assert_eq!(starts.count(), 1);
+            starts.assert_off_ui_thread();
+            drop(transport);
+            starts.wait_until_exited(|| cx.executor().tick());
+            drop(starts);
+
+            let starts = watch(cx);
+            // The adapter has started, but nobody has received it yet.
+            let cancelled = start(cx);
+            starts.wait_until_started(|| cx.executor().tick());
+            drop(cancelled);
+            starts.wait_until_exited(|| cx.executor().tick());
+        }
+    }
 
     #[test]
     fn test_interpolate_message() {

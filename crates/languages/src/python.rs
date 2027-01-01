@@ -1765,12 +1765,14 @@ impl PyLspAdapter {
         let mut path = PathBuf::from(work_dir.as_ref());
         path.push("pylsp-venv");
         if !path.exists() {
-            util::command::new_command(python_path)
+            let mut create_venv = new_command(python_path);
+            create_venv
                 .arg("-m")
                 .arg("venv")
                 .arg("pylsp-venv")
-                .current_dir(work_dir)
-                .spawn()?
+                .current_dir(work_dir);
+            util::command::spawn_in_background(create_venv)
+                .await?
                 .output()
                 .await?;
         }
@@ -1786,12 +1788,9 @@ impl PyLspAdapter {
             // Try to detect situations where `python3` exists but is not a real Python interpreter.
             // Notably, on fresh Windows installs, `python3` is a shim that opens the Microsoft Store app
             // when run with no arguments, and just fails otherwise.
-            let Some(output) = new_command(&path)
-                .args(["-c", "print(1 + 2)"])
-                .output()
-                .await
-                .ok()
-            else {
+            let mut check = new_command(&path);
+            check.args(["-c", "print(1 + 2)"]);
+            let Some(output) = util::command::output_in_background(check).await.ok() else {
                 continue;
             };
             if output.stdout.trim_ascii() != b"3" {
@@ -2525,14 +2524,15 @@ impl LspAdapter for RuffLspAdapter {
             .args(&["config", "--output-format", "json"])
             .stdout(Stdio::piped())
             .stderr(Stdio::piped());
-        let cmd = command
-            .spawn()
-            .map_err(|e| log::debug!("failed to spawn command {command:?}: {e}"))
+        let command_description = format!("{command:?}");
+        let cmd = util::command::spawn_in_background(command)
+            .await
+            .map_err(|e| log::debug!("failed to spawn command {command_description}: {e}"))
             .ok()?;
         let output = cmd
             .output()
             .await
-            .map_err(|e| log::debug!("failed to execute command {command:?}: {e}"))
+            .map_err(|e| log::debug!("failed to execute command {command_description}: {e}"))
             .ok()?;
         if !output.status.success() {
             return None;

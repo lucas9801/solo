@@ -169,6 +169,9 @@ impl Command {
     }
 
     pub fn spawn(&mut self) -> io::Result<Child> {
+        #[cfg(any(test, feature = "test-support"))]
+        self.notify_observers(super::start_observer::ProcessStart::Starting);
+
         let current_dir = self
             .current_dir
             .as_deref()
@@ -196,7 +199,7 @@ impl Command {
             None
         };
 
-        spawn_posix_spawn(
+        let child = spawn_posix_spawn(
             &self.program,
             &self.args,
             current_dir,
@@ -205,7 +208,16 @@ impl Command {
             self.stdout_cfg.unwrap_or_default(),
             self.stderr_cfg.unwrap_or_default(),
             self.kill_on_drop,
-        )
+        )?;
+
+        #[cfg(any(test, feature = "test-support"))]
+        self.notify_observers(super::start_observer::ProcessStart::Started { pid: child.id() });
+        Ok(child)
+    }
+
+    #[cfg(any(test, feature = "test-support"))]
+    fn notify_observers(&self, start: super::start_observer::ProcessStart) {
+        super::start_observer::notify(self.get_program(), self.get_args(), start);
     }
 
     pub async fn output(&mut self) -> io::Result<Output> {

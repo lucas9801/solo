@@ -4,12 +4,15 @@ use futures::{
     AsyncBufReadExt as _, AsyncWriteExt as _, FutureExt as _, Sink, StreamExt as _,
     future::BoxFuture, io::BufReader, stream::BoxStream,
 };
-use gpui::{AsyncApp, Entity};
+use gpui::{AppContext as _, AsyncApp, Entity};
 use project::{Project, agent_server_store::AgentServerCommand};
 use remote::command::RemoteCommand;
 use std::{io, pin::Pin, process::Stdio};
 use task::{Shell, ShellBuilder};
-use util::{ResultExt as _, process::Child};
+use util::{
+    ResultExt as _,
+    process::{Child, UnclaimedChild},
+};
 
 pub(super) struct OwnedChild(pub Child);
 
@@ -28,7 +31,7 @@ pub(super) struct StdioProcess {
     pub debug_log: AcpDebugLog,
 }
 
-pub(super) fn spawn_stdio(
+pub(super) async fn spawn_stdio(
     project: &Entity<Project>,
     command: AgentServerCommand,
     cx: &AsyncApp,
@@ -77,7 +80,12 @@ pub(super) fn spawn_stdio(
     }) {
         child.current_dir(cwd);
     }
-    let mut child = Child::spawn(child, Stdio::piped(), Stdio::piped(), Stdio::piped())?;
+    let mut child = cx
+        .background_spawn(async move {
+            UnclaimedChild::spawn(child, Stdio::piped(), Stdio::piped(), Stdio::piped())
+        })
+        .await?
+        .claim()?;
 
     let stdout = child.stdout.take().context("Failed to take stdout")?;
     let stdin = child.stdin.take().context("Failed to take stdin")?;
@@ -185,6 +193,7 @@ mod tests {
                 stderr,
                 debug_log,
             } = spawn_stdio(&project, command.clone(), &cx.to_async())
+                .await
                 .expect("spawn fresh transport");
             let stderr_task = cx.background_executor.spawn(stderr);
             let params = serde_json::json!({ "attempt": attempt });
@@ -248,5 +257,68 @@ mod tests {
                     )
             }));
         }
+    }
+}
+
+#[cfg(test)]
+mod start_tests {
+    use super::*;
+    use gpui::TestAppContext;
+    use std::time::Duration;
+    use util::command::ProcessStarts;
+
+    #[gpui::test]
+    async fn test_starts_agents_off_the_ui_thread(cx: &mut TestAppContext) {
+        cx.update(|cx| {
+            let settings_store = settings::SettingsStore::test(cx);
+            cx.set_global(settings_store);
+        });
+        // The agents are real processes.
+        cx.executor().allow_parking();
+        let directory = tempfile::tempdir().expect("create working directory");
+        let project = Project::example([directory.path()], &mut cx.to_async()).await;
+        // An option of the program that this test doesn't need.
+        let marker = "61237";
+        let (program, arguments) = if cfg!(windows) {
+            ("ping", vec!["-n", "60", "-w", marker, "127.0.0.1"])
+        } else {
+            ("sleep", vec![marker])
+        };
+        let start = |cx: &TestAppContext| {
+            let project = project.clone();
+            let command = AgentServerCommand {
+                path: program.into(),
+                args: arguments
+                    .iter()
+                    .map(|argument| argument.to_string())
+                    .collect(),
+                env: None,
+            };
+            cx.spawn(async move |cx| {
+                let process = spawn_stdio(&project, command, &cx).await?;
+                anyhow::Ok(OwnedChild(process.child))
+            })
+        };
+        let watch = |cx: &TestAppContext| {
+            let executor = cx.executor();
+            ProcessStarts::watch(marker, Duration::from_millis(300), move || {
+                executor.is_main_thread()
+            })
+        };
+
+        let starts = watch(cx);
+        let agent = start(cx).await.expect("start the agent");
+        assert_eq!(starts.count(), 1);
+        starts.assert_off_ui_thread();
+        drop(agent);
+        starts.wait_until_exited(|| cx.executor().tick());
+        drop(starts);
+
+        let starts = watch(cx);
+        // The agent has started, but nobody has received it yet.
+        let cancelled = start(cx);
+        starts.wait_until_started(|| cx.executor().tick());
+        drop(cancelled);
+        starts.wait_until_exited(|| cx.executor().tick());
     }
 }

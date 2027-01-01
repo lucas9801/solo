@@ -8,6 +8,14 @@ mod darwin;
 #[cfg(target_os = "macos")]
 pub use darwin::{Child, Command, Stdio};
 
+#[cfg(any(test, feature = "test-support"))]
+pub(crate) mod start_observer;
+
+#[cfg(all(not(target_os = "macos"), any(test, feature = "test-support")))]
+use start_observer::ProcessStart;
+#[cfg(any(test, feature = "test-support"))]
+pub use start_observer::ProcessStarts;
+
 #[cfg(target_os = "windows")]
 const CREATE_NO_WINDOW: u32 = 0x0800_0000_u32;
 
@@ -15,6 +23,31 @@ pub use gpui_util::new_std_command;
 
 pub fn new_command(program: impl AsRef<OsStr>) -> Command {
     Command::new(program)
+}
+
+/// Like [`Command::spawn`], for callers on the UI thread.
+///
+/// SOLO: starting a process can take hundreds of milliseconds, for one because
+/// the virus scanner reads the program first. So this starts it on a thread
+/// for blocking work. When the caller stops waiting for it, the process is
+/// dropped as if `spawn` had returned it, so `kill_on_drop` decides what happens
+/// to it.
+///
+/// That thread ends when there is nothing left to do, and on Linux a program can
+/// ask to be ended along with the thread that started it. Start programs that
+/// keep running on GPUI's background threads instead.
+pub async fn spawn_in_background(mut command: Command) -> std::io::Result<Child> {
+    smol::unblock(move || command.spawn()).await
+}
+
+/// Like [`Command::output`], for callers on the UI thread. See
+/// [`spawn_in_background`].
+pub async fn output_in_background(mut command: Command) -> std::io::Result<std::process::Output> {
+    command
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped());
+    spawn_in_background(command).await?.output().await
 }
 
 #[cfg(not(target_os = "macos"))]
@@ -111,15 +144,29 @@ impl Command {
     }
 
     pub fn spawn(&mut self) -> std::io::Result<Child> {
-        self.0.spawn()
+        #[cfg(any(test, feature = "test-support"))]
+        self.notify_observers(ProcessStart::Starting);
+        let child = self.0.spawn()?;
+        #[cfg(any(test, feature = "test-support"))]
+        self.notify_observers(ProcessStart::Started { pid: child.id() });
+        Ok(child)
     }
 
     pub async fn output(&mut self) -> std::io::Result<std::process::Output> {
+        #[cfg(any(test, feature = "test-support"))]
+        self.notify_observers(ProcessStart::Starting);
         self.0.output().await
     }
 
     pub async fn status(&mut self) -> std::io::Result<std::process::ExitStatus> {
+        #[cfg(any(test, feature = "test-support"))]
+        self.notify_observers(ProcessStart::Starting);
         self.0.status().await
+    }
+
+    #[cfg(any(test, feature = "test-support"))]
+    fn notify_observers(&self, start: ProcessStart) {
+        start_observer::notify(self.get_program(), self.get_args(), start);
     }
 
     pub fn get_program(&self) -> &OsStr {

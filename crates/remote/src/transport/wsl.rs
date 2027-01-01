@@ -382,8 +382,8 @@ impl WslRemoteConnection {
         );
         command.kill_on_drop(true);
 
-        let mut child = command
-            .spawn()
+        let mut child = util::command::spawn_in_background(command)
+            .await
             .context("failed to spawn wsl.exe for stdin upload")?;
         let mut stdin = child
             .stdin
@@ -486,21 +486,8 @@ impl RemoteConnection for WslRemoteConnection {
             proxy_args.push("--reconnect".to_owned());
         }
 
-        let proxy_process =
-            match wsl_command_impl(&self.connection_options, "env", &proxy_args, true)
-                .kill_on_drop(true)
-                .spawn()
-            {
-                Ok(process) => process,
-                Err(error) => {
-                    return Task::ready(Err(
-                        anyhow::Error::new(error).context("failed to spawn remote server")
-                    ));
-                }
-            };
-
-        super::handle_rpc_messages_over_child_process_stdio(
-            proxy_process,
+        super::start_proxy_process(
+            wsl_command_impl(&self.connection_options, "env", &proxy_args, true),
             incoming_tx,
             outgoing_rx,
             connection_activity_tx,
@@ -769,19 +756,18 @@ pub fn wsl_path_to_windows_path(
     }
 }
 
-fn run_wsl_command_impl(
-    mut command: util::command::Command,
-) -> impl Future<Output = Result<String>> {
+fn run_wsl_command_impl(command: util::command::Command) -> impl Future<Output = Result<String>> {
     async move {
-        let output = command
-            .output()
-            .await
-            .with_context(|| format!("Failed to run command '{:?}'", command))?;
+        let description = format!("{command:?}");
+        let output = match util::command::spawn_in_background(command).await {
+            Ok(child) => child.output().await,
+            Err(error) => Err(error),
+        }
+        .with_context(|| format!("Failed to run command '{description}'"))?;
 
         if !output.status.success() {
             return Err(anyhow!(
-                "Command '{:?}' failed: {}",
-                command,
+                "Command '{description}' failed: {}",
                 String::from_utf8_lossy(&output.stderr).trim()
             ));
         }
@@ -827,6 +813,26 @@ fn wsl_command_impl(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::time::Duration;
+    use util::command::ProcessStarts;
+
+    /// The UI thread waits for these commands while it connects, and starting one
+    /// can take hundreds of milliseconds.
+    #[test]
+    fn test_runs_wsl_commands_on_another_thread() -> Result<()> {
+        let starts = ProcessStarts::watch("slow-wsl-command", Duration::from_millis(300), || true);
+        // Any program will do. This one lists its tests with this name, so none.
+        let mut command = util::command::new_command(std::env::current_exe()?);
+        command
+            .args(["--list", "slow-wsl-command"])
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped());
+        smol::block_on(run_wsl_command_impl(command))?;
+        assert_eq!(starts.count(), 1);
+        starts.assert_off_ui_thread();
+        Ok(())
+    }
 
     #[test]
     fn test_build_stdio_command() -> Result<()> {
