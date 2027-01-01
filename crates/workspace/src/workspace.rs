@@ -26,6 +26,7 @@ pub mod tasks;
 mod theme_preview;
 mod toast_layer;
 mod toolbar;
+mod voice_recording;
 pub mod welcome;
 pub mod workspace_error;
 mod workspace_settings;
@@ -1599,6 +1600,8 @@ pub struct Workspace {
     right_dock: Entity<Dock>,
     panes: Vec<Entity<Pane>>,
     panes_by_item: HashMap<EntityId, WeakEntity<Pane>>,
+    /// SOLO: the pane voice input's recording floats over.
+    voice_recording_pane: Option<WeakEntity<Pane>>,
     active_pane: Entity<Pane>,
     last_active_center_pane: Option<WeakEntity<Pane>>,
     last_active_view_id: Option<proto::ViewId>,
@@ -2041,7 +2044,7 @@ impl Workspace {
             Self::serialize_items(&this, serializable_items_rx, cx).await
         });
 
-        let subscriptions = vec![
+        let mut subscriptions = vec![
             cx.observe_window_activation(window, Self::on_window_activation_changed),
             cx.observe_global_in::<SettingsStore>(window, |this, window, cx| {
                 // Settings can only affect the title through these two values,
@@ -2112,6 +2115,7 @@ impl Workspace {
                 }
             }),
         ];
+        subscriptions.extend(voice_recording::follow(window, cx));
 
         cx.defer_in(window, move |this, window, cx| {
             this.update_window_title(window, cx);
@@ -2131,6 +2135,7 @@ impl Workspace {
             center,
             panes: vec![center_pane.clone()],
             panes_by_item: Default::default(),
+            voice_recording_pane: None,
             active_pane: center_pane.clone(),
             last_active_center_pane: Some(center_pane.downgrade()),
             last_active_view_id: None,
@@ -7331,7 +7336,7 @@ impl Workspace {
         self.update_window_edited(window, cx);
     }
 
-    fn render_notifications(&self, _window: &mut Window, _cx: &mut Context<Self>) -> Option<Div> {
+    fn render_notifications(&self, window: &mut Window, cx: &mut Context<Self>) -> Option<Div> {
         if self.notifications.is_empty() {
             None
         } else {
@@ -7339,7 +7344,14 @@ impl Workspace {
                 div()
                     .absolute()
                     .right_3()
-                    .bottom_3()
+                    // SOLO: a recording goes on at the bottom.
+                    .map(|this| {
+                        if self.is_recording_voice(window, cx) {
+                            this.bottom(voice_recording::ROOM_BELOW_NOTIFICATIONS)
+                        } else {
+                            this.bottom_3()
+                        }
+                    })
                     .w_112()
                     .h_full()
                     .flex()
@@ -11133,7 +11145,10 @@ impl Render for Workspace {
                     .when(self.status_bar_visible(cx), |parent| {
                         parent.child(self.status_bar.clone())
                     })
-                    .child(self.toast_layer.clone()),
+                    .child(self.toast_layer.clone())
+                    // SOLO: over whichever pane it is for, and over what
+                    // notifications and toasts cover of that.
+                    .children(self.render_voice_recording()),
             )
     }
 }

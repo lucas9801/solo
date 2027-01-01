@@ -259,38 +259,33 @@ impl std::fmt::Display for DownloadFailure {
 impl std::error::Error for DownloadFailure {}
 
 impl DownloadFailure {
-    /// The message shown to the user, in the interface's language.
+    /// What went wrong and what to do about it, in the interface's language.
     pub fn message(&self) -> String {
         self.message_in(util::i18n::is_chinese())
     }
 
     /// The message in Chinese or in English.
     pub fn message_in(&self, chinese: bool) -> String {
-        let prefix = if chinese {
-            "识别模型下载失败："
-        } else {
-            "Couldn't download the recognition model: "
-        };
         let Some((last_source, last_error)) = self.attempts.last() else {
             return if chinese {
-                "识别模型下载失败".to_string()
+                "再试一次。".to_string()
             } else {
-                "Couldn't download the recognition model".to_string()
+                "Try again.".to_string()
             };
         };
-        let reason = match (last_error, chinese) {
+        match (last_error, chinese) {
             (DownloadError::Mismatch { .. }, true) => {
                 "下载的文件和校验值不一致，已删除。再试一次。".to_string()
             }
             (DownloadError::Mismatch { .. }, false) => {
-                "the downloaded file didn't match its checksum and was deleted. Try again."
+                "The downloaded file didn't match its checksum and was deleted. Try again."
                     .to_string()
             }
             (DownloadError::Disk(error), true) => {
                 format!("写不进磁盘（{error}）。检查磁盘空间后再试一次。")
             }
             (DownloadError::Disk(error), false) => format!(
-                "it couldn't be written to disk ({error}). Check the free space and try again."
+                "It couldn't be written to disk ({error}). Check the free space and try again."
             ),
             (DownloadError::Refused(status), true) => {
                 format!("{last_source} 返回 HTTP {status}。")
@@ -299,8 +294,7 @@ impl DownloadFailure {
                 format!("{last_source} answered HTTP {status}.")
             }
             _ => self.network_reason(chinese),
-        };
-        format!("{prefix}{reason}")
+        }
     }
 
     /// What went wrong when every source tried failed on the network.
@@ -319,14 +313,18 @@ impl DownloadFailure {
             return if chinese {
                 format!("连不上 {}。{advice}", sources.join(" 和 "))
             } else {
-                format!("couldn't reach {}. {advice}", sources.join(" or "))
+                format!("Couldn't reach {}. {advice}", sources.join(" or "))
             };
         }
         let parts: Vec<String> = self
             .attempts
             .iter()
-            .map(|(source, error)| match (error, chinese) {
+            .enumerate()
+            .map(|(index, (source, error))| match (error, chinese) {
                 (DownloadError::Unreachable(_), true) => format!("连不上 {source}"),
+                (DownloadError::Unreachable(_), false) if index == 0 => {
+                    format!("Couldn't reach {source}")
+                }
                 (DownloadError::Unreachable(_), false) => format!("couldn't reach {source}"),
                 (DownloadError::ServerError(status), true) => {
                     format!("{source} 出错（HTTP {status}）")
@@ -335,6 +333,7 @@ impl DownloadFailure {
                     format!("{source} had an error (HTTP {status})")
                 }
                 (_, true) => format!("从 {source} 下载中断"),
+                (_, false) if index == 0 => format!("The download from {source} broke off"),
                 (_, false) => format!("the download from {source} broke off"),
             })
             .collect();
@@ -880,13 +879,10 @@ mod tests {
             failure.attempts.as_slice(),
             [("huggingface.co", DownloadError::Refused(404))]
         ));
-        assert_eq!(
-            failure.message_in(true),
-            "识别模型下载失败：huggingface.co 返回 HTTP 404。"
-        );
+        assert_eq!(failure.message_in(true), "huggingface.co 返回 HTTP 404。");
         assert_eq!(
             failure.message_in(false),
-            "Couldn't download the recognition model: huggingface.co answered HTTP 404."
+            "huggingface.co answered HTTP 404."
         );
         assert!(!model.is_downloaded(&directory));
     }
@@ -911,11 +907,11 @@ mod tests {
         assert!(!model.path(&directory).with_extension("gguf.part").exists());
         assert_eq!(
             failure.message_in(true),
-            "识别模型下载失败：下载的文件和校验值不一致，已删除。再试一次。"
+            "下载的文件和校验值不一致，已删除。再试一次。"
         );
         assert_eq!(
             failure.message_in(false),
-            "Couldn't download the recognition model: the downloaded file didn't match its checksum and was deleted. Try again."
+            "The downloaded file didn't match its checksum and was deleted. Try again."
         );
     }
 
@@ -962,11 +958,11 @@ mod tests {
         assert_eq!(*hosts.lock(), vec!["huggingface.co", "hf-mirror.com"]);
         assert_eq!(
             failure.message_in(true),
-            "识别模型下载失败：连不上 huggingface.co 和 hf-mirror.com。检查网络或代理后再试一次。"
+            "连不上 huggingface.co 和 hf-mirror.com。检查网络或代理后再试一次。"
         );
         assert_eq!(
             failure.message_in(false),
-            "Couldn't download the recognition model: couldn't reach huggingface.co or hf-mirror.com. Check the network or proxy and try again."
+            "Couldn't reach huggingface.co or hf-mirror.com. Check the network or proxy and try again."
         );
         assert!(
             failure.to_string().contains("operation timed out"),
@@ -984,11 +980,11 @@ mod tests {
         let failure = result.expect_err("both failed");
         assert_eq!(
             failure.message_in(true),
-            "识别模型下载失败：huggingface.co 出错（HTTP 502），从 hf-mirror.com 下载中断。检查网络或代理后再试一次。"
+            "huggingface.co 出错（HTTP 502），从 hf-mirror.com 下载中断。检查网络或代理后再试一次。"
         );
         assert_eq!(
             failure.message_in(false),
-            "Couldn't download the recognition model: huggingface.co had an error (HTTP 502), the download from hf-mirror.com broke off. Check the network or proxy and try again."
+            "huggingface.co had an error (HTTP 502), the download from hf-mirror.com broke off. Check the network or proxy and try again."
         );
     }
 
@@ -1010,16 +1006,14 @@ mod tests {
             "nothing is asked for that can't be kept"
         );
         assert!(
-            failure
-                .message_in(true)
-                .starts_with("识别模型下载失败：写不进磁盘（"),
+            failure.message_in(true).starts_with("写不进磁盘（"),
             "{}",
             failure.message_in(true)
         );
         assert!(
-            failure.message_in(false).starts_with(
-                "Couldn't download the recognition model: it couldn't be written to disk ("
-            ),
+            failure
+                .message_in(false)
+                .starts_with("It couldn't be written to disk ("),
             "{}",
             failure.message_in(false)
         );
@@ -1072,7 +1066,7 @@ mod tests {
         ));
         assert_eq!(
             failure.message_in(true),
-            "识别模型下载失败：从 huggingface.co 下载中断，从 hf-mirror.com 下载中断。检查网络或代理后再试一次。"
+            "从 huggingface.co 下载中断，从 hf-mirror.com 下载中断。检查网络或代理后再试一次。"
         );
         assert!(!model.path(&directory).exists());
         assert!(!model.path(&directory).with_extension("gguf.part").exists());
@@ -1109,11 +1103,11 @@ mod tests {
         );
         assert_eq!(
             failure.message_in(true),
-            "识别模型下载失败：从 huggingface.co 下载中断，从 hf-mirror.com 下载中断。检查网络或代理后再试一次。"
+            "从 huggingface.co 下载中断，从 hf-mirror.com 下载中断。检查网络或代理后再试一次。"
         );
         assert_eq!(
             failure.message_in(false),
-            "Couldn't download the recognition model: the download from huggingface.co broke off, the download from hf-mirror.com broke off. Check the network or proxy and try again."
+            "The download from huggingface.co broke off, the download from hf-mirror.com broke off. Check the network or proxy and try again."
         );
         assert!(!model.path(&directory).with_extension("gguf.part").exists());
     }

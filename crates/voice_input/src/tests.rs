@@ -4,7 +4,7 @@ use std::{
     sync::atomic::{AtomicUsize, Ordering},
 };
 
-use gpui::{BorrowAppContext as _, TestAppContext};
+use gpui::{BorrowAppContext as _, EmptyView, TestAppContext};
 use http_client::{AsyncBody, FakeHttpClient};
 use net_guard::{Blocked, Decision};
 use settings::SettingsStore;
@@ -54,6 +54,8 @@ struct Fixture {
 
 #[derive(Clone)]
 struct Options {
+    microphone_connected: bool,
+    microphone_denied: bool,
     microphone_works: bool,
     engine_fails: bool,
     model_present: bool,
@@ -63,6 +65,8 @@ struct Options {
 impl Default for Options {
     fn default() -> Self {
         Self {
+            microphone_connected: true,
+            microphone_denied: false,
             microphone_works: true,
             engine_fails: false,
             model_present: true,
@@ -106,7 +110,12 @@ fn fixture(options: Options, cx: &mut TestAppContext) -> Fixture {
     let models_loaded = Arc::new(AtomicUsize::new(0));
     let requests = Arc::new(AtomicUsize::new(0));
     let engine_fails = options.engine_fails;
-    let microphone_works = options.microphone_works;
+    let Options {
+        microphone_connected,
+        microphone_denied,
+        microphone_works,
+        ..
+    } = options;
     let rules = options.rules;
     let forgotten: Arc<Mutex<Vec<String>>> = Arc::default();
 
@@ -132,6 +141,18 @@ fn fixture(options: Options, cx: &mut TestAppContext) -> Fixture {
                 }
             }
         }),
+        microphone_check: MicrophoneCheck {
+            list: Arc::new(move || {
+                Ok(microphone_connected
+                    .then(|| InputDevice {
+                        id: "microphone".to_string(),
+                        name: "Microphone".to_string(),
+                    })
+                    .into_iter()
+                    .collect())
+            }),
+            denied: Arc::new(move || microphone_denied),
+        },
         download_rules: Arc::new(move |_| rules),
         download_client: Arc::new(|cx| cx.http_client()),
         remember_download: Arc::new(|_, _| {}),
@@ -181,6 +202,7 @@ impl Fixture {
         let delivered = self.delivered.clone();
         Some(Destination {
             origin: self.voice_input.entity_id(),
+            view: None,
             deliver: Box::new(move |text, _| delivered.borrow_mut().push(text.to_string())),
         })
     }
@@ -338,6 +360,7 @@ fn test_text_goes_to_where_the_recording_started(cx: &mut TestAppContext) {
     let other: Rc<RefCell<String>> = Rc::default();
     let destination = Destination {
         origin: fixture.voice_input.entity_id(),
+        view: None,
         deliver: Box::new({
             let target = target.clone();
             move |text, _| target.borrow_mut().push_str(text)
@@ -360,6 +383,7 @@ fn test_text_goes_to_where_the_recording_started(cx: &mut TestAppContext) {
                 *built.borrow_mut() = true;
                 Some(Destination {
                     origin: fixture.voice_input.entity_id(),
+                    view: None,
                     deliver: Box::new({
                         let other = other.clone();
                         move |text, _| other.borrow_mut().push_str(text)
@@ -380,7 +404,67 @@ fn test_text_goes_to_where_the_recording_started(cx: &mut TestAppContext) {
 fn test_no_microphone_shows_the_notice_and_fills_nothing(cx: &mut TestAppContext) {
     let fixture = fixture(
         Options {
+            microphone_connected: false,
             microphone_works: false,
+            ..Options::default()
+        },
+        cx,
+    );
+    fixture.press(Instant::now(), cx);
+
+    assert_eq!(fixture.phase(cx), Phase::Notice(Notice::NoMicrophone));
+    assert!(fixture.delivered().is_empty());
+    assert_eq!(fixture.models_loaded.load(Ordering::Relaxed), 0);
+
+    // It says what to do, so it stays until it is closed.
+    cx.executor()
+        .advance_clock(NOTICE_DURATION + Duration::from_secs(1));
+    cx.run_until_parked();
+    assert!(
+        matches!(fixture.phase(cx), Phase::Notice(_)),
+        "{:?}",
+        fixture.phase(cx)
+    );
+    fixture
+        .voice_input
+        .update(cx, |voice_input, cx| voice_input.dismiss(cx));
+    cx.run_until_parked();
+    assert_eq!(fixture.phase(cx), Phase::Idle);
+}
+
+#[gpui::test]
+fn test_without_a_microphone_the_download_is_not_asked_about(cx: &mut TestAppContext) {
+    let fixture = fixture(
+        Options {
+            microphone_connected: false,
+            microphone_works: false,
+            model_present: false,
+            rules: Decision::Ask,
+            ..Options::default()
+        },
+        cx,
+    );
+    fixture.press(Instant::now(), cx);
+
+    assert!(
+        matches!(fixture.phase(cx), Phase::Notice(_)),
+        "{:?}",
+        fixture.phase(cx)
+    );
+    assert_eq!(fixture.requests.load(Ordering::Relaxed), 0);
+    assert!(fixture.delivered().is_empty());
+    // It is looked for, not opened.
+    assert_eq!(fixture.microphones_opened.load(Ordering::Relaxed), 0);
+}
+
+#[gpui::test]
+fn test_without_permission_nothing_is_downloaded_either(cx: &mut TestAppContext) {
+    // Even when downloads don't have to be asked about.
+    let fixture = fixture(
+        Options {
+            microphone_denied: true,
+            model_present: false,
+            rules: Decision::Allow,
             ..Options::default()
         },
         cx,
@@ -389,16 +473,215 @@ fn test_no_microphone_shows_the_notice_and_fills_nothing(cx: &mut TestAppContext
 
     assert_eq!(
         fixture.phase(cx),
-        Phase::Notice(Notice::MicrophoneUnavailable)
+        Phase::Notice(Notice::MicrophoneNotAllowed)
     );
-    assert!(fixture.delivered().is_empty());
-    assert_eq!(fixture.models_loaded.load(Ordering::Relaxed), 0);
+    assert_eq!(fixture.requests.load(Ordering::Relaxed), 0);
+}
 
-    // It goes away by itself, and can be closed.
+#[gpui::test]
+fn test_nothing_is_recorded_for_a_view_closed_during_the_download(cx: &mut TestAppContext) {
+    for closed in [true, false] {
+        let fixture = fixture(
+            Options {
+                model_present: false,
+                ..Options::default()
+            },
+            cx,
+        );
+        let window = cx.add_window(|_, _| EmptyView);
+        let view = cx.new(|_| ());
+        let destination = Destination {
+            view: Some(OriginView {
+                window: window.into(),
+                entity: view.downgrade().into(),
+                focus_handle: cx.update(|cx| cx.focus_handle()),
+                shows_recording: false,
+            }),
+            ..fixture.destination().expect("a destination")
+        };
+        fixture.voice_input.update(cx, |voice_input, cx| {
+            voice_input.press(Instant::now(), None, || Some(destination), cx)
+        });
+        let _open = (!closed).then_some(view);
+        cx.run_until_parked();
+
+        assert!(fixture.model.is_downloaded(&fixture.directory));
+        assert_eq!(
+            matches!(fixture.phase(cx), Phase::Listening { .. }),
+            !closed
+        );
+        assert_eq!(
+            fixture.microphones_opened.load(Ordering::Relaxed),
+            usize::from(!closed)
+        );
+    }
+}
+
+#[gpui::test]
+fn test_a_microphone_that_does_not_open_says_why(cx: &mut TestAppContext) {
+    for (microphone_connected, microphone_denied, notice) in [
+        (false, false, Notice::NoMicrophone),
+        (true, true, Notice::MicrophoneNotAllowed),
+        (true, false, Notice::MicrophoneNotOpened),
+    ] {
+        let fixture = fixture(
+            Options {
+                microphone_connected,
+                microphone_denied,
+                microphone_works: false,
+                ..Options::default()
+            },
+            cx,
+        );
+        fixture.press(Instant::now(), cx);
+        assert_eq!(fixture.phase(cx), Phase::Notice(notice));
+        assert_eq!(fixture.microphones_opened.load(Ordering::Relaxed), 1);
+    }
+}
+
+#[gpui::test]
+fn test_a_microphone_that_opens_is_not_checked(cx: &mut TestAppContext) {
+    // Whatever the registry says: what counts is that it opens.
+    let fixture = fixture(
+        Options {
+            microphone_denied: true,
+            ..Options::default()
+        },
+        cx,
+    );
+    fixture.press(Instant::now(), cx);
+    assert!(matches!(fixture.phase(cx), Phase::Listening { .. }));
+}
+
+#[gpui::test]
+fn test_nothing_happens_twice_while_the_microphone_is_looked_for(cx: &mut TestAppContext) {
+    let options = Options {
+        model_present: false,
+        rules: Decision::Ask,
+        ..Options::default()
+    };
+    let begin = |fixture: &Fixture, at: Instant, cx: &mut TestAppContext| {
+        let destination = fixture.destination();
+        fixture.voice_input.update(cx, |voice_input, cx| {
+            voice_input.press(at, None, || destination, cx)
+        });
+    };
+    let start = Instant::now();
+
+    // A second press changes nothing: the question is asked once.
+    let fixture = fixture(options, cx);
+    begin(&fixture, start, cx);
+    assert_eq!(fixture.phase(cx), Phase::CheckingMicrophone);
+    begin(&fixture, start + Duration::from_secs(2), cx);
+    assert_eq!(fixture.phase(cx), Phase::CheckingMicrophone);
+    cx.run_until_parked();
+    assert_eq!(fixture.phase(cx), Phase::AskDownload);
+    fixture
+        .voice_input
+        .update(cx, |voice_input, cx| voice_input.decline_download(cx));
+
+    // Esc gives it up.
+    begin(&fixture, start + Duration::from_secs(4), cx);
+    assert!(cx.update(escape));
+    cx.run_until_parked();
+    assert_eq!(fixture.phase(cx), Phase::Idle);
+
+    // So does turning voice input off.
+    begin(&fixture, start + Duration::from_secs(6), cx);
+    assert_eq!(fixture.phase(cx), Phase::CheckingMicrophone);
+    cx.update(|cx| {
+        cx.update_global::<SettingsStore, _>(|store, cx| {
+            store.update_user_settings(cx, |content| {
+                content.voice_input.get_or_insert_default().enabled = Some(false);
+            });
+        });
+    });
+    cx.run_until_parked();
+    assert_eq!(fixture.phase(cx), Phase::Idle);
+    assert_eq!(fixture.requests.load(Ordering::Relaxed), 0);
+}
+
+#[gpui::test]
+fn test_escape_goes_to_the_program_while_a_notice_shows(cx: &mut TestAppContext) {
+    let fixture = fixture(
+        Options {
+            microphone_works: false,
+            ..Options::default()
+        },
+        cx,
+    );
+    let start = Instant::now();
+    fixture.press(start, cx);
+    fixture.release(start + Duration::from_millis(100), cx);
+    assert!(!cx.update(escape));
+    assert_eq!(
+        fixture.phase(cx),
+        Phase::Notice(Notice::MicrophoneNotOpened)
+    );
+
+    // The shortcut tries again.
+    fixture.press(start + Duration::from_secs(2), cx);
+    assert_eq!(fixture.microphones_opened.load(Ordering::Relaxed), 2);
+}
+
+#[gpui::test]
+fn test_trying_the_download_again_fills_the_same_place(cx: &mut TestAppContext) {
+    let fixture = fixture(
+        Options {
+            model_present: false,
+            rules: Decision::Allow,
+            ..Options::default()
+        },
+        cx,
+    );
+    serve_sources(false, None, cx);
+    let start = Instant::now();
+    fixture.press(start, cx);
+    fixture.release(start + Duration::from_millis(100), cx);
+    assert!(matches!(
+        fixture.phase(cx),
+        Phase::Notice(Notice::DownloadFailed(_))
+    ));
     cx.executor()
         .advance_clock(NOTICE_DURATION + Duration::from_secs(1));
     cx.run_until_parked();
-    assert_eq!(fixture.phase(cx), Phase::Idle);
+    assert!(
+        matches!(fixture.phase(cx), Phase::Notice(Notice::DownloadFailed(_))),
+        "it stays until it is answered"
+    );
+
+    serve_sources(true, None, cx);
+    fixture
+        .voice_input
+        .update(cx, |voice_input, cx| voice_input.retry(cx));
+    cx.run_until_parked();
+    assert!(fixture.model.is_downloaded(&fixture.directory));
+    assert!(matches!(fixture.phase(cx), Phase::Listening { .. }));
+
+    // One press ends it, as after any download.
+    fixture.press(start + Duration::from_secs(60), cx);
+    assert_eq!(fixture.delivered(), vec![SPOKEN.to_string()]);
+}
+
+#[gpui::test]
+fn test_only_a_failed_download_can_be_tried_again(cx: &mut TestAppContext) {
+    let fixture = fixture(
+        Options {
+            microphone_works: false,
+            ..Options::default()
+        },
+        cx,
+    );
+    fixture.press(Instant::now(), cx);
+    fixture
+        .voice_input
+        .update(cx, |voice_input, cx| voice_input.retry(cx));
+    cx.run_until_parked();
+    assert_eq!(
+        fixture.phase(cx),
+        Phase::Notice(Notice::MicrophoneNotOpened)
+    );
+    assert_eq!(fixture.microphones_opened.load(Ordering::Relaxed), 1);
 }
 
 #[gpui::test]
@@ -521,7 +804,7 @@ fn test_a_broken_download_fails_without_a_half_file(cx: &mut TestAppContext) {
 
     assert!(matches!(
         fixture.phase(cx),
-        Phase::Notice(Notice::Failed(_))
+        Phase::Notice(Notice::DownloadFailed(_))
     ));
     assert!(!fixture.model.is_downloaded(&fixture.directory));
     assert_eq!(fixture.microphones_opened.load(Ordering::Relaxed), 0);
@@ -545,6 +828,12 @@ fn test_a_failing_engine_shows_a_notice(cx: &mut TestAppContext) {
         Phase::Notice(Notice::Failed(_))
     ));
     assert!(fixture.delivered().is_empty());
+
+    // There is nothing to do about it, so it goes away by itself.
+    cx.executor()
+        .advance_clock(NOTICE_DURATION + Duration::from_secs(1));
+    cx.run_until_parked();
+    assert_eq!(fixture.phase(cx), Phase::Idle);
 }
 
 #[gpui::test]
@@ -562,6 +851,11 @@ fn test_a_recording_that_is_too_short_fills_nothing(cx: &mut TestAppContext) {
     assert_eq!(fixture.phase(cx), Phase::Notice(Notice::NothingHeard));
     assert!(fixture.delivered().is_empty());
     assert_eq!(fixture.models_loaded.load(Ordering::Relaxed), 0);
+
+    cx.executor()
+        .advance_clock(NOTICE_DURATION + Duration::from_secs(1));
+    cx.run_until_parked();
+    assert_eq!(fixture.phase(cx), Phase::Idle);
 }
 
 #[gpui::test]
@@ -842,13 +1136,13 @@ fn test_when_neither_source_can_be_reached_the_notice_says_why(cx: &mut TestAppC
     fixture.press(Instant::now(), cx);
 
     assert_eq!(*hosts.lock(), vec!["huggingface.co", "hf-mirror.com"]);
-    let Phase::Notice(Notice::Failed(message)) = fixture.phase(cx) else {
+    let Phase::Notice(Notice::DownloadFailed(message)) = fixture.phase(cx) else {
         panic!("expected the failure notice, got {:?}", fixture.phase(cx));
     };
     let expected = if util::i18n::is_chinese() {
-        "识别模型下载失败：连不上 huggingface.co 和 hf-mirror.com。检查网络或代理后再试一次。"
+        "连不上 huggingface.co 和 hf-mirror.com。检查网络或代理后再试一次。"
     } else {
-        "Couldn't download the recognition model: couldn't reach huggingface.co or hf-mirror.com. Check the network or proxy and try again."
+        "Couldn't reach huggingface.co or hf-mirror.com. Check the network or proxy and try again."
     };
     assert_eq!(message, expected);
     assert!(!fixture.model.is_downloaded(&fixture.directory));
@@ -1128,13 +1422,13 @@ fn test_when_the_mirror_goes_quiet_too_the_notice_says_it_broke_off(cx: &mut Tes
     cx.run_until_parked();
 
     assert_eq!(*hosts.lock(), vec!["huggingface.co", "hf-mirror.com"]);
-    let Phase::Notice(Notice::Failed(message)) = fixture.phase(cx) else {
+    let Phase::Notice(Notice::DownloadFailed(message)) = fixture.phase(cx) else {
         panic!("expected the failure notice, got {:?}", fixture.phase(cx));
     };
     let expected = if util::i18n::is_chinese() {
-        "识别模型下载失败：从 huggingface.co 下载中断，从 hf-mirror.com 下载中断。检查网络或代理后再试一次。"
+        "从 huggingface.co 下载中断，从 hf-mirror.com 下载中断。检查网络或代理后再试一次。"
     } else {
-        "Couldn't download the recognition model: the download from huggingface.co broke off, the download from hf-mirror.com broke off. Check the network or proxy and try again."
+        "The download from huggingface.co broke off, the download from hf-mirror.com broke off. Check the network or proxy and try again."
     };
     assert_eq!(message, expected);
     let partial = fixture
@@ -1229,13 +1523,13 @@ fn test_when_neither_source_answers_the_notice_says_it_broke_off(cx: &mut TestAp
     cx.executor().advance_clock(Duration::from_secs(2));
     cx.run_until_parked();
 
-    let Phase::Notice(Notice::Failed(message)) = fixture.phase(cx) else {
+    let Phase::Notice(Notice::DownloadFailed(message)) = fixture.phase(cx) else {
         panic!("expected the failure notice, got {:?}", fixture.phase(cx));
     };
     let expected = if util::i18n::is_chinese() {
-        "识别模型下载失败：从 huggingface.co 下载中断，从 hf-mirror.com 下载中断。检查网络或代理后再试一次。"
+        "从 huggingface.co 下载中断，从 hf-mirror.com 下载中断。检查网络或代理后再试一次。"
     } else {
-        "Couldn't download the recognition model: the download from huggingface.co broke off, the download from hf-mirror.com broke off. Check the network or proxy and try again."
+        "The download from huggingface.co broke off, the download from hf-mirror.com broke off. Check the network or proxy and try again."
     };
     assert_eq!(message, expected);
     assert!(!fixture.model.is_downloaded(&fixture.directory));

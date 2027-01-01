@@ -4,13 +4,13 @@ use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
 use settings_macros::{MergeFrom, with_fallible_options};
 
-/// SOLO: voice input: a shortcut and a microphone button fill what you say
-/// into the input box, a terminal program or an editor. Recognition runs on
-/// this computer.
+/// SOLO: voice input: a shortcut and the "Voice" button at the bottom right
+/// of terminals fill what you say into the input box, a terminal program or
+/// an editor. Recognition runs on this computer.
 #[with_fallible_options]
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize, JsonSchema, MergeFrom)]
 pub struct VoiceInputSettingsContent {
-    /// Whether the microphone button shows and the shortcut works.
+    /// Whether the "Voice" button shows and the shortcut works.
     ///
     /// Default: true
     pub enabled: Option<bool>,

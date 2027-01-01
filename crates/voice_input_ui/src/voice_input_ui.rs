@@ -1,7 +1,7 @@
 //! SOLO: the cards of voice input: the question before the model is
-//! downloaded, the download's progress, and the messages (no microphone
-//! permission, nothing could be recognized). The state itself lives in
-//! `voice_input`; the listening state shows in the input box.
+//! downloaded, the download's progress, and the messages (no microphone,
+//! the download failed, nothing could be recognized). The state itself lives
+//! in `voice_input`; the listening state shows where the recording started.
 
 use gpui::{
     App, Context, DismissEvent, Entity, EventEmitter, FocusHandle, Focusable, IntoElement, Render,
@@ -94,6 +94,46 @@ fn ask_download_text(model: &voice_input::ModelInfo, chinese: bool) -> String {
     }
 }
 
+/// What can be done about a message, besides closing it.
+#[derive(Clone, Copy, Debug, PartialEq)]
+enum NoticeAction {
+    OpenSoundSettings,
+    OpenMicrophoneSettings,
+    Retry,
+}
+
+impl NoticeAction {
+    fn of(notice: &Notice) -> Option<Self> {
+        match notice {
+            Notice::NoMicrophone | Notice::MicrophoneNotOpened => Some(Self::OpenSoundSettings),
+            Notice::MicrophoneNotAllowed => Some(Self::OpenMicrophoneSettings),
+            Notice::DownloadFailed(_) => Some(Self::Retry),
+            Notice::DownloadBlocked(_) | Notice::Failed(_) | Notice::NothingHeard => None,
+        }
+    }
+
+    fn label(self) -> &'static str {
+        match self {
+            Self::OpenSoundSettings => tr("Open sound settings", "打开声音设置"),
+            Self::OpenMicrophoneSettings => tr("Open microphone settings", "打开麦克风设置"),
+            Self::Retry => tr("Retry", "重试"),
+        }
+    }
+
+    fn run(self, voice_input: &Entity<VoiceInput>, cx: &mut App) {
+        let settings_page = match self {
+            Self::OpenSoundSettings => "ms-settings:sound",
+            Self::OpenMicrophoneSettings => "ms-settings:privacy-microphone",
+            Self::Retry => {
+                voice_input.update(cx, |voice_input, cx| voice_input.retry(cx));
+                return;
+            }
+        };
+        cx.open_url(settings_page);
+        voice_input.update(cx, |voice_input, cx| voice_input.dismiss(cx));
+    }
+}
+
 struct Card {
     icon: IconName,
     icon_color: Color,
@@ -172,7 +212,7 @@ impl Render for VoiceCard {
                 ],
             },
             Phase::Notice(notice) => {
-                let microphone = matches!(notice, Notice::MicrophoneUnavailable);
+                let action = NoticeAction::of(&notice);
                 let mut buttons = vec![
                     Button::new("voice-close", tr("Close", "关闭"))
                         .style(ButtonStyle::Subtle)
@@ -184,22 +224,24 @@ impl Render for VoiceCard {
                         })
                         .into_any_element(),
                 ];
-                if microphone {
+                if let Some(action) = action {
                     buttons.push(
-                        Button::new(
-                            "voice-open-settings",
-                            tr("Open Windows settings", "打开 Windows 设置"),
-                        )
-                        .style(ButtonStyle::Filled)
-                        .on_click({
-                            move |_, _, cx| {
-                                cx.open_url("ms-settings:privacy-microphone");
-                                voice_input.update(cx, |voice_input, cx| voice_input.dismiss(cx))
-                            }
-                        })
-                        .into_any_element(),
+                        div()
+                            .debug_selector(|| "voice-notice-action".into())
+                            .child(
+                                Button::new("voice-notice-action", action.label())
+                                    .style(ButtonStyle::Filled)
+                                    .on_click(move |_, _, cx| action.run(&voice_input, cx)),
+                            )
+                            .into_any_element(),
                     );
                 }
+                let microphone = matches!(
+                    notice,
+                    Notice::NoMicrophone
+                        | Notice::MicrophoneNotAllowed
+                        | Notice::MicrophoneNotOpened
+                );
                 Card {
                     icon: if microphone {
                         IconName::MicMute
@@ -207,11 +249,7 @@ impl Render for VoiceCard {
                         IconName::Warning
                     },
                     icon_color: Color::Warning,
-                    title: if microphone {
-                        tr("The microphone can't be used", "用不了麦克风").to_string()
-                    } else {
-                        tr("Voice input", "语音输入").to_string()
-                    },
+                    title: notice.title().to_string(),
                     body: Some(notice.text()),
                     progress: None,
                     buttons,
@@ -292,9 +330,10 @@ impl Render for VoiceCard {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use gpui::{HitboxBehavior, HitboxId, TestAppContext, canvas, div};
+    use gpui::{HitboxBehavior, HitboxId, Modifiers, TestAppContext, VisualTestContext, canvas, div};
     use settings::SettingsStore;
     use std::{cell::Cell, rc::Rc};
+    use voice_input::test_support::{Decision, Fake, FakeMicrophone, install_fake};
 
     struct Host {
         surface: Rc<Cell<Option<HitboxId>>>,
@@ -357,6 +396,128 @@ mod tests {
             holes.iter().any(|hole| hole.size.width == gpui::px(380.)),
             "the card is a hole in the page: {holes:?}"
         );
+    }
+
+    /// The card after the voice button was clicked on the computer `fake`.
+    fn card_on(
+        fake: Fake,
+        cx: &mut TestAppContext,
+    ) -> (Entity<VoiceInput>, &mut VisualTestContext) {
+        cx.update(|cx| {
+            let settings_store = SettingsStore::test(cx);
+            cx.set_global(settings_store);
+            theme_settings::init(theme::LoadThemes::JustBase, cx);
+        });
+        let voice_input = cx.update(|cx| install_fake(fake, cx));
+        cx.update(|cx| {
+            let origin = voice_input.entity_id();
+            voice_input::toggle(
+                None,
+                || {
+                    Some(voice_input::Destination {
+                        origin,
+                        view: None,
+                        deliver: Box::new(|_, _| {}),
+                    })
+                },
+                cx,
+            );
+        });
+        let (_, cx) = cx.add_window_view(|_, cx| VoiceCard::new(voice_input.clone(), cx));
+        cx.run_until_parked();
+        (voice_input, cx)
+    }
+
+    fn click_action(cx: &mut VisualTestContext) {
+        let button = cx
+            .debug_bounds("voice-notice-action")
+            .expect("the card has a second button");
+        cx.simulate_click(button.center(), Modifiers::none());
+        cx.run_until_parked();
+    }
+
+    fn notice(voice_input: &Entity<VoiceInput>, cx: &mut VisualTestContext) -> Option<Notice> {
+        voice_input.read_with(cx, |voice_input, _| match voice_input.phase() {
+            Phase::Notice(notice) => Some(notice.clone()),
+            _ => None,
+        })
+    }
+
+    #[gpui::test]
+    async fn test_the_microphone_notices_open_their_settings_page(cx: &mut TestAppContext) {
+        for (microphone, expected, page) in [
+            (
+                FakeMicrophone::Missing,
+                Notice::NoMicrophone,
+                "ms-settings:sound",
+            ),
+            (
+                FakeMicrophone::NotAllowed,
+                Notice::MicrophoneNotAllowed,
+                "ms-settings:privacy-microphone",
+            ),
+            (
+                FakeMicrophone::Taken,
+                Notice::MicrophoneNotOpened,
+                "ms-settings:sound",
+            ),
+        ] {
+            let fake = Fake {
+                microphone,
+                ..Fake::default()
+            };
+            let (voice_input, cx) = card_on(fake, cx);
+            assert_eq!(notice(&voice_input, cx), Some(expected));
+            click_action(cx);
+            assert_eq!(cx.opened_url().as_deref(), Some(page));
+            assert_eq!(notice(&voice_input, cx), None, "the card is closed");
+        }
+    }
+
+    #[gpui::test]
+    async fn test_a_failed_download_can_be_tried_again(cx: &mut TestAppContext) {
+        let fake = Fake {
+            model_downloaded: false,
+            download_rules: Decision::Allow,
+            ..Fake::default()
+        };
+        let (voice_input, cx) = card_on(fake, cx);
+        let Some(Notice::DownloadFailed(reason)) = notice(&voice_input, cx) else {
+            panic!("expected the failed download, got {:?}", notice(&voice_input, cx));
+        };
+        // The title says what failed, so the text doesn't.
+        assert!(!reason.contains("识别模型") && !reason.contains("recognition model"));
+
+        let phases = Rc::new(std::cell::RefCell::new(Vec::new()));
+        cx.update(|_, cx| {
+            let phases = phases.clone();
+            cx.observe(&voice_input, move |voice_input, cx| {
+                phases.borrow_mut().push(voice_input.read(cx).phase().clone())
+            })
+            .detach();
+        });
+        click_action(cx);
+        assert!(
+            phases
+                .borrow()
+                .iter()
+                .any(|phase| matches!(phase, Phase::Downloading { .. })),
+            "it downloads again: {phases:?}"
+        );
+        assert!(matches!(
+            notice(&voice_input, cx),
+            Some(Notice::DownloadFailed(_))
+        ));
+    }
+
+    #[test]
+    fn test_only_what_can_be_helped_has_a_second_button() {
+        assert_eq!(
+            NoticeAction::of(&Notice::DownloadBlocked(String::new())),
+            None
+        );
+        assert_eq!(NoticeAction::of(&Notice::Failed(String::new())), None);
+        assert_eq!(NoticeAction::of(&Notice::NothingHeard), None);
     }
 
     #[test]

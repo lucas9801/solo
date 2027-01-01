@@ -730,14 +730,27 @@ typed in an editor at the bottom of the terminal.
   typing `#`.
 
 ### Voice input
-Press `ctrl-alt-m` (or click the microphone at the right of the input box) and
-say what you want; Solo recognizes it on this computer and fills the text in
-where you were typing. It never presses Enter for you.
+Press `ctrl-alt-m` (or click the "Voice" button at the bottom right of the
+terminal) and say what you want; Solo recognizes it on this computer and fills
+the text in where you were typing. It never presses Enter for you.
 
+- **Where the button is.** At the right of the terminal's lowest row: in the
+  input box when there is one, or on the usage bar when an agent takes the
+  whole terminal (Claude Code with `"tui": "fullscreen"`, for example), from
+  the moment the agent starts. It names the shortcut; a narrow terminal leaves
+  that out, and pointing at the button shows it. Programs like vim that take
+  the whole terminal and code editors have no button: use the shortcut. With
+  `terminal.agent_usage_display` set to `"tooltip"`, the same goes for agents
+  that take the whole terminal.
 - **Tap or hold.** Tap once to start and once to stop, or hold the keys for
   more than half a second and let go to stop. **Esc** cancels and fills in
-  nothing. While listening, the input shows a red dot, the volume, the time
-  and "Esc to cancel".
+  nothing.
+- **While it records**, the button's row turns red and shows a dot,
+  "Listening", the volume, the time and where the text will go, with "Esc to
+  cancel" and "Stop" to click at the right ("Release to stop" while you hold
+  the keys); then "Recognizing…". Where there is no such row (a code editor,
+  vim), and when you switch to another tab meanwhile, the recording floats at
+  the bottom center. Closing the terminal or file it is for cancels it.
 - **Where the text goes.** The bottom input box: at the cursor. A program
   running in the terminal (an agent): pasted into it, like a paste, so it
   lands in its input and isn't sent. An editor: at the cursor. If you move
@@ -762,10 +775,15 @@ where you were typing. It never presses Enter for you.
   (MIT). Solo downloads them from their publisher when you ask and doesn't
   redistribute them.
 - **Microphone.** The system default, or the one chosen in Settings >
-  Voice Input (`voice_input.microphone`). Without a microphone, or when Windows hasn't let
-  desktop apps use it, Solo says so and opens Windows' microphone settings on
-  request. The sound is only held in memory while you speak; it isn't saved or
-  uploaded, and what was recognized isn't logged.
+  Voice Input (`voice_input.microphone`). The first time, Solo looks for a
+  microphone before it asks to download the model: without one, or when Windows
+  hasn't let desktop apps use it, Solo says so and opens Windows' sound or
+  microphone settings on request; it also says so when the microphone can't be
+  opened because another program has it. These messages, and the one about a
+  failed download, stay until you click a button. "Retry" downloads again and
+  then records, and the text still goes where you started. The sound is only
+  held in memory while you speak; it isn't saved or uploaded, and what was
+  recognized isn't logged.
 - Turn it off with `"voice_input": {"enabled": false}`; choose the model with
   `voice_input.model` (`sense_voice_small`, `whisper_large_v3_turbo`,
   `whisper_tiny`). To change the shortcut, click it in Settings > Voice Input and press

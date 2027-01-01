@@ -110,7 +110,7 @@ Before a language server, Node.js and the like is first downloaded, Solo asks on
 
 ### Voice input
 
-Press `Ctrl+Alt+M` and say it: the text is recognized on your computer and filled in where you were typing, in the input box, in the agent running in the terminal, or in an editor, and never sent for you. The model (SenseVoice Small, 253 MB) is downloaded the first time, after asking. The sound isn't saved or uploaded.
+Press `Ctrl+Alt+M`, or click "Voice" at the bottom right of the terminal, and say it: the text is recognized on your computer and filled in where you were typing, in the input box, in the agent running in the terminal, or in an editor, and never sent for you. The model (SenseVoice Small, 253 MB) is downloaded the first time, after finding a microphone and asking. The sound isn't saved or uploaded.
 
 ### Updates inside Solo
 
@@ -210,7 +210,7 @@ A newer version shows an update button at the right of the title bar, with no no
 - The settings page covers the terminal, notifications, language servers and more; settings and data live in Solo's own folders, apart from Zed's.
 - No account, no telemetry; by default Solo only checks for updates.
 - **Asking before downloading**: before a language server, Node.js, Prettier, a debug adapter and the like is first downloaded, Solo asks once, naming where it comes from; you can allow and remember it, skip it for now or point to a local copy (`downloads.mode`).
-- **Voice input**: `Ctrl+Alt+M` or the microphone on the input box; recognized on this computer (`voice_input`), filled in at the cursor or pasted into the program, never sent for you.
+- **Voice input**: `Ctrl+Alt+M` or the "Voice" button at the bottom right of the terminal, which turns into the recording; recognized on this computer (`voice_input`), filled in at the cursor or pasted into the program, never sent for you.
 - **Offline mode**: the button at the right of the status bar, or `network.offline`; Solo then only connects to this computer and the local network and installs nothing, while what's already installed keeps working.
 
 **In development**

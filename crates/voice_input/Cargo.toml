@@ -17,7 +17,7 @@ doctest = false
 # binary turns it on; crates that only show the UI don't build the C++ code.
 engine = ["dep:transcribe-cpp"]
 # Fakes for the tests of the views that use voice input.
-test-support = []
+test-support = ["http_client/test-support"]
 
 [dependencies]
 anyhow.workspace = true
@@ -38,10 +38,16 @@ rodio.workspace = true
 settings.workspace = true
 sha2.workspace = true
 thiserror.workspace = true
+ui.workspace = true
 util.workspace = true
 transcribe-cpp = { version = "=0.4.2", default-features = false, optional = true }
+
+[target.'cfg(target_os = "windows")'.dependencies]
+windows-registry.workspace = true
 
 [dev-dependencies]
 gpui = { workspace = true, features = ["test-support"] }
 http_client = { workspace = true, features = ["test-support"] }
 settings = { workspace = true, features = ["test-support"] }
+theme.workspace = true
+theme_settings.workspace = true

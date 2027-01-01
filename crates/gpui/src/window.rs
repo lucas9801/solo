@@ -5425,6 +5425,14 @@ impl Window {
         self.next_frame.dispatch_tree.set_view_id(view_id);
     }
 
+    /// The given view and the views around it in the most recently rendered frame, innermost
+    /// first. Empty when the view isn't part of that frame.
+    pub fn rendered_view_path(&self, view_id: EntityId) -> impl Iterator<Item = EntityId> {
+        self.rendered_frame
+            .dispatch_tree
+            .view_path_reversed(view_id)
+    }
+
     /// Get the entity ID for the currently rendering view
     pub fn current_view(&self) -> EntityId {
         self.invalidator.debug_assert_paint_or_prepaint();

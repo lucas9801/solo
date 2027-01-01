@@ -51,6 +51,14 @@ impl Hotkey {
         matches!(self.state, State::Held(_))
     }
 
+    /// How long the shortcut has been down, while it is.
+    pub fn held_for(&self, now: Instant) -> Option<Duration> {
+        match self.state {
+            State::Held(since) => Some(now.saturating_duration_since(since)),
+            State::Idle | State::Toggled => None,
+        }
+    }
+
     pub fn reset(&mut self) {
         self.state = State::Idle;
     }

@@ -5455,34 +5455,8 @@ fn voice_shortcut_text(cx: &App) -> SharedString {
     {
         return util::i18n::tr("Press the new keys…", "请按新的快捷键…").into();
     }
-    let os = cx.platform_info().os;
-    let keymap = cx.key_bindings();
-    let keymap = keymap.borrow();
-    let binding = keymap
-        .bindings_for_action(&voice_input::ToggleVoiceInput)
-        .last();
-    match binding {
-        Some(binding) => binding
-            .keystrokes()
-            .iter()
-            .map(|keystroke| {
-                keystroke
-                    .inner()
-                    .unparse(os)
-                    .split('-')
-                    .map(|part| {
-                        let mut characters = part.chars();
-                        characters
-                            .next()
-                            .map(|first| first.to_uppercase().chain(characters).collect::<String>())
-                            .unwrap_or_default()
-                    })
-                    .collect::<Vec<_>>()
-                    .join("+")
-            })
-            .collect::<Vec<_>>()
-            .join(" ")
-            .into(),
+    match voice_input::shortcut_text(cx) {
+        Some(text) => text.into(),
         None => util::i18n::tr("Not set", "未设置").into(),
     }
 }

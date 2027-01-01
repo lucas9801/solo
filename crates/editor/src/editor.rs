@@ -550,6 +550,8 @@ pub struct EditorStyle {
     pub border: Hsla,
     pub local_player: PlayerColor,
     pub text: TextStyle,
+    /// SOLO: instead of the theme's color, for a placeholder on another background.
+    pub placeholder_text: Option<Hsla>,
     pub scrollbar_width: Pixels,
     pub syntax: Arc<SyntaxTheme>,
     pub status: StatusColors,
@@ -568,6 +570,7 @@ impl Default for EditorStyle {
             border: Hsla::default(),
             local_player: PlayerColor::default(),
             text: TextStyle::default(),
+            placeholder_text: None,
             scrollbar_width: Pixels::default(),
             syntax: NONE_SYNTAX.clone(),
             // HACK: Status colors don't have a real default.
@@ -11659,6 +11662,7 @@ impl Editor {
             border: cx.theme().colors().border,
             local_player: cx.theme().players().local(),
             text: text_style,
+            placeholder_text: None,
             scrollbar_width: EditorElement::SCROLLBAR_WIDTH,
             syntax: cx.theme().syntax().clone(),
             status: cx.theme().status().clone(),

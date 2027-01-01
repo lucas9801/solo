@@ -34,6 +34,7 @@ use crate::{
         context_color, context_hsla, format_first_token, format_speed, format_tokens_short,
         format_work_time, render_context_bar, short_model,
     },
+    voice_row::VoiceRow,
 };
 
 actions!(
@@ -45,6 +46,8 @@ actions!(
     ]
 );
 
+/// SOLO: how high the usage bar is.
+pub(crate) const USAGE_BAR_HEIGHT: Rems = rems(22. / 16.);
 /// How long to wait before looking for a session again after not finding one.
 const RETRY_AFTER: Duration = Duration::from_secs(5);
 /// How often Copilot CLI's telemetry file is read.
@@ -176,14 +179,29 @@ impl TerminalView {
     /// SOLO: the thin bar at the bottom of an agent's terminal with its
     /// context and token usage, how fast its model answers and how long it
     /// worked (see [`usage_bar`]).
-    pub(crate) fn render_agent_usage_bar(&self, cx: &App) -> Option<AnyElement> {
+    ///
+    /// When it's the one with the voice button (`voice`) it shows without any
+    /// usage too, and turns into the recording.
+    pub(crate) fn render_agent_usage_bar(
+        &self,
+        voice: Option<&VoiceRow>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> Option<AnyElement> {
         if !self.shows_agent_usage(cx) {
             return None;
         }
+        if let Some(recording) = voice.and_then(|voice| voice.recording_bar(window, cx)) {
+            return Some(recording);
+        }
         let session = self.agent_session().map(|session| session.read(cx));
         let usage = session.map(|session| &session.state().usage);
-        let contents = UsageBar::new(usage, &self.agent_metrics(cx))?;
-        Some(usage_bar(&contents, cx).into_any_element())
+        let contents = UsageBar::new(usage, &self.agent_metrics(cx));
+        let button = voice.and_then(|voice| self.render_voice_button(voice, cx));
+        if contents.is_none() && button.is_none() {
+            return None;
+        }
+        Some(usage_bar(contents.as_ref(), button, cx).into_any_element())
     }
 
     /// SOLO: the agent's effort, how fast its model answers and how long it
@@ -927,8 +945,10 @@ impl UsageBar {
 /// Parts that don't fit wrap to a second line, which is cut off. They come
 /// after an empty first part, so even the context can wrap away; then the
 /// short context drawn below them shows.
-fn usage_bar(contents: &UsageBar, cx: &App) -> Stateful<Div> {
-    let line_height = rems_from_px(22_f32);
+///
+/// The voice `button` is at the right and always fits: the parts go first.
+fn usage_bar(contents: Option<&UsageBar>, button: Option<AnyElement>, cx: &App) -> Stateful<Div> {
+    let line_height = USAGE_BAR_HEIGHT;
     let background = cx.theme().colors().terminal_background;
     let muted = |text: &str| {
         Label::new(text.to_string())
@@ -995,8 +1015,7 @@ fn usage_bar(contents: &UsageBar, cx: &App) -> Stateful<Div> {
         };
 
     let minimal = contents
-        .context
-        .as_ref()
+        .and_then(|contents| contents.context.as_ref())
         .and_then(|(_, fraction)| *fraction)
         .map(|fraction| part("minimal").child(meter(fraction)));
     let mut parts = div()
@@ -1008,7 +1027,7 @@ fn usage_bar(contents: &UsageBar, cx: &App) -> Stateful<Div> {
         .h(line_height)
         .overflow_hidden()
         .child(div().flex_none().w_0().h(line_height));
-    if let Some((text, fraction)) = contents.context.clone() {
+    if let Some((text, fraction)) = contents.and_then(|contents| contents.context.clone()) {
         parts = parts.child(
             part("context")
                 .child(muted(util::i18n::tr("Context", "上下文")))
@@ -1016,7 +1035,7 @@ fn usage_bar(contents: &UsageBar, cx: &App) -> Stateful<Div> {
                 .child(number(text).color(Color::Muted)),
         );
     }
-    if let Some(model) = contents.model.clone() {
+    if let Some(model) = contents.and_then(|contents| contents.model.clone()) {
         parts = parts.child(
             part("model").ml_3().child(
                 div()
@@ -1028,7 +1047,7 @@ fn usage_bar(contents: &UsageBar, cx: &App) -> Stateful<Div> {
             ),
         );
     }
-    if let Some((first_token, speed)) = contents.response.clone() {
+    if let Some((first_token, speed)) = contents.and_then(|contents| contents.response.clone()) {
         let both = first_token.is_some() && speed.is_some();
         parts = parts.child(
             separated("response")
@@ -1040,7 +1059,9 @@ fn usage_bar(contents: &UsageBar, cx: &App) -> Stateful<Div> {
                 .when_some(speed, |this, speed| this.child(number(speed))),
         );
     }
-    if contents.turn.is_some() || contents.turn_time.is_some() {
+    if let Some(contents) = contents
+        && (contents.turn.is_some() || contents.turn_time.is_some())
+    {
         parts = parts.child(tokens(
             "turn",
             util::i18n::tr("Turn", "本轮"),
@@ -1048,7 +1069,7 @@ fn usage_bar(contents: &UsageBar, cx: &App) -> Stateful<Div> {
             contents.turn.clone(),
         ));
     }
-    if let Some(session) = contents.session.clone() {
+    if let Some(session) = contents.and_then(|contents| contents.session.clone()) {
         parts = parts.child(tokens(
             "session",
             util::i18n::tr("Session", "本会话"),
@@ -1058,21 +1079,29 @@ fn usage_bar(contents: &UsageBar, cx: &App) -> Stateful<Div> {
     }
     div()
         .id("agent-usage-bar")
+        .debug_selector(|| "agent-usage-bar".into())
         .w_full()
         .px_3()
         .border_t_1()
         .border_color(cx.theme().colors().border_variant)
         .bg(background)
         .child(
-            div()
-                .relative()
+            h_flex()
                 .w_full()
-                .h(line_height)
-                .overflow_hidden()
-                .when_some(minimal, |this, minimal| {
-                    this.child(div().absolute().top_0().left_0().child(minimal))
-                })
-                .child(parts),
+                .gap_3()
+                .child(
+                    div()
+                        .relative()
+                        .flex_1()
+                        .min_w_0()
+                        .h(line_height)
+                        .overflow_hidden()
+                        .when_some(minimal, |this, minimal| {
+                            this.child(div().absolute().top_0().left_0().child(minimal))
+                        })
+                        .child(parts),
+                )
+                .children(button),
         )
 }
 
@@ -2098,7 +2127,9 @@ mod tests {
         impl Render for Bar {
             fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
                 let contents = UsageBar::new(Some(&usage()), &metrics()).unwrap();
-                div().w(self.width).child(usage_bar(&contents, cx))
+                div()
+                    .w(self.width)
+                    .child(usage_bar(Some(&contents), None, cx))
             }
         }
         crate::tests::init_test(cx).await;

@@ -25,16 +25,18 @@ use std::time::{Duration, Instant};
 use anyhow::Result;
 use util::ResultExt as _;
 use editor::{
-    CompletionProvider, ContextMenuOptions, ContextMenuPlacement, Editor, EditorElement,
-    EditorEvent, EditorStyle, HighlightKey, Inlay, MultiBufferOffset,
+    CompletionProvider, ContextMenuOptions, ContextMenuPlacement, DisplayPoint, Editor,
+    EditorElement, EditorEvent, EditorStyle, HighlightKey, Inlay, MultiBufferOffset,
     actions::{Cancel, MoveRight, MoveToEnd, ShowCompletions},
+    display_map::DisplayRow,
 };
 use futures::future::Either;
 use fuzzy::StringMatch;
 use gpui::{
-    App, ClipboardItem, Context, Entity, EventEmitter, FocusHandle, Focusable, IntoElement,
-    ParentElement, Render, Styled, Subscription, Task, TextStyle, WeakEntity, Window, actions, div,
-    relative,
+    App, AvailableSpace, ClickEvent, ClipboardItem, Context, Entity, EventEmitter, FocusHandle,
+    Focusable, HighlightStyle, Hsla, IntoElement, MouseButton, MouseDownEvent, MouseMoveEvent,
+    MouseUpEvent, ParentElement, Pixels, Render, Styled, Subscription, Task, TextStyle, WeakEntity,
+    Window, actions, div, px, relative, size,
 };
 use language::{Buffer, CodeLabel, LanguageRegistry, ToOffset as _};
 use project::{
@@ -44,13 +46,14 @@ use project::{
 use settings::Settings;
 use terminal::{Modes, Terminal, terminal_settings::TerminalSettings};
 
-use crate::{TerminalMode, TerminalView};
+use crate::{TerminalMode, TerminalView, voice_row::VoiceRow};
 use solo_actions::editor::{MoveDown, MoveUp};
 use theme::ActiveTheme;
 use theme_settings::ThemeSettings;
 use ui::{
     Icon, IconButton, IconName, IconSize, Label, LabelSize, Tooltip, h_flex, prelude::*, v_flex,
 };
+use voice_input::Shown;
 
 use completion::{
     CompletionDepth, CompletionKind, CompletionSet, ShellFlavor, complete,
@@ -208,6 +211,13 @@ pub struct TerminalInput {
     /// Why generating the last command failed.
     generate_error: Option<String>,
     languages: Option<Arc<LanguageRegistry>>,
+    voice: VoiceRow,
+    /// SOLO: how far the command is moved to the left, for its cursor to show
+    /// beside what lies over the end of the first line.
+    first_line_shift: Pixels,
+    /// SOLO: whether the left mouse button went down in the command and is
+    /// still held.
+    mouse_pressed: bool,
     _load_history: Task<()>,
     _load_language: Task<()>,
     _complete: Task<()>,
@@ -295,6 +305,9 @@ impl TerminalInput {
             dismissed_failure: None,
             generate_error: None,
             languages,
+            voice: VoiceRow::default(),
+            first_line_shift: px(0.),
+            mouse_pressed: false,
             _load_history: Task::ready(()),
             _load_language: Task::ready(()),
             _complete: Task::ready(()),
@@ -421,7 +434,7 @@ impl TerminalInput {
         }
         let text = self.text(cx);
         let tokens = syntax::powershell_tokens(&text);
-        let syntax_theme = cx.theme().syntax().clone();
+        let syntax_theme = self.syntax(cx);
         self.editor.update(cx, |editor, cx| {
             let snapshot = editor.buffer().read(cx).snapshot(cx);
             for (ix, kind) in syntax::TokenKind::ALL.into_iter().enumerate() {
@@ -1096,15 +1109,46 @@ impl TerminalInput {
         });
     }
 
+    /// SOLO: the theme's syntax colors, while it records such that they can be
+    /// read on the recording's color.
+    fn syntax(&self, cx: &App) -> Arc<theme::SyntaxTheme> {
+        let syntax = cx.theme().syntax();
+        if !self.voice.is_listening() {
+            return syntax.clone();
+        }
+        let (background, _) = self.voice.colors(cx);
+        let styles = (0..)
+            .map_while(|ix: usize| Some((ix, syntax.get(ix)?.color)))
+            .filter_map(|(ix, color)| {
+                let style = HighlightStyle {
+                    color: Some(voice_input::readable_on(color?, background)),
+                    ..Default::default()
+                };
+                Some((syntax.get_capture_name(ix)?.to_string(), style))
+            })
+            .collect();
+        theme::SyntaxTheme::merge(syntax.clone(), styles)
+    }
+
     fn editor_style(&self, cx: &App) -> EditorStyle {
         let settings = ThemeSettings::get_global(cx);
         let theme = cx.theme();
+        let (background, _) = self.voice.colors(cx);
+        // SOLO: readable on the recording's color too.
+        let on_row = |color: Hsla| {
+            if self.voice.is_listening() {
+                voice_input::readable_on(color, background)
+            } else {
+                color
+            }
+        };
+        let placeholder = on_row(theme.colors().text_placeholder);
         EditorStyle {
-            background: theme.colors().terminal_background,
+            background,
             local_player: theme.players().local(),
-            syntax: theme.syntax().clone(),
+            syntax: self.syntax(cx),
             text: TextStyle {
-                color: theme.colors().text,
+                color: on_row(theme.colors().text),
                 font_family: settings.buffer_font.family.clone(),
                 font_features: settings.buffer_font.features.clone(),
                 font_fallbacks: settings.buffer_font.fallbacks.clone(),
@@ -1113,11 +1157,12 @@ impl TerminalInput {
                 line_height: relative(settings.buffer_line_height.value()),
                 ..Default::default()
             },
+            placeholder_text: Some(placeholder),
             // SOLO: the suggested rest of the command is dimmed, unlike
             // what was typed.
             edit_prediction_styles: {
                 let mut styles = editor::make_suggestion_styles(cx);
-                styles.insertion.color = Some(theme.colors().text_placeholder);
+                styles.insertion.color = Some(placeholder);
                 styles
             },
             inlay_hints_style: editor::make_inlay_hints_style(cx),
@@ -1126,8 +1171,15 @@ impl TerminalInput {
     }
 }
 
+/// SOLO: a recording beside what is typed, or a download.
+struct OverFirstLine {
+    element: AnyElement,
+    /// How much of the command's line is below it.
+    covered: Pixels,
+}
+
 impl TerminalInput {
-    /// SOLO: voice input from the microphone button. The text goes into the
+    /// SOLO: voice input from the voice button. The text goes into the
     /// input box, or, while a program runs, into the program.
     fn voice_shortcut(
         &mut self,
@@ -1148,13 +1200,14 @@ impl TerminalInput {
         cx: &mut Context<Self>,
     ) {
         let destination = if running {
-            crate::terminal_voice_destination(self.terminal.clone())
+            crate::terminal_voice_destination(self.terminal.clone(), self.voice.view.clone())
         } else {
             let origin = self.editor.entity_id();
             let editor = self.editor.downgrade();
             let window_handle = window.window_handle();
             voice_input::Destination {
                 origin,
+                view: self.voice.view.clone(),
                 deliver: Box::new(move |text, cx| {
                     window_handle
                         .update(cx, |_, window, cx| {
@@ -1168,97 +1221,133 @@ impl TerminalInput {
         voice_input::toggle(from_shortcut.then_some(&*window), || Some(destination), cx);
     }
 
-    /// SOLO: what voice input shows at the right of the input row: the
-    /// microphone, or what it is doing when it was started from this input.
-    fn render_voice_input(&self, running: bool, cx: &mut Context<Self>) -> Option<AnyElement> {
-        if !voice_input::is_enabled(cx) {
-            return None;
+    /// SOLO: what the row shows of voice input, from the terminal's view,
+    /// each time before it's drawn.
+    pub(crate) fn set_voice(&mut self, voice: VoiceRow, cx: &mut Context<Self>) {
+        let was_listening = self.voice.is_listening();
+        self.voice = voice;
+        if self.voice.is_listening() != was_listening {
+            self.highlight_syntax(cx);
         }
-        let voice = voice_input::global(cx)?;
-        let (phase, origin, level) = {
-            let voice = voice.read(cx);
-            (voice.phase().clone(), voice.origin(), voice.level())
-        };
-        let mine = origin.is_some_and(|origin| {
-            origin == self.editor.entity_id() || origin == self.terminal.entity_id()
+    }
+
+    fn render_voice_button(
+        &self,
+        shown: Shown,
+        running: bool,
+        cx: &mut Context<Self>,
+    ) -> AnyElement {
+        let on_click = cx.listener(move |this, _: &ClickEvent, window, cx| {
+            this.toggle_voice_input(running, false, window, cx)
         });
-        let error = cx.theme().status().error;
-        let microphone = |cx: &mut Context<Self>| {
-            IconButton::new("voice-input", IconName::Mic)
-                .icon_size(IconSize::XSmall)
-                .icon_color(Color::Muted)
-                .tooltip(Tooltip::for_action_title(
-                    util::i18n::tr("Voice input", "语音输入"),
-                    &voice_input::ToggleVoiceInput,
-                ))
-                .on_click(cx.listener(move |this, _, window, cx| {
-                    this.toggle_voice_input(running, false, window, cx)
-                }))
-                .into_any_element()
+        voice_input::voice_button(shown, self.voice.narrow, on_click, cx)
+    }
+
+    /// What is wider than the button lies over the end of the first line and
+    /// not next to it. There, a long command would wrap, which makes the row
+    /// higher and the terminal lower: the shell would see its window resized.
+    fn render_over_first_line(
+        &self,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> Option<OverFirstLine> {
+        let shown = self.voice.shown.filter(|shown| *shown != Shown::Button)?;
+        // An element is laid out only once: the first one is to measure it.
+        let [mut measured, element] = std::array::from_fn(|_| {
+            self.voice
+                .recording(false, rems(10.5), window, cx)
+                .unwrap_or_else(|| self.render_voice_button(shown, false, cx))
+        });
+        let unbounded = size(AvailableSpace::MaxContent, AvailableSpace::MaxContent);
+        let width = measured.layout_as_root(unbounded, window, cx).width;
+        let button_width = self
+            .render_voice_button(Shown::Button, false, cx)
+            .layout_as_root(unbounded, window, cx)
+            .width;
+        Some(OverFirstLine {
+            element,
+            covered: (width - button_width).max(px(0.)),
+        })
+    }
+
+    /// How far the command has to be moved to the left with `covered` of its
+    /// first line below something. It is like a scroll position: as long as
+    /// the cursor shows, the command stays where it is.
+    fn shift_for_cursor(
+        &self,
+        covered: Pixels,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> Pixels {
+        let text_style = self.editor_style(cx).text;
+        let font_size = text_style.font_size.to_pixels(window.rem_size());
+        let font_id = window.text_system().resolve_font(&text_style.font());
+        let character = window
+            .text_system()
+            .em_advance(font_id, font_size)
+            .unwrap_or(font_size);
+        // The least shift that shows what is at `x`. The cursor is as wide as
+        // a character, and the editor's margin less. Moving by whole
+        // characters cuts none of them off.
+        let shift_to_show = |x: Pixels, visible: Pixels| {
+            let hidden = (x + character * 2. - visible).max(px(0.));
+            (character * (hidden / character).ceil()).min(x)
         };
-        let element = match phase {
-            voice_input::Phase::Listening { since } if mine => {
-                let seconds = since.elapsed().as_secs();
-                let bars = (0..5).map(|ix| {
-                    // The volume, spread over the bars so they move apart.
-                    let weight = [0.45, 0.8, 1.0, 0.8, 0.45][ix];
-                    let height = 3.0 + (level * 6.0).min(1.0) * 11.0 * weight;
-                    div()
-                        .w(px(2.))
-                        .h(px(height))
-                        .rounded_full()
-                        .bg(error)
-                });
-                h_flex()
-                    .id("voice-listening")
-                    .gap_1p5()
-                    .items_center()
-                    .cursor_pointer()
-                    .tooltip(Tooltip::text(util::i18n::tr(
-                        "Stop and fill in what you said",
-                        "结束并填入你说的话",
-                    )))
-                    .on_click(cx.listener(move |this, _, window, cx| {
-                        this.toggle_voice_input(running, false, window, cx)
-                    }))
-                    .child(div().size(px(7.)).rounded_full().bg(error))
-                    .child(
-                        h_flex()
-                            .gap(px(2.))
-                            .h(px(14.))
-                            .items_center()
-                            .children(bars),
-                    )
-                    .child(
-                        Label::new(format!("{}:{:02}", seconds / 60, seconds % 60))
-                            .size(LabelSize::XSmall)
-                            .color(Color::Muted),
-                    )
-                    .child(
-                        Label::new(util::i18n::tr("Esc to cancel", "Esc 取消"))
-                            .size(LabelSize::XSmall)
-                            .color(Color::Muted),
-                    )
-                    .into_any_element()
-            }
-            voice_input::Phase::Recognizing if mine => Label::new(util::i18n::tr(
-                "Recognizing…",
-                "正在识别…",
-            ))
-            .size(LabelSize::XSmall)
-            .color(Color::Muted)
-            .into_any_element(),
-            voice_input::Phase::Downloading { received, total } if mine => Label::new(format!(
-                "{} / {} MB",
-                voice_input::megabytes(received),
-                voice_input::megabytes(total)
-            ))
-            .size(LabelSize::XSmall)
-            .color(Color::Muted)
-            .into_any_element(),
-            _ => microphone(cx),
-        };
-        Some(element)
+        let shift = self.editor.update(cx, |editor, cx| {
+            let width = editor.last_bounds()?.size.width;
+            let snapshot = editor.display_snapshot(cx);
+            let text_layout_details = editor.text_layout_details(window, cx);
+            let scroll_top = editor.scroll_position(cx).y;
+
+            // No further than it takes to show the end of the line.
+            let first_row = DisplayRow(scroll_top as u32);
+            let line_end = DisplayPoint::new(first_row, snapshot.line_len(first_row));
+            let line_end = snapshot.x_for_display_point(line_end, &text_layout_details);
+            let shift = self
+                .first_line_shift
+                .min(shift_to_show(line_end, width - covered));
+
+            let cursor = editor.selections.newest_display(&snapshot).head();
+            let cursor_x = snapshot.x_for_display_point(cursor, &text_layout_details);
+            let in_first_line = f64::from(cursor.row().0) - scroll_top < 1.;
+            let visible = if in_first_line {
+                width - covered
+            } else {
+                width
+            };
+            let cursor_shows =
+                cursor_x + px(1.) >= shift && cursor_x + character <= shift + visible;
+            Some(if cursor_shows {
+                shift
+            } else {
+                shift_to_show(cursor_x, visible)
+            })
+        });
+        shift.unwrap_or_default()
+    }
+
+    fn mouse_down(&mut self, event: &MouseDownEvent, _: &mut Window, _: &mut Context<Self>) {
+        self.mouse_pressed |= event.button == MouseButton::Left;
+    }
+
+    fn mouse_up(&mut self, event: &MouseUpEvent, _: &mut Window, cx: &mut Context<Self>) {
+        if event.button == MouseButton::Left {
+            self.mouse_released(cx);
+        }
+    }
+
+    /// The release itself is missed when a program takes the input's place
+    /// meanwhile.
+    fn mouse_moved(&mut self, event: &MouseMoveEvent, _: &mut Window, cx: &mut Context<Self>) {
+        if event.pressed_button.is_none() {
+            self.mouse_released(cx);
+        }
+    }
+
+    fn mouse_released(&mut self, cx: &mut Context<Self>) {
+        if std::mem::take(&mut self.mouse_pressed) {
+            cx.notify();
+        }
     }
 }
 
@@ -1269,7 +1358,7 @@ impl Focusable for TerminalInput {
 }
 
 impl Render for TerminalInput {
-    fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+    fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         self.ensure_history(cx);
         let terminal = self.terminal.read(cx);
         let integration = terminal.shell_integration();
@@ -1304,8 +1393,48 @@ impl Render for TerminalInput {
             cx,
         );
 
-        let voice_element = self.render_voice_input(running, cx);
+        // SOLO: a recording takes the whole line from a running program, but
+        // leaves room for what's typed in the input.
+        let voice = self.voice.clone();
+        let (recording_over_program, over_first_line) = if running {
+            (voice.recording(true, rems(1.), window, cx), None)
+        } else {
+            (None, self.render_over_first_line(window, cx))
+        };
+        let button = voice
+            .shown
+            .filter(|_| recording_over_program.is_none())
+            .map(|shown| {
+                // Below what lies over the first line, it only keeps its room.
+                let shown = if over_first_line.is_some() {
+                    Shown::Button
+                } else {
+                    shown
+                };
+                self.render_voice_button(shown, running, cx)
+            });
+        let button_hidden = over_first_line.is_some();
+        // The text doesn't move under a pressed mouse: that would select it,
+        // and what is said then replaces it.
+        if !self.mouse_pressed {
+            self.first_line_shift = match &over_first_line {
+                Some(over) => self.shift_for_cursor(over.covered, window, cx),
+                None => px(0.),
+            };
+        }
+        let shift = self.first_line_shift;
+        let (background, border) = voice.colors(cx);
         let colors = cx.theme().colors();
+        let [quiet, accent, error] = if voice.is_listening() {
+            let readable = |color| Color::Custom(voice_input::readable_on(color, background));
+            [
+                readable(colors.text),
+                readable(Color::Accent.color(cx)),
+                readable(Color::Error.color(cx)),
+            ]
+        } else {
+            [Color::Muted, Color::Accent, Color::Error]
+        };
         let settings = ThemeSettings::get_global(cx);
         let line_height = settings.buffer_font_size(cx) * settings.buffer_line_height.value();
 
@@ -1337,14 +1466,15 @@ impl Render for TerminalInput {
             .on_action(cx.listener(Self::search_history))
             .on_action(cx.listener(Self::search_workflows))
             .on_action(cx.listener(Self::select_workflow_argument))
+            .debug_selector(|| "terminal-input".into())
             .w_full()
             .px_2()
             .pt_1()
             .pb_1p5()
             .gap_0p5()
             .border_t_1()
-            .border_color(colors.border_variant)
-            .bg(colors.terminal_background)
+            .border_color(border)
+            .bg(background)
             .child(
                 h_flex()
                     .gap_3()
@@ -1355,12 +1485,12 @@ impl Render for TerminalInput {
                                 .child(
                                     Icon::new(IconName::Folder)
                                         .size(IconSize::XSmall)
-                                        .color(Color::Muted),
+                                        .color(quiet),
                                 )
                                 .child(
                                     Label::new(display_path(&cwd))
                                         .size(LabelSize::XSmall)
-                                        .color(Color::Muted),
+                                        .color(quiet),
                                 ),
                         )
                     })
@@ -1371,12 +1501,12 @@ impl Render for TerminalInput {
                                 .child(
                                     Icon::new(IconName::GitBranch)
                                         .size(IconSize::XSmall)
-                                        .color(Color::Muted),
+                                        .color(quiet),
                                 )
                                 .child(
                                     Label::new(branch)
                                         .size(LabelSize::XSmall)
-                                        .color(Color::Muted),
+                                        .color(quiet),
                                 ),
                         )
                     })
@@ -1389,7 +1519,7 @@ impl Render for TerminalInput {
                                 format!("exit {code}")
                             })
                             .size(LabelSize::XSmall)
-                            .color(Color::Error),
+                            .color(error),
                         )
                         // SOLO: what failed, to the agent working on the code.
                         .child(
@@ -1420,7 +1550,7 @@ impl Render for TerminalInput {
                                 .child(
                                     Icon::new(IconName::Sparkle)
                                         .size(IconSize::XSmall)
-                                        .color(Color::Accent),
+                                        .color(accent),
                                 )
                                 .child(
                                     Label::new(if util::i18n::is_chinese() {
@@ -1429,7 +1559,7 @@ impl Render for TerminalInput {
                                         format!("Generating a command… {seconds}s (Esc cancels)")
                                     })
                                     .size(LabelSize::XSmall)
-                                    .color(Color::Accent),
+                                    .color(accent),
                                 ),
                         )
                     })
@@ -1440,15 +1570,15 @@ impl Render for TerminalInput {
                                 "Tab 接受 · Enter 运行 · Esc 关闭",
                             ))
                             .size(LabelSize::XSmall)
-                            .color(Color::Muted)
+                            .color(quiet)
                             .truncate(),
                         )
                     })
-                    .when_some(self.generate_error.clone(), |this, error| {
+                    .when_some(self.generate_error.clone(), |this, message| {
                         this.child(
-                            Label::new(error)
+                            Label::new(message)
                                 .size(LabelSize::XSmall)
-                                .color(Color::Error)
+                                .color(error)
                                 .truncate(),
                         )
                     })
@@ -1463,7 +1593,7 @@ impl Render for TerminalInput {
                                 .child(
                                     IconButton::new("ask-ai", IconName::Sparkle)
                                         .icon_size(IconSize::XSmall)
-                                        .icon_color(Color::Muted)
+                                        .icon_color(quiet)
                                         .tooltip(Tooltip::text(util::i18n::tr(
                                             "Ask AI for a command (#)",
                                             "让 AI 生成命令 (#)",
@@ -1475,7 +1605,7 @@ impl Render for TerminalInput {
                                 .child(
                                     IconButton::new("workflows", IconName::BoltOutlined)
                                         .icon_size(IconSize::XSmall)
-                                        .icon_color(Color::Muted)
+                                        .icon_color(quiet)
                                         .tooltip(Tooltip::for_action_title(
                                             "Workflows",
                                             &SearchWorkflows,
@@ -1497,7 +1627,7 @@ impl Render for TerminalInput {
                         .child(
                             Label::new(util::i18n::tr("Sends:", "一起发送："))
                                 .size(LabelSize::XSmall)
-                                .color(Color::Muted),
+                                .color(quiet),
                         )
                         .children(ai_blocks.into_iter().map(|(block, auto)| {
                             let AiBlock { ix, command } = block;
@@ -1547,38 +1677,71 @@ impl Render for TerminalInput {
             })
             .child(
                 h_flex()
+                    .relative()
                     .items_start()
                     .gap_1p5()
-                    .child(div().h(line_height).flex().items_center().child(
-                        Label::new(if running { "⏵" } else { "❯" }).color(if running {
-                            Color::Muted
-                        } else {
-                            Color::Accent
-                        }),
-                    ))
-                    .child(div().flex_1().min_h(line_height).map(|this| {
-                        if running {
-                            this.flex().items_center().child(
-                                Label::new(match running_command {
-                                    Some(command) if util::i18n::is_chinese() => {
-                                        format!("正在运行 `{command}`，按键直接发给程序")
-                                    }
-                                    Some(command) => {
-                                        format!("Running `{command}`, keys go to the program")
-                                    }
-                                    None => util::i18n::tr(
-                                        "Running, keys go to the program",
-                                        "正在运行，按键直接发给程序",
-                                    )
-                                    .to_string(),
-                                })
-                                .color(Color::Muted),
-                            )
-                        } else {
-                            this.child(EditorElement::new(&self.editor, self.editor_style(cx)))
-                        }
+                    .when(recording_over_program.is_none(), |this| {
+                        this.child(div().h(line_height).flex().items_center().child(
+                            Label::new(if running { "⏵" } else { "❯" }).color(if running {
+                                quiet
+                            } else {
+                                accent
+                            }),
+                        ))
+                        .child(div().flex_1().min_w_0().min_h(line_height).map(|this| {
+                            if running {
+                                this.flex().items_center().child(
+                                    Label::new(match running_command {
+                                        Some(command) if util::i18n::is_chinese() => {
+                                            format!("正在运行 `{command}`，按键直接发给程序")
+                                        }
+                                        Some(command) => {
+                                            format!("Running `{command}`, keys go to the program")
+                                        }
+                                        None => util::i18n::tr(
+                                            "Running, keys go to the program",
+                                            "正在运行，按键直接发给程序",
+                                        )
+                                        .to_string(),
+                                    })
+                                    .color(quiet)
+                                    .truncate(),
+                                )
+                            } else {
+                                let editor =
+                                    EditorElement::new(&self.editor, self.editor_style(cx));
+                                this.when(shift > px(0.), |this| this.overflow_hidden())
+                                    .capture_any_mouse_down(cx.listener(Self::mouse_down))
+                                    .capture_any_mouse_up(cx.listener(Self::mouse_up))
+                                    .on_mouse_up_out(MouseButton::Left, cx.listener(Self::mouse_up))
+                                    .on_mouse_move(cx.listener(Self::mouse_moved))
+                                    .child(div().relative().left(-shift).child(editor))
+                            }
+                        }))
+                    })
+                    .children(
+                        recording_over_program
+                            .map(|recording| h_flex().w_full().h(line_height).child(recording)),
+                    )
+                    // Beside the first line, of however many.
+                    .children(button.map(|button| {
+                        h_flex()
+                            .flex_none()
+                            .h(line_height)
+                            .when(button_hidden, |this| this.invisible())
+                            .child(button)
                     }))
-                    .children(voice_element),
+                    .children(over_first_line.map(|over_first_line| {
+                        h_flex()
+                            .absolute()
+                            .top_0()
+                            .right_0()
+                            .h(line_height)
+                            .pl_1p5()
+                            .bg(background.alpha(1.))
+                            .occlude()
+                            .child(over_first_line.element)
+                    })),
             )
     }
 }
@@ -2224,6 +2387,8 @@ mod tests {
     use gpui::{TestAppContext, VisualTestContext};
     use terminal::TerminalBuilder;
     use util::paths::PathStyle;
+    use voice_input::test_support::{Fake, FakeLevel, install_fake};
+    use workspace::{AppState, MultiWorkspace, Pane, SplitDirection, item::Item as _};
 
     #[test]
     fn test_git_branch_reads_local_repositories_only() {
@@ -2570,9 +2735,8 @@ mod tests {
         cx.run_until_parked();
         cx.update(|_, cx| {
             if let Some(voice_input) = voice_input::global(cx) {
-                voice_input.update(cx, |voice_input, cx| {
-                    voice_input.key_up(Instant::now(), "m", cx)
-                });
+                let now = cx.background_executor().now();
+                voice_input.update(cx, |voice_input, cx| voice_input.key_up(now, "m", cx));
             }
         });
         cx.run_until_parked();
@@ -2716,6 +2880,1056 @@ mod tests {
         draw(cx);
         assert!(cx.update(|_, cx| voice_input::is_enabled(cx)));
         assert!(input_focused(&view, cx));
+        assert!(cx.debug_bounds("voice-button").is_some());
+    }
+
+    /// An agent taking the full screen, which hides the input row.
+    async fn fullscreen_claude(
+        cx: &mut TestAppContext,
+    ) -> (
+        Entity<Terminal>,
+        Entity<TerminalView>,
+        &mut VisualTestContext,
+    ) {
+        let (terminal, view, cx) = terminal_with_view(cx).await;
+        cx.update(|_, cx| {
+            voice_input::test_support::install_saying(SPOKEN, cx);
+        });
+        write(&terminal, SHELL_PROMPT, cx);
+        write(
+            &terminal,
+            b"claude\r\n\x1b]633;E;claude;test-nonce\x07\x1b]133;C\x07\x1b[?2004h> ",
+            cx,
+        );
+        write(&terminal, b"\x1b[?1049h", cx);
+        take_input_log(&terminal, cx);
+        (terminal, view, cx)
+    }
+
+    #[gpui::test]
+    async fn test_a_fullscreen_agent_has_the_voice_button(cx: &mut TestAppContext) {
+        let (_, _, cx) = fullscreen_claude(cx).await;
+        assert!(cx.debug_bounds("voice-button").is_some());
+    }
+
+    #[gpui::test]
+    async fn test_recording_for_a_fullscreen_agent_shows(cx: &mut TestAppContext) {
+        let (_, _, cx) = fullscreen_claude(cx).await;
+        press_voice_shortcut(cx);
+        draw(cx);
+        assert!(matches!(
+            voice_phase(cx),
+            voice_input::Phase::Listening { .. }
+        ));
+        assert!(cx.debug_bounds("voice-recording").is_some());
+    }
+
+    /// Which row has the element: the input's or the agent's usage bar. They
+    /// never both do.
+    fn row_of(element: &'static str, cx: &mut VisualTestContext) -> Option<&'static str> {
+        let element = cx.debug_bounds(element)?;
+        let rows = ["terminal-input", "agent-usage-bar"]
+            .into_iter()
+            .filter(|row| {
+                cx.debug_bounds(row).is_some_and(|row| {
+                    row.contains(&element.origin) && element.right() <= row.right()
+                })
+            })
+            .collect::<Vec<_>>();
+        assert_eq!(rows.len(), 1, "{element:?} is in {rows:?}");
+        // The usage bar then has no room set aside for the button.
+        if rows == ["terminal-input"]
+            && let Some(bar) = cx.debug_bounds("agent-usage-bar")
+        {
+            let parts = cx.debug_bounds("agent-usage-parts").expect("its parts");
+            let (left, right) = (parts.left() - bar.left(), bar.right() - parts.right());
+            assert!((left - right).abs() <= gpui::px(1.), "{parts:?} in {bar:?}");
+        }
+        rows.first().copied()
+    }
+
+    /// The terminal's lines and columns, as its shell or program knows them.
+    fn terminal_size(terminal: &Entity<Terminal>, cx: &mut VisualTestContext) -> (usize, usize) {
+        terminal.read_with(cx, |terminal, _| {
+            let bounds = terminal.last_content.terminal_bounds;
+            (bounds.num_lines(), bounds.num_columns())
+        })
+    }
+
+    fn start_program(terminal: &Entity<Terminal>, command: &str, cx: &mut VisualTestContext) {
+        let output = format!(
+            "{command}\r\n\x1b]633;E;{command};test-nonce\x07\x1b]133;C\x07\x1b[?2004h> "
+        );
+        write(terminal, output.as_bytes(), cx);
+    }
+
+    const ENTER_FULLSCREEN: &[u8] = b"\x1b[?1049h";
+    const LEAVE_FULLSCREEN: &[u8] = b"\x1b[?1049l";
+    const END_PROGRAM: &[u8] = b"\r\n\x1b]133;D;0\x07\x1b]133;A\x07$ \x1b]133;B\x07";
+
+    fn change_settings(
+        change: impl FnOnce(&mut settings::SettingsContent),
+        cx: &mut VisualTestContext,
+    ) {
+        use gpui::UpdateGlobal as _;
+        cx.update(|_, cx| {
+            settings::SettingsStore::update_global(cx, |store, cx| {
+                store.update_user_settings(cx, change)
+            })
+        });
+        draw(cx);
+    }
+
+    #[gpui::test]
+    async fn test_the_voice_button_is_in_the_lowest_row(cx: &mut TestAppContext) {
+        let (terminal, _view, cx) = terminal_with_view(cx).await;
+        cx.update(|_, cx| {
+            voice_input::test_support::install_saying(SPOKEN, cx);
+        });
+        write(&terminal, SHELL_PROMPT, cx);
+        assert_eq!(row_of("voice-button", cx), Some("terminal-input"));
+
+        start_program(&terminal, "claude", cx);
+        assert_eq!(row_of("voice-button", cx), Some("terminal-input"));
+
+        write(&terminal, ENTER_FULLSCREEN, cx);
+        assert!(cx.debug_bounds("terminal-input").is_none());
+        assert_eq!(row_of("voice-button", cx), Some("agent-usage-bar"));
+
+        write(&terminal, LEAVE_FULLSCREEN, cx);
+        assert_eq!(row_of("voice-button", cx), Some("terminal-input"));
+
+        write(&terminal, END_PROGRAM, cx);
+        assert!(cx.debug_bounds("agent-usage-bar").is_none());
+        assert_eq!(row_of("voice-button", cx), Some("terminal-input"));
+
+        // A program that is no agent, in the full screen: neither row.
+        start_program(&terminal, "vim", cx);
+        assert_eq!(row_of("voice-button", cx), Some("terminal-input"));
+        write(&terminal, ENTER_FULLSCREEN, cx);
+        assert!(cx.debug_bounds("terminal-input").is_none());
+        assert!(cx.debug_bounds("agent-usage-bar").is_none());
+        assert!(cx.debug_bounds("voice-button").is_none());
+    }
+
+    #[gpui::test]
+    async fn test_an_agent_without_shell_integration_has_the_voice_button(
+        cx: &mut TestAppContext,
+    ) {
+        let (_, view, cx) = terminal_with_view(cx).await;
+        cx.update(|_, cx| {
+            voice_input::test_support::install_saying(SPOKEN, cx);
+        });
+        draw(cx);
+        assert!(cx.debug_bounds("voice-button").is_none());
+
+        // It has just started: nothing is known of its usage yet.
+        view.update(cx, |view, cx| {
+            view.set_agent_status_for_test("codex", crate::agent_status::AgentStatus::Working);
+            cx.notify();
+        });
+        draw(cx);
+        assert!(cx.debug_bounds("terminal-input").is_none());
+        assert_eq!(row_of("voice-button", cx), Some("agent-usage-bar"));
+    }
+
+    #[gpui::test]
+    async fn test_no_voice_button_where_the_usage_bar_or_voice_input_is_off(
+        cx: &mut TestAppContext,
+    ) {
+        let (terminal, view, cx) = fullscreen_claude(cx).await;
+        // With something of its own to show, the bar stays without the button.
+        view.update(cx, |view, cx| {
+            view.agent_activity.reported_effort = Some("high".to_string());
+            cx.notify();
+        });
+        draw(cx);
+        assert_eq!(row_of("voice-button", cx), Some("agent-usage-bar"));
+        let bar = cx.debug_bounds("agent-usage-bar");
+        let with_button = terminal_size(&terminal, cx);
+
+        change_settings(
+            |settings| settings.voice_input.get_or_insert_default().enabled = Some(false),
+            cx,
+        );
+        assert!(cx.debug_bounds("voice-button").is_none());
+        // The button makes the bar no higher.
+        assert_eq!(cx.debug_bounds("agent-usage-bar"), bar);
+        assert_eq!(terminal_size(&terminal, cx), with_button);
+
+        change_settings(
+            |settings| {
+                settings.voice_input.get_or_insert_default().enabled = Some(true);
+                settings
+                    .terminal
+                    .get_or_insert_default()
+                    .agent_usage_display = Some(settings::AgentUsageDisplay::Tooltip);
+            },
+            cx,
+        );
+        assert!(cx.debug_bounds("agent-usage-bar").is_none());
+        assert!(cx.debug_bounds("voice-button").is_none());
+
+        // The recording floats then.
+        press_voice_shortcut(cx);
+        draw(cx);
+        assert!(cx.debug_bounds("voice-recording").is_none());
+        assert!(cx.debug_bounds("voice-floating-bar").is_some());
+    }
+
+    #[gpui::test]
+    async fn test_the_button_of_a_fullscreen_agent_records_for_it(cx: &mut TestAppContext) {
+        let (terminal, view, cx) = fullscreen_claude(cx).await;
+        let click = |element: &'static str, cx: &mut VisualTestContext| {
+            let bounds = cx.debug_bounds(element).expect(element);
+            cx.simulate_click(bounds.center(), gpui::Modifiers::none());
+            draw(cx);
+        };
+        let focused = |cx: &mut VisualTestContext| {
+            cx.update(|window, cx| view.read(cx).focus_handle.is_focused(window))
+        };
+        assert!(focused(cx));
+        let bar = cx.debug_bounds("agent-usage-bar");
+
+        click("voice-button", cx);
+        assert!(matches!(
+            voice_phase(cx),
+            voice_input::Phase::Listening { .. }
+        ));
+        assert!(focused(cx));
+        assert!(cx.debug_bounds("voice-button").is_none());
+        assert!(cx.debug_bounds("voice-floating-bar").is_none());
+        assert!(cx.debug_bounds("voice-recording-target").is_some());
+        assert_eq!(row_of("voice-recording", cx), Some("agent-usage-bar"));
+        // The bar stays where and as high as it was.
+        assert_eq!(cx.debug_bounds("agent-usage-bar"), bar);
+
+        click("voice-stop", cx);
+        assert_eq!(voice_phase(cx), voice_input::Phase::Idle);
+        assert!(focused(cx));
+        // Pasted, and no Enter after it.
+        assert_eq!(
+            take_input_log(&terminal, cx).concat(),
+            format!("\x1b[200~{SPOKEN}\x1b[201~")
+        );
+        assert_eq!(row_of("voice-button", cx), Some("agent-usage-bar"));
+
+        // Cancelled, nothing goes in, not even the Esc.
+        press_voice_shortcut(cx);
+        draw(cx);
+        assert_eq!(row_of("voice-recording", cx), Some("agent-usage-bar"));
+        cx.simulate_keystrokes("escape");
+        draw(cx);
+        assert_eq!(voice_phase(cx), voice_input::Phase::Idle);
+        assert!(take_input_log(&terminal, cx).is_empty());
+        assert_eq!(row_of("voice-button", cx), Some("agent-usage-bar"));
+    }
+
+    #[gpui::test]
+    async fn test_recording_beside_what_is_typed(cx: &mut TestAppContext) {
+        let (terminal, view, cx) = terminal_with_view(cx).await;
+        cx.update(|_, cx| {
+            voice_input::test_support::install_saying(SPOKEN, cx);
+        });
+        write(&terminal, SHELL_PROMPT, cx);
+        cx.simulate_input("echo world");
+        cx.simulate_keystrokes("left left left left left");
+        draw(cx);
+        take_input_log(&terminal, cx);
+        let row = cx.debug_bounds("terminal-input");
+
+        press_voice_shortcut(cx);
+        draw(cx);
+        assert_eq!(row_of("voice-recording", cx), Some("terminal-input"));
+        assert!(cx.debug_bounds("voice-button").is_none());
+        assert!(cx.debug_bounds("voice-floating-bar").is_none());
+        // It says nowhere it goes: that's plain to see.
+        assert!(cx.debug_bounds("voice-recording-target").is_none());
+        assert_eq!(cx.debug_bounds("terminal-input"), row);
+        assert_eq!(input_text(&view, cx), "echo world");
+        assert!(input_focused(&view, cx));
+
+        press_voice_shortcut(cx);
+        draw(cx);
+        assert_eq!(input_text(&view, cx), format!("echo {SPOKEN}world"));
+        assert!(take_input_log(&terminal, cx).is_empty());
+        assert_eq!(row_of("voice-button", cx), Some("terminal-input"));
+    }
+
+    /// Puts `text` in the input, with the cursor at its end.
+    fn type_command(view: &Entity<TerminalView>, text: &str, cx: &mut VisualTestContext) {
+        input(view, cx).update_in(cx, |input, window, cx| input.set_text(text, window, cx));
+        draw(cx);
+    }
+
+    /// The longest command that fits into one line beside the button.
+    fn longest_line(view: &Entity<TerminalView>, cx: &mut VisualTestContext) -> String {
+        type_command(view, "echo", cx);
+        let one_line = cx.debug_bounds("terminal-input");
+        let mut fits = String::new();
+        for length in 1..500 {
+            let command = format!("echo {}", "x".repeat(length));
+            type_command(view, &command, cx);
+            if cx.debug_bounds("terminal-input") != one_line {
+                break;
+            }
+            fits = command;
+        }
+        fits
+    }
+
+    fn cursor_position(
+        view: &Entity<TerminalView>,
+        cx: &mut VisualTestContext,
+    ) -> gpui::Point<gpui::Pixels> {
+        input(view, cx)
+            .read_with(cx, |input, cx| input.editor.read(cx).pixel_position_of_cursor(cx))
+            .expect("the cursor is drawn")
+    }
+
+    // The shell would see another size of its window, and the lines above
+    // would jump.
+    #[gpui::test]
+    async fn test_a_recording_beside_a_long_command_moves_nothing(cx: &mut TestAppContext) {
+        let (terminal, view, cx) = terminal_with_view(cx).await;
+        cx.update(|_, cx| {
+            voice_input::test_support::install_saying(SPOKEN, cx);
+        });
+        cx.simulate_resize(gpui::size(gpui::px(800.), gpui::px(400.)));
+        write(&terminal, SHELL_PROMPT, cx);
+        let line = longest_line(&view, cx);
+        assert!(line.len() > "echo ".len());
+
+        for (command, cursor_in_first_line) in [
+            (line.clone(), true),
+            (format!("{line}\necho two\necho three"), false),
+            (format!("{line} {line} {line}"), false),
+        ] {
+            type_command(&view, &command, cx);
+            let row = cx.debug_bounds("terminal-input").expect("the input");
+            let size = terminal_size(&terminal, cx);
+            let cursor = cursor_position(&view, cx);
+
+            press_voice_shortcut(cx);
+            draw(cx);
+            let recording = cx.debug_bounds("voice-recording").expect("the recording");
+            assert_eq!(cx.debug_bounds("terminal-input"), Some(row));
+            assert_eq!(terminal_size(&terminal, cx), size);
+            // The end of the first line is covered, and only that.
+            assert!(cursor.x > recording.left() || !cursor_in_first_line);
+            let shown = cursor_position(&view, cx);
+            if cursor_in_first_line {
+                assert!(shown.x < recording.left(), "{shown:?} in {recording:?}");
+                assert!(shown.x > row.left(), "{shown:?} in {row:?}");
+            } else {
+                assert!(shown.y > recording.bottom(), "{shown:?} in {recording:?}");
+                assert_eq!(shown, cursor);
+            }
+
+            // At the start of the command it needs no room.
+            input(&view, cx).update_in(cx, |input, window, cx| {
+                input.editor.update(cx, |editor, cx| {
+                    editor.move_to_beginning(&Default::default(), window, cx)
+                })
+            });
+            draw(cx);
+            let start = cursor_position(&view, cx);
+            assert!(start.x > row.left() && start.x < recording.left());
+            assert!(start.y < recording.bottom());
+            assert_eq!(cx.debug_bounds("terminal-input"), Some(row));
+
+            cx.simulate_keystrokes("escape");
+            draw(cx);
+            assert_eq!(voice_phase(cx), voice_input::Phase::Idle);
+            assert_eq!(cx.debug_bounds("terminal-input"), Some(row));
+            assert_eq!(terminal_size(&terminal, cx), size);
+            assert_eq!(cursor_position(&view, cx), start);
+        }
+    }
+
+    /// A long command that moved left beside its recording, and how wide one
+    /// of its characters is.
+    fn record_beside_long_command(
+        terminal: &Entity<Terminal>,
+        view: &Entity<TerminalView>,
+        cx: &mut VisualTestContext,
+    ) -> (String, gpui::Pixels) {
+        cx.update(|_, cx| {
+            voice_input::test_support::install_saying(SPOKEN, cx);
+        });
+        cx.simulate_resize(gpui::size(gpui::px(800.), gpui::px(400.)));
+        write(terminal, SHELL_PROMPT, cx);
+        type_command(view, "echo", cx);
+        let before = cursor_position(view, cx);
+        type_command(view, "echoo", cx);
+        let character = cursor_position(view, cx).x - before.x;
+        let line = longest_line(view, cx);
+        type_command(view, &line, cx);
+        let before = cursor_position(view, cx);
+        press_voice_shortcut(cx);
+        draw(cx);
+        assert!(cursor_position(view, cx).x < before.x - character * 3.);
+        (line, character)
+    }
+
+    /// Inside the character `count` before the cursor, which is at the end.
+    fn characters_before_cursor(
+        count: f32,
+        character: gpui::Pixels,
+        view: &Entity<TerminalView>,
+        cx: &mut VisualTestContext,
+    ) -> gpui::Point<gpui::Pixels> {
+        let cursor = cursor_position(view, cx);
+        gpui::point(cursor.x - character * (count + 0.25), cursor.y)
+    }
+
+    /// Where the selection in a command of one line starts, and where its
+    /// cursor is.
+    fn selected_columns(view: &Entity<TerminalView>, cx: &mut VisualTestContext) -> (usize, usize) {
+        let input = input(view, cx);
+        input.update(cx, |input, cx| {
+            input.editor.update(cx, |editor, cx| {
+                let snapshot = editor.display_snapshot(cx);
+                let selection = editor.selections.newest::<language::Point>(&snapshot);
+                let (tail, head) = (selection.tail(), selection.head());
+                (tail.column as usize, head.column as usize)
+            })
+        })
+    }
+
+    fn press_mouse(position: gpui::Point<gpui::Pixels>, cx: &mut VisualTestContext) {
+        cx.simulate_mouse_down(position, gpui::MouseButton::Left, Default::default());
+        draw(cx);
+    }
+
+    fn drag_mouse(position: gpui::Point<gpui::Pixels>, cx: &mut VisualTestContext) {
+        cx.simulate_mouse_move(position, gpui::MouseButton::Left, Default::default());
+        draw(cx);
+    }
+
+    fn release_mouse(position: gpui::Point<gpui::Pixels>, cx: &mut VisualTestContext) {
+        cx.simulate_mouse_up(position, gpui::MouseButton::Left, Default::default());
+        draw(cx);
+    }
+
+    // What is said replaces what is selected.
+    #[gpui::test]
+    async fn test_a_click_beside_the_recording_selects_nothing(cx: &mut TestAppContext) {
+        let (terminal, view, cx) = terminal_with_view(cx).await;
+        let (line, character) = record_beside_long_command(&terminal, &view, cx);
+        let clicked = line.len() - 5;
+        let mut position = characters_before_cursor(5., character, &view, cx);
+
+        press_mouse(position, cx);
+        assert_eq!(selected_columns(&view, cx), (clicked, clicked));
+        position.x += gpui::px(1.);
+        drag_mouse(position, cx);
+        release_mouse(position, cx);
+        assert_eq!(selected_columns(&view, cx), (clicked, clicked));
+        let cursor = cursor_position(&view, cx);
+        assert!(
+            (cursor.x - position.x).abs() < character,
+            "{cursor:?} at {position:?}"
+        );
+
+        press_voice_shortcut(cx);
+        draw(cx);
+        assert_eq!(voice_phase(cx), voice_input::Phase::Idle);
+        let (before, after) = line.split_at(clicked);
+        assert_eq!(input_text(&view, cx), format!("{before}{SPOKEN}{after}"));
+    }
+
+    #[gpui::test]
+    async fn test_a_drag_beside_the_recording_selects_what_it_covers(cx: &mut TestAppContext) {
+        let (terminal, view, cx) = terminal_with_view(cx).await;
+        let (line, character) = record_beside_long_command(&terminal, &view, cx);
+        let clicked = line.len() - 5;
+        let mut position = characters_before_cursor(5., character, &view, cx);
+
+        press_mouse(position, cx);
+        for covered in 1..=3 {
+            position.x -= character;
+            drag_mouse(position, cx);
+            assert_eq!(selected_columns(&view, cx), (clicked, clicked - covered));
+        }
+        release_mouse(position, cx);
+        assert_eq!(selected_columns(&view, cx), (clicked, clicked - 3));
+    }
+
+    #[gpui::test]
+    async fn test_a_command_moves_back_once_the_mouse_is_released(cx: &mut TestAppContext) {
+        let (terminal, view, cx) = terminal_with_view(cx).await;
+        let (line, character) = record_beside_long_command(&terminal, &view, cx);
+        let clicked = line.len() - 5;
+        let position = characters_before_cursor(5., character, &view, cx);
+
+        press_mouse(position, cx);
+        let held = cursor_position(&view, cx);
+        cx.simulate_keystrokes("escape");
+        draw(cx);
+        assert_eq!(voice_phase(cx), voice_input::Phase::Idle);
+        assert_eq!(cursor_position(&view, cx), held);
+        drag_mouse(position, cx);
+        assert_eq!(selected_columns(&view, cx), (clicked, clicked));
+        release_mouse(position, cx);
+        assert_eq!(selected_columns(&view, cx), (clicked, clicked));
+        assert!(cursor_position(&view, cx).x > held.x + character * 2.);
+    }
+
+    #[gpui::test]
+    async fn test_a_moved_command_stays_while_its_cursor_shows(cx: &mut TestAppContext) {
+        let (terminal, view, cx) = terminal_with_view(cx).await;
+        let (_, character) = record_beside_long_command(&terminal, &view, cx);
+        let end = cursor_position(&view, cx);
+        cx.simulate_keystrokes("left left left");
+        draw(cx);
+        let moved = end.x - cursor_position(&view, cx).x;
+        assert!(
+            (moved - character * 3.).abs() < gpui::px(1.),
+            "{moved:?} of {character:?} each"
+        );
+
+        // A command that fits doesn't stay moved.
+        type_command(&view, "ls", cx);
+        let recording = cursor_position(&view, cx);
+        cx.simulate_keystrokes("escape");
+        draw(cx);
+        assert_eq!(cursor_position(&view, cx), recording);
+    }
+
+    #[gpui::test]
+    async fn test_a_download_beside_a_long_command_moves_nothing(cx: &mut TestAppContext) {
+        let (terminal, view, cx) = terminal_with_view(cx).await;
+        let (bytes, download) = futures::channel::mpsc::unbounded();
+        cx.update(|_, cx| {
+            let fake = Fake {
+                model_downloaded: false,
+                download: Some(download),
+                ..Fake::default()
+            };
+            install_fake(fake, cx);
+        });
+        write(&terminal, SHELL_PROMPT, cx);
+        let line = longest_line(&view, cx);
+        type_command(&view, &line, cx);
+        let row = cx.debug_bounds("terminal-input");
+        let size = terminal_size(&terminal, cx);
+
+        press_voice_shortcut(cx);
+        for percent in ["voice-downloading-0", "voice-downloading-50"] {
+            draw(cx);
+            assert!(cx.debug_bounds(percent).is_some(), "{percent}");
+            assert_eq!(cx.debug_bounds("terminal-input"), row);
+            assert_eq!(terminal_size(&terminal, cx), size);
+            bytes.unbounded_send(vec![0; 2]).expect("it is downloaded");
+            cx.run_until_parked();
+        }
+    }
+
+    #[gpui::test]
+    async fn test_the_command_can_be_read_while_it_records(cx: &mut TestAppContext) {
+        let (terminal, view, cx) = terminal_with_view(cx).await;
+        cx.update(|_, cx| {
+            voice_input::test_support::install_saying(SPOKEN, cx);
+        });
+        write(&terminal, SHELL_PROMPT, cx);
+        type_command(&view, "ls -Recurse 'a' $b 1 # all of it", cx);
+        // The colors of both ways to highlight a command, and what they are on.
+        let colors = |cx: &mut VisualTestContext| {
+            input(&view, cx).read_with(cx, |input, cx| {
+                let style = input.editor_style(cx);
+                let names = syntax::TokenKind::ALL.map(syntax::TokenKind::theme_name);
+                let grammar = names
+                    .iter()
+                    .filter_map(|name| style.syntax.style_for_name(name)?.color)
+                    .collect::<Vec<_>>();
+                let tokens = (0..names.len())
+                    .filter_map(|ix| {
+                        let key = HighlightKey::TerminalInputSyntax(ix);
+                        input.editor.read(cx).text_highlights(key, cx)?.0.color
+                    })
+                    .collect::<Vec<_>>();
+                (style.background, grammar, tokens)
+            })
+        };
+        let before = colors(cx);
+        assert!(!before.1.is_empty());
+        assert_eq!(before.2.is_empty(), cfg!(not(windows)));
+
+        press_voice_shortcut(cx);
+        draw(cx);
+        let (background, grammar, tokens) = colors(cx);
+        assert_ne!(background, before.0);
+        assert_eq!(
+            (grammar.len(), tokens.len()),
+            (before.1.len(), before.2.len())
+        );
+        for color in grammar.into_iter().chain(tokens) {
+            let contrast = ui::utils::calculate_contrast_ratio(color, background);
+            assert!(contrast >= 4.5, "{color:?} on {background:?}: {contrast}");
+        }
+
+        cx.simulate_keystrokes("escape");
+        draw(cx);
+        assert_eq!(colors(cx), before);
+    }
+
+    #[gpui::test]
+    async fn test_recording_for_vim_floats(cx: &mut TestAppContext) {
+        let (terminal, _view, cx) = terminal_with_view(cx).await;
+        cx.update(|_, cx| {
+            voice_input::test_support::install_saying(SPOKEN, cx);
+        });
+        write(&terminal, SHELL_PROMPT, cx);
+        start_program(&terminal, "vim", cx);
+        write(&terminal, ENTER_FULLSCREEN, cx);
+        take_input_log(&terminal, cx);
+
+        press_voice_shortcut(cx);
+        draw(cx);
+        assert!(cx.debug_bounds("voice-recording").is_none());
+        assert!(cx.debug_bounds("voice-floating-bar").is_some());
+        // Out of the full screen, the row takes over.
+        write(&terminal, LEAVE_FULLSCREEN, cx);
+        assert!(cx.debug_bounds("voice-floating-bar").is_none());
+        assert_eq!(row_of("voice-recording", cx), Some("terminal-input"));
+        write(&terminal, ENTER_FULLSCREEN, cx);
+        assert!(cx.debug_bounds("voice-recording").is_none());
+        assert!(cx.debug_bounds("voice-floating-bar").is_some());
+
+        press_voice_shortcut(cx);
+        draw(cx);
+        assert!(cx.debug_bounds("voice-floating-bar").is_none());
+        assert_eq!(
+            take_input_log(&terminal, cx).concat(),
+            format!("\x1b[200~{SPOKEN}\x1b[201~")
+        );
+    }
+
+    #[gpui::test]
+    async fn test_a_recording_shows_for_hidden_terminals_and_code_editors(
+        cx: &mut TestAppContext,
+    ) {
+        let (workspace, mut cx) = WorkspaceWithVoiceInput::new(Fake::default(), cx).await;
+        let cx = &mut cx;
+        let (pane, terminal, _view) = workspace.add_fullscreen_claude(cx);
+        let recording_and_bar = |cx: &mut VisualTestContext| {
+            draw(cx);
+            (
+                cx.debug_bounds("voice-recording").is_some(),
+                cx.debug_bounds("voice-floating-bar").is_some(),
+            )
+        };
+
+        press_voice_shortcut(cx);
+        assert_eq!(recording_and_bar(cx), (true, false));
+        // A code editor comes in front of the terminal.
+        let editor = pane.update_in(cx, |pane, window, cx| {
+            let editor = cx.new(|cx| Editor::multi_line(window, cx));
+            pane.add_item(Box::new(editor.clone()), true, true, None, window, cx);
+            editor
+        });
+        assert_eq!(recording_and_bar(cx), (false, true));
+        press_voice_shortcut(cx);
+        assert_eq!(recording_and_bar(cx), (false, false));
+        assert_eq!(
+            take_input_log(&terminal, cx).concat(),
+            format!("\x1b[200~{SPOKEN}\x1b[201~")
+        );
+        let text = |cx: &mut VisualTestContext| editor.read_with(cx, |editor, cx| editor.text(cx));
+        assert_eq!(text(cx), "");
+
+        // And one for the editor itself.
+        press_voice_shortcut(cx);
+        assert_eq!(recording_and_bar(cx), (false, true));
+        press_voice_shortcut(cx);
+        assert_eq!(recording_and_bar(cx), (false, false));
+        assert_eq!(text(cx), SPOKEN);
+        assert!(take_input_log(&terminal, cx).is_empty());
+    }
+
+    /// A whole window, whose panes are drawn again only when something in
+    /// them changed.
+    struct WorkspaceWithVoiceInput {
+        project: Entity<project::Project>,
+        window: gpui::WindowHandle<MultiWorkspace>,
+    }
+
+    impl WorkspaceWithVoiceInput {
+        async fn new(fake: Fake, cx: &mut TestAppContext) -> (Self, VisualTestContext) {
+            let params = cx.update(AppState::test);
+            // The window follows voice input from the start.
+            cx.update(|cx| {
+                install_fake(
+                    Fake {
+                        spoken: SPOKEN,
+                        ..fake
+                    },
+                    cx,
+                );
+                cx.bind_keys([gpui::KeyBinding::new(
+                    "ctrl-alt-m",
+                    voice_input::ToggleVoiceInput,
+                    None,
+                )]);
+            });
+            let project = project::Project::test(params.fs.clone(), [], cx).await;
+            let window =
+                cx.add_window(|window, cx| MultiWorkspace::test_new(project.clone(), window, cx));
+            let cx = VisualTestContext::from_window(window.into(), cx);
+            (Self { project, window }, cx)
+        }
+
+        /// A terminal at its prompt in the active pane, in front of its others.
+        fn add_terminal(
+            &self,
+            focus: bool,
+            cx: &mut VisualTestContext,
+        ) -> (Entity<Pane>, Entity<Terminal>, Entity<TerminalView>) {
+            let (pane, terminal, view) = crate::tests::add_display_only_terminal(
+                &self.project,
+                self.window,
+                focus,
+                false,
+                cx,
+            );
+            terminal.update(cx, |terminal, _| terminal.set_shell_nonce("test-nonce"));
+            write(&terminal, SHELL_PROMPT, cx);
+            (pane, terminal, view)
+        }
+
+        /// An agent taking the full screen, which has the focus.
+        fn add_fullscreen_claude(
+            &self,
+            cx: &mut VisualTestContext,
+        ) -> (Entity<Pane>, Entity<Terminal>, Entity<TerminalView>) {
+            let (pane, terminal, view) = self.add_terminal(true, cx);
+            start_program(&terminal, "claude", cx);
+            write(&terminal, ENTER_FULLSCREEN, cx);
+            take_input_log(&terminal, cx);
+            (pane, terminal, view)
+        }
+    }
+
+    fn pass(duration: Duration, cx: &mut VisualTestContext) {
+        cx.executor().advance_clock(duration);
+        cx.run_until_parked();
+    }
+
+    fn change_voice_input(
+        change: impl FnOnce(&mut voice_input::VoiceInput, &mut Context<voice_input::VoiceInput>),
+        cx: &mut VisualTestContext,
+    ) {
+        cx.update(|_, cx| voice_input::global(cx))
+            .expect("voice input is installed")
+            .update(cx, change);
+    }
+
+    /// Goes through a recording that has just started, in which only time
+    /// passes and the phases change: no key is pressed and no program prints
+    /// anything. What shows in `place` keeps up, and `other`, a terminal that
+    /// has nothing to do with it, isn't drawn again for it.
+    fn check_recording_keeps_up(
+        place: &'static str,
+        level: &FakeLevel,
+        other: &Entity<TerminalView>,
+        cx: &mut VisualTestContext,
+    ) {
+        let volume = |cx: &mut VisualTestContext| {
+            let bar = cx.debug_bounds("voice-level-1").expect("the volume");
+            bar.size.height
+        };
+        assert!(matches!(
+            voice_phase(cx),
+            voice_input::Phase::Listening { .. }
+        ));
+        assert!(cx.debug_bounds(place).is_some());
+        assert!(cx.debug_bounds("voice-time-0").is_some());
+        let silent = volume(cx);
+        other.update(cx, |view, _| view.rendered_since_output = false);
+
+        level.set(0.1);
+        pass(Duration::from_millis(100), cx);
+        let loud = volume(cx);
+        assert!(loud > silent, "{loud:?} > {silent:?}");
+        level.set(0.05);
+        pass(Duration::from_millis(100), cx);
+        assert!(volume(cx) < loud && volume(cx) > silent);
+        assert!(!other.read_with(cx, |view, _| view.rendered_since_output));
+        for seconds in ["voice-time-1", "voice-time-2"] {
+            assert!(cx.debug_bounds(seconds).is_none());
+            pass(Duration::from_secs(1), cx);
+            assert!(cx.debug_bounds(seconds).is_some(), "{seconds}");
+        }
+
+        // Before the engine answers.
+        change_voice_input(|voice_input, cx| voice_input.finish(cx), cx);
+        assert!(cx.debug_bounds("voice-recognizing").is_some());
+        assert!(cx.debug_bounds("voice-stop").is_none());
+        cx.run_until_parked();
+        assert_eq!(voice_phase(cx), voice_input::Phase::Idle);
+        assert!(cx.debug_bounds("voice-recognizing").is_none());
+        assert!(cx.debug_bounds(place).is_none());
+    }
+
+    fn check_cancelled_recording_goes(place: &'static str, cx: &mut VisualTestContext) {
+        assert!(cx.debug_bounds(place).is_some());
+        pass(Duration::from_millis(100), cx);
+        change_voice_input(|voice_input, cx| voice_input.cancel(cx), cx);
+        cx.run_until_parked();
+        assert!(cx.debug_bounds(place).is_none());
+    }
+
+    #[gpui::test]
+    async fn test_the_row_keeps_up_with_its_recording(cx: &mut TestAppContext) {
+        let level = FakeLevel::default();
+        let fake = Fake {
+            level: level.clone(),
+            ..Fake::default()
+        };
+        let (workspace, mut cx) = WorkspaceWithVoiceInput::new(fake, cx).await;
+        let cx = &mut cx;
+        let (pane, terminal, view) = workspace.add_fullscreen_claude(cx);
+        workspace
+            .window
+            .update(cx, |multi_workspace, window, cx| {
+                multi_workspace
+                    .workspace()
+                    .clone()
+                    .update(cx, |workspace, cx| {
+                        workspace.split_pane(pane, SplitDirection::Right, window, cx)
+                    })
+            })
+            .expect("the window is open");
+        cx.run_until_parked();
+        let (_, _, other) = workspace.add_terminal(false, cx);
+        cx.update(|window, cx| {
+            let focus_handle = view.read(cx).focus_handle.clone();
+            window.focus(&focus_handle, cx);
+        });
+        cx.run_until_parked();
+
+        press_voice_shortcut(cx);
+        check_recording_keeps_up("voice-recording", &level, &other, cx);
+        assert_eq!(
+            take_input_log(&terminal, cx).concat(),
+            format!("\x1b[200~{SPOKEN}\x1b[201~")
+        );
+
+        press_voice_shortcut(cx);
+        check_cancelled_recording_goes("voice-recording", cx);
+        assert!(take_input_log(&terminal, cx).is_empty());
+    }
+
+    #[gpui::test]
+    async fn test_the_floating_bar_keeps_up_with_its_recording(cx: &mut TestAppContext) {
+        let level = FakeLevel::default();
+        let fake = Fake {
+            level: level.clone(),
+            ..Fake::default()
+        };
+        let (workspace, mut cx) = WorkspaceWithVoiceInput::new(fake, cx).await;
+        let cx = &mut cx;
+        let (pane, terminal, view) = workspace.add_fullscreen_claude(cx);
+
+        press_voice_shortcut(cx);
+        // Another terminal comes in front of the one it is for.
+        let (_, _, other) = workspace.add_terminal(false, cx);
+        check_recording_keeps_up("voice-floating-bar", &level, &other, cx);
+        assert_eq!(
+            take_input_log(&terminal, cx).concat(),
+            format!("\x1b[200~{SPOKEN}\x1b[201~")
+        );
+
+        pane.update_in(cx, |pane, window, cx| {
+            let ix = pane.index_for_item(&view).expect("its tab");
+            pane.activate_item(ix, true, true, window, cx);
+        });
+        cx.run_until_parked();
+        press_voice_shortcut(cx);
+        pane.update_in(cx, |pane, window, cx| {
+            let ix = pane.index_for_item(&other).expect("its tab");
+            pane.activate_item(ix, true, true, window, cx);
+        });
+        cx.run_until_parked();
+        check_cancelled_recording_goes("voice-floating-bar", cx);
+        assert!(take_input_log(&terminal, cx).is_empty());
+    }
+
+    #[gpui::test]
+    async fn test_the_button_keeps_up_with_the_download(cx: &mut TestAppContext) {
+        let (bytes, download) = futures::channel::mpsc::unbounded();
+        let fake = Fake {
+            model_downloaded: false,
+            download: Some(download),
+            ..Fake::default()
+        };
+        let (workspace, mut cx) = WorkspaceWithVoiceInput::new(fake, cx).await;
+        let cx = &mut cx;
+        let _terminal = workspace.add_fullscreen_claude(cx);
+
+        press_voice_shortcut(cx);
+        assert!(cx.debug_bounds("voice-downloading-0").is_some());
+        for (sent, percent) in [(1, "voice-downloading-25"), (2, "voice-downloading-75")] {
+            bytes
+                .unbounded_send(vec![0; sent])
+                .expect("it is downloaded");
+            cx.run_until_parked();
+            assert!(cx.debug_bounds(percent).is_some(), "{percent}");
+        }
+        change_voice_input(|voice_input, cx| voice_input.cancel(cx), cx);
+        cx.run_until_parked();
+        assert!(cx.debug_bounds("voice-button-text").is_some());
+        assert!(cx.debug_bounds("voice-downloading-75").is_none());
+    }
+
+    #[gpui::test]
+    async fn test_closing_the_terminal_ends_its_recording(cx: &mut TestAppContext) {
+        let (workspace, mut cx) = WorkspaceWithVoiceInput::new(Fake::default(), cx).await;
+        let cx = &mut cx;
+        let _stays_open = workspace.add_terminal(true, cx);
+        for at_prompt in [true, false] {
+            let (pane, terminal, view) = if at_prompt {
+                workspace.add_terminal(true, cx)
+            } else {
+                workspace.add_fullscreen_claude(cx)
+            };
+            press_voice_shortcut(cx);
+            assert!(matches!(
+                voice_phase(cx),
+                voice_input::Phase::Listening { .. }
+            ));
+            pane.update_in(cx, |pane, window, cx| {
+                pane.remove_item(view.entity_id(), true, false, window, cx)
+            });
+            drop((terminal, view));
+            cx.run_until_parked();
+            pass(Duration::from_millis(100), cx);
+            assert_eq!(voice_phase(cx), voice_input::Phase::Idle);
+            assert!(cx.debug_bounds("voice-floating-bar").is_none());
+        }
+    }
+
+    #[gpui::test]
+    async fn test_a_recording_for_another_terminal_leaves_the_button(cx: &mut TestAppContext) {
+        let (_, view, cx) = fullscreen_claude(cx).await;
+        let spoken = Rc::new(RefCell::new(None));
+        cx.update(|_, cx| {
+            let destination = voice_input::Destination {
+                // Anything but this terminal.
+                origin: view.entity_id(),
+                view: None,
+                deliver: Box::new({
+                    let spoken = spoken.clone();
+                    move |text, _| *spoken.borrow_mut() = Some(text.to_string())
+                }),
+            };
+            voice_input::toggle(None, || Some(destination), cx);
+        });
+        draw(cx);
+        assert!(matches!(
+            voice_phase(cx),
+            voice_input::Phase::Listening { .. }
+        ));
+        assert!(cx.debug_bounds("voice-recording").is_none());
+        let button = cx.debug_bounds("voice-button").expect("the button");
+
+        // It ends that recording, whose text goes where it was for.
+        cx.simulate_click(button.center(), gpui::Modifiers::none());
+        draw(cx);
+        assert_eq!(voice_phase(cx), voice_input::Phase::Idle);
+        assert_eq!(spoken.borrow().as_deref(), Some(SPOKEN));
+    }
+
+    // The scrollbar takes some of the terminal's width.
+    #[gpui::test]
+    async fn test_a_recording_fits_at_every_width(cx: &mut TestAppContext) {
+        let (terminal, _, cx) = terminal_with_view(cx).await;
+        cx.update(|_, cx| {
+            voice_input::test_support::install_saying(SPOKEN, cx);
+        });
+        write(&terminal, SHELL_PROMPT, cx);
+        start_program(&terminal, "claude", cx);
+        press_voice_shortcut(cx);
+        for (row, padding) in [("terminal-input", 8.), ("agent-usage-bar", 12.)] {
+            if row == "agent-usage-bar" {
+                write(&terminal, ENTER_FULLSCREEN, cx);
+            }
+            let mut shown = Vec::new();
+            for width in (300..640).step_by(4) {
+                let width = gpui::px(width as f32);
+                cx.simulate_resize(gpui::size(width, gpui::px(400.)));
+                draw(cx);
+                let row = cx.debug_bounds(row).expect("the row that records");
+                assert!(row.right() < width, "no scrollbar: {row:?} at {width:?}");
+                let stop = cx.debug_bounds("voice-stop").expect("the button to stop");
+                let end = row.right() - gpui::px(padding);
+                assert!(stop.right() <= end, "{stop:?} in {row:?} at {width:?}");
+                shown.push((
+                    cx.debug_bounds("voice-recording-target").is_some(),
+                    cx.debug_bounds("voice-cancel").is_some(),
+                ));
+            }
+            assert_eq!(shown.first(), Some(&(false, false)));
+            assert_eq!(shown.last(), Some(&(true, true)));
+        }
+    }
+
+    // A pane keeps what it drew: nothing else has it drawn again.
+    #[gpui::test]
+    async fn test_a_recording_follows_the_width_of_its_window(cx: &mut TestAppContext) {
+        let (workspace, mut cx) = WorkspaceWithVoiceInput::new(Fake::default(), cx).await;
+        let cx = &mut cx;
+        workspace.add_fullscreen_claude(cx);
+        press_voice_shortcut(cx);
+        for (width, has_target) in [(1000., true), (540., false), (1000., true)] {
+            cx.simulate_resize(gpui::size(gpui::px(width), gpui::px(400.)));
+            cx.run_until_parked();
+            let row = cx.debug_bounds("agent-usage-bar").expect("the row");
+            let stop = cx.debug_bounds("voice-stop").expect("the button to stop");
+            assert!(stop.right() < row.right(), "{stop:?} in {row:?}");
+            assert_eq!(
+                cx.debug_bounds("voice-recording-target").is_some(),
+                has_target,
+                "at {width}"
+            );
+        }
+    }
+
+    #[gpui::test]
+    async fn test_the_voice_button_of_a_narrow_terminal(cx: &mut TestAppContext) {
+        let (terminal, _, cx) = terminal_with_view(cx).await;
+        cx.update(|_, cx| {
+            voice_input::test_support::install_saying(SPOKEN, cx);
+        });
+        write(&terminal, SHELL_PROMPT, cx);
+        start_program(&terminal, "npm run dev --workspace=a-long-name --watch", cx);
+        for fullscreen in [false, true] {
+            if fullscreen {
+                write(&terminal, END_PROGRAM, cx);
+                start_program(&terminal, "claude", cx);
+                write(&terminal, ENTER_FULLSCREEN, cx);
+            }
+            for width in [1000., 480., 479., 300.] {
+                let end = gpui::px(width);
+                cx.simulate_resize(gpui::size(end, gpui::px(400.)));
+                draw(cx);
+                let button = cx.debug_bounds("voice-button").expect("the button");
+                assert!(button.right() < end, "{button:?} at {width}");
+                assert_eq!(
+                    cx.debug_bounds("voice-button-shortcut").is_some(),
+                    width >= 480.,
+                    "at {width}"
+                );
+            }
+            press_voice_shortcut(cx);
+            draw(cx);
+            let stop = cx.debug_bounds("voice-stop").expect("the button to stop");
+            assert!(stop.right() < gpui::px(300.), "{stop:?}");
+            assert!(cx.debug_bounds("voice-recording-target").is_none());
+            cx.simulate_keystrokes("escape");
+            draw(cx);
+        }
     }
 
     #[gpui::test]

@@ -89,4 +89,5 @@ pretty_assertions.workspace = true
 proptest.workspace = true
 proptest-derive.workspace = true
 tempfile.workspace = true
+voice_input = { workspace = true, features = ["test-support"] }
 zlog.workspace = true

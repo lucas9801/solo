@@ -38,6 +38,7 @@ pub mod terminal_element;
 pub mod terminal_panel;
 mod terminal_path_like_target;
 pub mod terminal_scrollbar;
+mod voice_row;
 mod workspace_grouping;
 mod workspace_terminals;
 
@@ -320,6 +321,12 @@ pub struct TerminalView {
     running_command_ticker: Option<Task<()>>,
     /// SOLO: the Warp-style input editor, once the shell supports it.
     input: Option<Entity<TerminalInput>>,
+    /// SOLO: how wide it was last drawn.
+    width: Option<Pixels>,
+    /// SOLO: and how wide its rows were, which end at the scrollbar.
+    row_width: Option<Pixels>,
+    /// SOLO: what it last showed of voice input.
+    shown_voice: Option<voice_input::Shown>,
     /// SOLO: a workflow's command to put in the input once it shows.
     pending_workflow: Option<String>,
     /// SOLO: a line below the input, "Press Enter to run", while an install
@@ -495,7 +502,7 @@ impl TerminalView {
             )
         });
 
-        let subscriptions = vec![
+        let mut subscriptions = vec![
             focus_in,
             focus_out,
             cx.observe(&blink_manager, |_, _, cx| cx.notify()),
@@ -524,6 +531,7 @@ impl TerminalView {
                 })
             }),
         ];
+        subscriptions.extend(Self::follow_voice_input(window, cx));
 
         Self {
             terminal,
@@ -554,6 +562,9 @@ impl TerminalView {
             selected_command_block: None,
             running_command_ticker: None,
             input: None,
+            width: None,
+            row_width: None,
+            shown_voice: None,
             pending_workflow: None,
             install_hint: None,
             pending_install_hint: None,
@@ -1496,13 +1507,13 @@ impl TerminalView {
         if self.read_only || !voice_input::is_enabled(cx) {
             return;
         }
-        let destination = self.voice_destination();
+        let destination = self.voice_destination(window);
         voice_input::toggle(Some(window), || Some(destination), cx);
     }
 
     /// Where voice input goes while a program runs in this terminal.
-    pub(crate) fn voice_destination(&self) -> voice_input::Destination {
-        terminal_voice_destination(self.terminal.clone())
+    pub(crate) fn voice_destination(&self, window: &Window) -> voice_input::Destination {
+        terminal_voice_destination(self.terminal.clone(), Some(self.voice_origin_view(window)))
     }
 
     ///Attempt to paste the clipboard text into the terminal
@@ -2131,6 +2142,16 @@ impl Render for TerminalView {
                 .blocks()
                 .last()
                 .is_some_and(|block| block.is_running());
+        // SOLO: voice input shows in the lowest row there is, or floats.
+        let voice = self.voice_row(window, cx);
+        self.shown_voice = voice.shown;
+        let usage_bar = self.render_agent_usage_bar(input.is_none().then_some(&voice), window, cx);
+        let voice_bar = (input.is_none() && usage_bar.is_none() && voice.is_recording())
+            .then(|| voice_input::floating_bar(self.width, window, cx))
+            .flatten();
+        if let Some(input) = &input {
+            input.update(cx, |input, cx| input.set_voice(voice, cx));
+        }
         let terminal_handle = self.terminal.clone();
         let terminal_view_handle = cx.entity();
 
@@ -2212,6 +2233,7 @@ impl Render for TerminalView {
                     }
                 }),
             )
+            .child(self.measure_width(cx))
             .child(
                 // TODO: Oddly this wrapper div is needed for TerminalElement to not steal events from the context menu
                 div()
@@ -2227,6 +2249,7 @@ impl Render for TerminalView {
                     .child(
                         v_flex()
                             .size_full()
+                            .child(self.measure_rows(cx))
                             // SOLO: when the terminal isn't in its tab's folders.
                             .children(self.render_misplaced_bar(cx))
                             .children(self.render_agent_resume_bar(cx))
@@ -2252,7 +2275,7 @@ impl Render for TerminalView {
                                     )),
                             )
                             // SOLO: the agent's usage, when it's running.
-                            .children(self.render_agent_usage_bar(cx))
+                            .children(usage_bar)
                             .children(input)
                             .children(self.render_install_hint(cx)),
                     )
@@ -2271,6 +2294,7 @@ impl Render for TerminalView {
                         )
                     }),
             )
+            .children(voice_bar)
             .children(self.context_menu.as_ref().map(|(menu, position, _)| {
                 deferred(
                     anchored()
@@ -3297,11 +3321,15 @@ fn first_project_directory(workspace: &Workspace, cx: &App) -> Option<PathBuf> {
 
 /// SOLO: voice input into the program running in `terminal`: pasted, as one
 /// line, so that what was said is never run.
-pub(crate) fn terminal_voice_destination(terminal: Entity<Terminal>) -> voice_input::Destination {
+pub(crate) fn terminal_voice_destination(
+    terminal: Entity<Terminal>,
+    view: Option<voice_input::OriginView>,
+) -> voice_input::Destination {
     let origin = terminal.entity_id();
     let terminal = terminal.downgrade();
     voice_input::Destination {
         origin,
+        view,
         deliver: Box::new(move |text, cx| {
             // Line breaks become spaces and no control character gets
             // through, whatever the engine returned: they would run it.

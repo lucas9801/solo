@@ -10,8 +10,10 @@ use std::{
     time::{Duration, Instant},
 };
 
+use anyhow::Result;
 use cpal::DeviceId;
 use parking_lot::Mutex;
+use util::ResultExt as _;
 
 pub const SAMPLE_RATE: u32 = 16_000;
 /// The longest recording, so a forgotten shortcut doesn't fill the memory.
@@ -104,30 +106,47 @@ pub struct InputDevice {
     pub name: String,
 }
 
-/// The audio input devices, for the choice of microphone.
-pub fn input_devices() -> Vec<InputDevice> {
+/// The audio input devices, for the choice of microphone. After an error
+/// there may be some or not.
+pub fn input_devices() -> Result<Vec<InputDevice>> {
     use cpal::traits::{DeviceTrait as _, HostTrait as _};
 
-    let Ok(devices) = cpal::default_host().devices() else {
-        return Vec::new();
-    };
-    devices
-        .filter_map(|device| {
-            let id = device.id().ok()?;
-            let description = device.description().ok()?;
-            description.supports_input().then(|| InputDevice {
-                id: id.to_string(),
-                name: description.name().to_string(),
-            })
-        })
-        .collect()
+    readable_devices(cpal::default_host().devices()?.map(|device| {
+        let id = device.id()?;
+        let description = device.description()?;
+        Ok(description.supports_input().then(|| InputDevice {
+            id: id.to_string(),
+            name: description.name().to_string(),
+        }))
+    }))
+}
+
+/// The microphones among `devices`, which are `None` when they are something
+/// else. One that can't be read may be a microphone, so without any other
+/// that's an error.
+fn readable_devices(
+    devices: impl Iterator<Item = Result<Option<InputDevice>>>,
+) -> Result<Vec<InputDevice>> {
+    let mut microphones = Vec::new();
+    let mut unreadable = None;
+    for device in devices {
+        match device {
+            Ok(microphone) => microphones.extend(microphone),
+            Err(error) => unreadable = Some(error),
+        }
+    }
+    match unreadable {
+        Some(error) if microphones.is_empty() => Err(error),
+        _ => Ok(microphones),
+    }
 }
 
 /// How long a list of devices is reused: listing them is slow, and the
 /// settings page draws often.
 const DEVICE_LIST_LIFETIME: Duration = Duration::from_secs(10);
 
-/// `input_devices`, listed again only when the last listing is old.
+/// `input_devices`, listed again only when the last listing is old; empty
+/// when they can't be listed.
 pub fn cached_input_devices() -> Vec<InputDevice> {
     static CACHE: Mutex<Option<(Instant, Vec<InputDevice>)>> = Mutex::new(None);
 
@@ -137,7 +156,7 @@ pub fn cached_input_devices() -> Vec<InputDevice> {
     {
         return devices.clone();
     }
-    let devices = input_devices();
+    let devices = input_devices().log_err().unwrap_or_default();
     *cache = Some((Instant::now(), devices.clone()));
     devices
 }
@@ -258,6 +277,26 @@ mod tests {
             downsampler.push(*sample, &mut output);
         }
         output
+    }
+
+    #[test]
+    fn test_a_device_that_cannot_be_read_may_be_a_microphone() {
+        let microphone = InputDevice {
+            id: "1".to_string(),
+            name: "Microphone".to_string(),
+        };
+        let speakers = || Ok(None);
+        let unreadable = || Err(anyhow::anyhow!("it is gone"));
+        let list = |devices: Vec<Result<Option<InputDevice>>>| {
+            readable_devices(devices.into_iter())
+        };
+
+        assert_eq!(list(vec![speakers()]).unwrap(), vec![]);
+        assert!(list(vec![speakers(), unreadable()]).is_err());
+        assert_eq!(
+            list(vec![unreadable(), Ok(Some(microphone.clone()))]).unwrap(),
+            vec![microphone]
+        );
     }
 
     #[test]

@@ -17469,9 +17469,13 @@ dependencies = [
  "rodio",
  "settings",
  "sha2",
+ "theme",
+ "theme_settings",
  "thiserror 2.0.17",
  "transcribe-cpp",
+ "ui",
  "util",
+ "windows-registry 0.6.1",
 ]
 
 [[package]]

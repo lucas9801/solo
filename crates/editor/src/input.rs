@@ -970,11 +970,18 @@ impl Editor {
         let origin = cx.entity_id();
         let editor = cx.entity().downgrade();
         let window_handle = window.window_handle();
+        let view = voice_input::OriginView {
+            window: window_handle,
+            entity: cx.weak_entity().into(),
+            focus_handle: self.focus_handle(cx),
+            shows_recording: false,
+        };
         voice_input::toggle(
             Some(window),
             move || {
                 Some(voice_input::Destination {
                     origin,
+                    view: Some(view),
                     deliver: Box::new(move |text, cx| {
                         window_handle
                             .update(cx, |_, window, cx| {

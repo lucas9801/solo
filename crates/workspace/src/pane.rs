@@ -23,7 +23,7 @@ use gpui::{
     DragMoveEvent, Entity, EntityId, EventEmitter, ExternalPaths, FocusHandle, FocusOutEvent,
     Focusable, KeyContext, MouseButton, NavigationDirection, Pixels, Point, PromptLevel, Render,
     ScrollHandle, Subscription, Task, TaskExt, WeakEntity, WeakFocusHandle, Window, actions,
-    anchored, deferred, prelude::*,
+    anchored, canvas, deferred, prelude::*,
 };
 use itertools::Itertools;
 use language::{Capability, DiagnosticSeverity};
@@ -34,6 +34,7 @@ use serde::Deserialize;
 use settings::{Settings, SettingsStore};
 use std::{
     any::Any,
+    cell::Cell,
     cmp, fmt, mem,
     num::NonZeroUsize,
     path::PathBuf,
@@ -453,6 +454,9 @@ pub struct Pane {
     /// If a certain project item wants to get recreated with specific data, it can persist its data before the recreation here.
     pub project_item_restoration_data: HashMap<ProjectItemKind, Box<dyn Any + Send>>,
     welcome_page: Option<Entity<crate::welcome::WelcomePage>>,
+    /// SOLO: where what is below the tabs was last drawn: voice input's
+    /// recording floats over it.
+    content_bounds: Rc<Cell<gpui::Bounds<Pixels>>>,
 
     pub in_center_group: bool,
 }
@@ -625,6 +629,7 @@ impl Pane {
             diagnostic_summary_update: Task::ready(()),
             project_item_restoration_data: HashMap::default(),
             welcome_page: None,
+            content_bounds: Rc::default(),
             in_center_group: false,
         }
     }
@@ -658,6 +663,11 @@ impl Pane {
                 }
             }
         }
+    }
+
+    /// SOLO: where what is below the tabs was last drawn.
+    pub(crate) fn content_bounds(&self) -> gpui::Bounds<Pixels> {
+        self.content_bounds.get()
     }
 
     pub fn has_focus(&self, window: &Window, cx: &App) -> bool {
@@ -4907,6 +4917,15 @@ impl Render for Pane {
                                 }
                             }),
                     )
+                    .child({
+                        let content_bounds = self.content_bounds.clone();
+                        canvas(
+                            move |bounds, _, _| content_bounds.set(bounds),
+                            |_, _, _, _| {},
+                        )
+                        .absolute()
+                        .size_full()
+                    })
             })
             .on_mouse_down(
                 MouseButton::Navigate(NavigationDirection::Back),
