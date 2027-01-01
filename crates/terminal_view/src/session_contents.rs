@@ -12,9 +12,15 @@ use workspace::{ItemId, WorkspaceId};
 /// Files of terminals not seen for this long are deleted.
 const MAX_AGE: Duration = Duration::from_secs(30 * 24 * 60 * 60);
 
-/// Per release channel, like the database the workspace ids come from.
+/// Per release channel, like the database the workspace ids come from. Tests
+/// save and delete theirs in the temp dir instead of the user's Solo data.
 fn sessions_dir() -> PathBuf {
-    paths::data_dir()
+    let data_dir = if cfg!(test) {
+        std::env::temp_dir().join("solo-test-data")
+    } else {
+        paths::data_dir().clone()
+    };
+    data_dir
         .join("terminal_sessions")
         .join(release_channel::RELEASE_CHANNEL.dev_name())
 }
@@ -77,8 +83,7 @@ pub(crate) fn load(workspace_id: WorkspaceId, item_id: ItemId) -> Option<Session
 /// Deletes the files of terminals that haven't been saved for a long time,
 /// or all of them when contents aren't restored (left from when they were).
 /// Closed terminals delete theirs; this catches what was left behind, e.g.
-/// by a crash. (Workspace cleanup can't be used: terminals in the panel and
-/// the center are cleaned up separately, each pass knowing only its own.)
+/// by a crash.
 pub(crate) fn delete_stale(restore_contents: bool) {
     let Ok(entries) = std::fs::read_dir(sessions_dir()) else {
         return;

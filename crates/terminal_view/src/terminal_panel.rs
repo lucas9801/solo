@@ -30,12 +30,11 @@ use ui::{
 use util::{ResultExt, TryFutureExt, defer};
 use workspace::{
     ActivateNextPane, ActivatePane, ActivatePaneDown, ActivatePaneLeft, ActivatePaneRight,
-    ActivatePaneUp, ActivatePreviousPane, DraggedTab, ItemId, MoveItemToPane,
-    MoveItemToPaneInDirection, MovePaneDown, MovePaneLeft, MovePaneRight, MovePaneUp, Pane,
-    PaneGroup, SplitDirection, SplitDown, SplitLeft, SplitMode, SplitRight, SplitUp, SwapPaneDown,
-    SwapPaneLeft, SwapPaneRight, SwapPaneUp, ToggleZoom, Workspace,
+    ActivatePaneUp, ActivatePreviousPane, DraggedTab, MoveItemToPane, MoveItemToPaneInDirection,
+    MovePaneDown, MovePaneLeft, MovePaneRight, MovePaneUp, Pane, PaneGroup, SplitDirection,
+    SplitDown, SplitLeft, SplitMode, SplitRight, SplitUp, SwapPaneDown, SwapPaneLeft, SwapPaneRight,
+    SwapPaneUp, ToggleZoom, Workspace,
     dock::{DockPosition, Panel, PanelEvent, PanelHandle},
-    item::SerializableItem,
     move_active_item, pane,
 };
 
@@ -389,11 +388,14 @@ impl TerminalPanel {
             panel._restoration = cx.spawn_in(window, {
                 let workspace = workspace.clone();
                 async move |terminal_panel, cx| {
-                    let restored =
-                        Self::restore_serialized_state(workspace, terminal_panel.clone(), cx)
-                            .await
-                            .log_err()
-                            .unwrap_or(false);
+                    let restored = Self::restore_serialized_state(
+                        workspace.clone(),
+                        terminal_panel.clone(),
+                        cx,
+                    )
+                    .await
+                    .log_err()
+                    .unwrap_or(false);
                     let default_shell_task = terminal_panel
                         .update_in(cx, |terminal_panel, window, cx| {
                             terminal_panel.finish_restoration(restored, window, cx)
@@ -403,6 +405,9 @@ impl TerminalPanel {
                     if let Some(task) = default_shell_task {
                         task.await.log_err();
                     }
+                    Self::delete_closed_terminals(workspace, terminal_panel, cx)
+                        .await
+                        .log_err();
                 }
             });
         })?;
@@ -492,53 +497,6 @@ impl TerminalPanel {
             }
         }
 
-        // Since panels/docks are loaded outside from the workspace, we cleanup here, instead of through the workspace.
-        let cleanup = workspace.update_in(cx, |workspace, window, cx| {
-            let alive_item_ids = terminal_panel.upgrade().map(|terminal_panel| {
-                terminal_panel
-                    .read(cx)
-                    .center
-                    .panes()
-                    .into_iter()
-                    .flat_map(|pane| pane.read(cx).items())
-                    .map(|item| item.item_id().as_u64() as ItemId)
-                    .collect::<Vec<_>>()
-            });
-            alive_item_ids
-                .zip(workspace.database_id())
-                .map(|(alive_item_ids, workspace_id)| {
-                    let cleanup_task =
-                        TerminalView::cleanup(workspace_id, alive_item_ids.clone(), window, cx);
-                    (cleanup_task, alive_item_ids)
-                })
-        })?;
-        if let Some((cleanup_task, alive_item_ids)) = cleanup {
-            cleanup_task.await.log_err();
-            terminal_panel
-                .update(cx, |terminal_panel, cx| {
-                    let terminals_to_reserialize = terminal_panel
-                        .center
-                        .panes()
-                        .into_iter()
-                        .flat_map(|pane| {
-                            pane.read(cx)
-                                .items()
-                                .filter(|item| {
-                                    !alive_item_ids.contains(&(item.item_id().as_u64() as ItemId))
-                                })
-                                .filter_map(|item| item.act_as::<TerminalView>(cx))
-                                .collect::<Vec<_>>()
-                        })
-                        .collect::<Vec<_>>();
-                    for terminal_view in terminals_to_reserialize {
-                        terminal_view.update(cx, |terminal_view, cx| {
-                            terminal_view.mark_needs_serialize(cx)
-                        });
-                    }
-                })
-                .ok();
-        }
-
         let should_focus = workspace
             .update_in(cx, |workspace, window, cx| {
                 !workspace.has_active_modal(window, cx)
@@ -559,6 +517,68 @@ impl TerminalPanel {
                 .ok();
         }
         Ok(restored)
+    }
+
+    /// SOLO: deletes the saved terminals of the workspace that aren't open
+    /// any more, once its center is restored too. The center's terminals and
+    /// the panel's are saved in one table, each side is restored on its own,
+    /// and what one hasn't restored yet must stay.
+    async fn delete_closed_terminals(
+        workspace: WeakEntity<Workspace>,
+        terminal_panel: WeakEntity<Self>,
+        cx: &mut AsyncWindowContext,
+    ) -> Result<()> {
+        while workspace.read_with(cx, |workspace, _| workspace.is_restoring())? {
+            cx.background_executor()
+                .timer(Duration::from_millis(100))
+                .await;
+        }
+        let Some((workspace_id, open)) = workspace.update(cx, |workspace, cx| {
+            workspace
+                .database_id()
+                .zip(Self::open_terminals(&terminal_panel, workspace, cx))
+        })?
+        else {
+            return Ok(());
+        };
+        let open = open
+            .iter()
+            .map(|terminal| terminal.entity_id().as_u64())
+            .collect();
+        cx.update(|_, cx| TerminalView::delete_all_but(open, workspace_id, cx))?
+            .await?;
+        // Saved again: one opened meanwhile was deleted, and one restored may
+        // have been saved over another that had its item id.
+        workspace.update(cx, |workspace, cx| {
+            for terminal in Self::open_terminals(&terminal_panel, workspace, cx)
+                .into_iter()
+                .flatten()
+            {
+                terminal.update(cx, |terminal, cx| terminal.mark_needs_serialize(cx));
+            }
+        })
+    }
+
+    /// The terminals of the panel and of the workspace's center.
+    fn open_terminals(
+        terminal_panel: &WeakEntity<Self>,
+        workspace: &Workspace,
+        cx: &App,
+    ) -> Option<Vec<Entity<TerminalView>>> {
+        let terminal_panel = terminal_panel.upgrade()?;
+        let mut terminals: Vec<_> = terminal_panel
+            .read(cx)
+            .center
+            .panes()
+            .into_iter()
+            .flat_map(|pane| {
+                pane.read(cx)
+                    .items_of_type::<TerminalView>()
+                    .collect::<Vec<_>>()
+            })
+            .collect();
+        terminals.extend(workspace.items_of_type::<TerminalView>(cx));
+        Some(terminals)
     }
 
     fn handle_pane_event(

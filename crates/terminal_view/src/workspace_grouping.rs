@@ -12,7 +12,9 @@
 //!   so, with a button to move it there (opening a tab when there's none);
 //!   one in no folder of its tab also gets a mark on its tab. Nothing moves
 //!   without a click. A folder in several tabs belongs to the one it's the
-//!   first folder of.
+//!   first folder of. Choosing to keep the terminal where it is is saved with
+//!   the terminal, as its title is, so it holds when its host is another one
+//!   after a restart, or it has none.
 //! - A workspace holding unrelated projects (several repositories, say from
 //!   when following the terminal added folders) is offered to be split into
 //!   a tab each, once; its terminals go with their folders, and those in none
@@ -41,7 +43,7 @@ use ui::{Tooltip, prelude::*};
 use util::ResultExt as _;
 use util::i18n::tr;
 use workspace::{
-    MultiWorkspace, OpenMode, ProjectGroupKey, Workspace,
+    ItemId, MultiWorkspace, OpenMode, ProjectGroupKey, Workspace, WorkspaceId,
     item::{ItemEvent, TabContextEntry},
 };
 
@@ -49,6 +51,7 @@ use crate::{
     TerminalView,
     command_blocks::activate_terminal_view,
     follow_working_directory,
+    persistence::TerminalDb,
     split_workspace_modal::{Choice, LooseTerminal, SplitWorkspaceModal},
     terminal_panel::TerminalPanel,
 };
@@ -84,16 +87,17 @@ const PANEL_TIMEOUT: Duration = Duration::from_secs(10);
 /// its tab's folders or the other tabs may have changed.
 const CHECK_INTERVAL: Duration = Duration::from_secs(2);
 
-/// Prefix of the keys remembering, by a terminal's host, where the user
-/// chose to keep it out of; such a terminal outlives Solo.
+/// Prefix of the keys Solo up to 2.5.11 remembered by, with a terminal's
+/// host, where the user chose to keep it out of. Only read since.
 const KEPT_OUT_OF_KEY: &str = "solo_terminal_kept_out_of:";
 
 /// What a terminal's grouping remembers.
 #[derive(Default)]
 pub(crate) struct GroupingState {
     /// Where the user chose not to move it to: the first folder of the tab
-    /// (comparable), or of the tab it would get.
-    kept_out_of: HashSet<PathBuf>,
+    /// (comparable), or of the tab it would get. `None` until what was saved
+    /// is read: nothing is offered before.
+    pub(crate) kept_out_of: Option<HashSet<PathBuf>>,
     /// What it was last checked against.
     checked: Option<CheckKey>,
     /// Where it is when that isn't its tab.
@@ -305,64 +309,166 @@ pub(crate) fn init(cx: &mut App) {
     .detach();
 }
 
-/// Where the user chose to keep the terminal of `view` out of, saved for
-/// its host by [`save_kept_out_of`].
+/// Reads where the user chose to keep the terminal of `view` out of, unless
+/// it was restored with that: a terminal opened for a host an earlier Solo
+/// left running has it from the saved terminal that ran there.
 async fn load_kept_out_of(
     view: &gpui::WeakEntity<TerminalView>,
     cx: &mut gpui::AsyncWindowContext,
 ) {
-    let Some((kvp, key)) = view
+    let host = view
         .update(cx, |view, cx| {
-            let pipe = view.terminal.read(cx).host_pipe()?.to_string();
-            cx.has_global::<db::AppDatabase>().then(|| {
-                (
-                    KeyValueStore::global(cx),
-                    format!("{KEPT_OUT_OF_KEY}{pipe}"),
-                )
-            })
+            if view.grouping.kept_out_of.is_some() {
+                return None;
+            }
+            let host = view
+                .host_pipe(cx)
+                .filter(|_| cx.has_global::<db::AppDatabase>())
+                .map(str::to_string);
+            if host.is_none() {
+                view.grouping.kept_out_of = Some(HashSet::default());
+            }
+            Some((host?, TerminalDb::global(cx), KeyValueStore::global(cx)))
         })
         .ok()
-        .flatten()
-    else {
-        return;
-    };
-    let saved = cx
-        .background_spawn(async move { kvp.read_kvp(&key) })
-        .await
-        .log_err()
         .flatten();
-    let Some(saved) = saved else {
+    let Some((host, db, kvp)) = host else {
         return;
     };
-    view.update(cx, |view, _| {
-        view.grouping.kept_out_of.extend(
-            saved
-                .lines()
-                .filter(|line| !line.is_empty())
-                .map(PathBuf::from),
-        );
+    let kept_out_of = cx
+        .background_spawn(async move { kept_out_of_for_host(&host, &db, &kvp) })
+        .await;
+    view.update(cx, |view, cx| {
+        let found = !kept_out_of.is_empty();
+        view.grouping.kept_out_of = Some(kept_out_of);
+        if found {
+            // With this terminal from now on.
+            view.mark_needs_serialize(cx);
+        }
     })
     .ok();
 }
 
-fn save_kept_out_of(view: &TerminalView, cx: &App) {
-    let Some(pipe) = view.terminal.read(cx).host_pipe() else {
-        return;
-    };
-    if !cx.has_global::<db::AppDatabase>() {
-        return;
+/// Where the user chose to keep the saved terminals of the open workspaces
+/// out of.
+#[derive(Default)]
+struct SavedKeptOutOf(HashMap<EntityId, HashMap<ItemId, HashSet<PathBuf>>>);
+
+impl Global for SavedKeptOutOf {}
+
+/// Where the user chose to keep the saved terminal `item_id` of `workspace`
+/// out of. Those of all its terminals are read when the first is restored:
+/// item ids are used again after a restart, so that one may be saved over
+/// another that isn't restored yet.
+pub(crate) fn saved_kept_out_of(
+    item_id: ItemId,
+    workspace_id: WorkspaceId,
+    workspace: &gpui::WeakEntity<Workspace>,
+    cx: &mut App,
+) -> HashSet<PathBuf> {
+    let restored = workspace.entity_id();
+    if !cx
+        .default_global::<SavedKeptOutOf>()
+        .0
+        .contains_key(&restored)
+    {
+        let saved = all_saved_kept_out_of(workspace_id, cx);
+        cx.default_global::<SavedKeptOutOf>()
+            .0
+            .insert(restored, saved);
+        if let Some(workspace) = workspace.upgrade() {
+            cx.observe_release(&workspace, move |_, cx| {
+                cx.default_global::<SavedKeptOutOf>().0.remove(&restored);
+            })
+            .detach();
+        }
     }
+    cx.default_global::<SavedKeptOutOf>()
+        .0
+        .get(&restored)
+        .and_then(|saved| saved.get(&item_id))
+        .cloned()
+        .unwrap_or_default()
+}
+
+fn all_saved_kept_out_of(
+    workspace_id: WorkspaceId,
+    cx: &App,
+) -> HashMap<ItemId, HashSet<PathBuf>> {
+    let db = TerminalDb::global(cx);
     let kvp = KeyValueStore::global(cx);
-    let key = format!("{KEPT_OUT_OF_KEY}{pipe}");
-    let value = view
-        .grouping
-        .kept_out_of
+    db.all_kept_out_of(workspace_id)
+        .log_err()
+        .unwrap_or_default()
+        .into_iter()
+        .map(|(item_id, host, saved)| {
+            let mut kept_out_of = host
+                .filter(|host| !host.is_empty())
+                .map(|host| kept_out_of_for_host(&host, &db, &kvp))
+                .unwrap_or_default();
+            kept_out_of.extend(kept_out_of_from_text(&saved.unwrap_or_default()));
+            (item_id, kept_out_of)
+        })
+        .collect()
+}
+
+/// Where the user chose to keep the terminal that ran in `host` out of: saved
+/// with it, or for its host by Solo up to 2.5.11.
+fn kept_out_of_for_host(host: &str, db: &TerminalDb, kvp: &KeyValueStore) -> HashSet<PathBuf> {
+    let with_terminals = db.kept_out_of_for_host(host).log_err().unwrap_or_default();
+    let before = kvp
+        .read_kvp(&format!("{KEPT_OUT_OF_KEY}{host}"))
+        .log_err()
+        .flatten();
+    with_terminals
         .iter()
-        .map(|path| path.to_string_lossy().into_owned())
-        .collect::<Vec<_>>()
-        .join("\n");
-    cx.background_spawn(async move { kvp.write_kvp(key, value).await.log_err() })
-        .detach();
+        .chain(&before)
+        .flat_map(|saved| kept_out_of_from_text(saved))
+        .collect()
+}
+
+fn kept_out_of_from_text(text: &str) -> impl Iterator<Item = PathBuf> + '_ {
+    text.lines()
+        .filter(|line| !line.is_empty())
+        .map(PathBuf::from)
+}
+
+/// `kept_out_of` as saved, a folder a line; `None` when there are none.
+pub(crate) fn kept_out_of_to_text(kept_out_of: &HashSet<PathBuf>) -> Option<String> {
+    let folders: Vec<_> = kept_out_of
+        .iter()
+        .map(|path| path.to_string_lossy())
+        .collect();
+    (!folders.is_empty()).then(|| folders.join("\n"))
+}
+
+/// Deletes what Solo up to 2.5.11 saved for terminal hosts nothing needs any
+/// more: they're not among the `running` ones, and no saved terminal ran in
+/// them. One in a tab not opened yet did, and takes it over when it's
+/// restored.
+#[cfg(any(windows, test))]
+pub(crate) async fn forget_gone_hosts(
+    running: Vec<String>,
+    db: &TerminalDb,
+    kvp: &KeyValueStore,
+) -> anyhow::Result<()> {
+    let keys = kvp.select_bound::<&str, String>(
+        "SELECT key FROM kv_store WHERE instr(key, ?) = 1",
+    )?(KEPT_OUT_OF_KEY)?;
+    if keys.is_empty() {
+        return Ok(());
+    }
+    let mut needed: HashSet<String> = db.terminal_hosts()?.into_iter().collect();
+    needed.extend(running);
+    for key in keys {
+        if key
+            .strip_prefix(KEPT_OUT_OF_KEY)
+            .is_some_and(|host| !needed.contains(host))
+        {
+            kvp.delete_kvp(key).await?;
+        }
+    }
+    Ok(())
 }
 
 /// A folder of a workspace, and the repository it's in.
@@ -711,6 +817,9 @@ pub(crate) fn check(view: &mut TerminalView, window: &mut Window, cx: &mut Conte
     if !cx.has_global::<SettingsStore>() {
         return;
     }
+    let Some(kept_out_of) = view.grouping.kept_out_of.clone() else {
+        return;
+    };
     let context = (!TerminalSettings::get_global(cx).follow_working_directory
         && view.terminal.read(cx).task().is_none())
     .then(|| Some((placement_directory(view, cx)?, tab_context(view, cx)?)))
@@ -729,13 +838,12 @@ pub(crate) fn check(view: &mut TerminalView, window: &mut Window, cx: &mut Conte
             .iter()
             .map(|destination| destination.paths.clone())
             .collect(),
-        kept: view.grouping.kept_out_of.len(),
+        kept: kept_out_of.len(),
     };
     if view.grouping.checked.as_ref() == Some(&key) {
         return;
     }
     view.grouping.checked = Some(key.clone());
-    let kept_out_of = view.grouping.kept_out_of.clone();
     cx.spawn_in(window, async move |view, cx| {
         let home = paths::home_dir().clone();
         let misplaced = misplaced(
@@ -875,12 +983,14 @@ impl TerminalView {
         else {
             return;
         };
-        self.grouping.kept_out_of.insert(path);
-        save_kept_out_of(self, cx);
+        self.grouping
+            .kept_out_of
+            .get_or_insert_default()
+            .insert(path);
         if let Some(misplaced) = self.grouping.misplaced.as_mut() {
             misplaced.kept = true;
         }
-        cx.emit(ItemEvent::UpdateTab);
+        self.mark_needs_serialize(cx);
         cx.notify();
     }
 
@@ -2554,6 +2664,1042 @@ mod tests {
 
             assert!(holds(&filled, &codex, cx));
             assert!(holds(&filled, &shell, cx));
+        }
+    }
+
+    // SOLO: a terminal the user chose to keep in its tab, after Solo
+    // restarts.
+    mod keep_here {
+        use super::*;
+        use crate::{HeldForTest, HostForTest, persistence::TerminalDb};
+        use db::sqlez::domain::Domain;
+        use futures::channel::oneshot;
+        use gpui::WindowHandle;
+        use pretty_assertions::assert_eq;
+        use task::RevealStrategy;
+        use terminal::Terminal;
+        use workspace::{AppState, OpenResult, WorkspaceDb};
+
+        /// A computer with three projects and Solo's data.
+        struct Computer {
+            app_state: Arc<AppState>,
+            /// The projects, on disk too: real shells start in them.
+            root: tempfile::TempDir,
+        }
+
+        /// Solo running, with a tab of godot_engine and one of leanclr-godot.
+        struct Solo {
+            window: WindowHandle<MultiWorkspace>,
+            /// The tab of godot_engine, and its terminal panel.
+            workspace: Entity<Workspace>,
+            panel: Entity<TerminalPanel>,
+            /// The tab of leanclr-godot, and its terminal panel.
+            other_workspace: Entity<Workspace>,
+            other_panel: Entity<TerminalPanel>,
+        }
+
+        /// Solo starting, with a saved terminal of godot_engine's tab yet to
+        /// be restored.
+        struct Starting {
+            tab: gpui::Task<anyhow::Result<OpenResult>>,
+            panel: Entity<TerminalPanel>,
+            restore: oneshot::Sender<()>,
+        }
+
+        /// The table of saved terminals up to Solo 2.5.11.
+        struct OlderTerminalDb;
+
+        impl Domain for OlderTerminalDb {
+            const NAME: &str = TerminalDb::NAME;
+            const MIGRATIONS: &[&str] = TerminalDb::MIGRATIONS.split_at(6).0;
+        }
+
+        fn pipe(name: &str) -> String {
+            format!(
+                r"\\.\pipe\solo-terminal-test-keep-{name}-{}",
+                std::process::id()
+            )
+        }
+
+        /// The shell of `terminal` shows its prompt in `directory`.
+        fn prompt(terminal: &Entity<Terminal>, directory: &Path, cx: &mut TestAppContext) {
+            let directory = directory.to_string_lossy().replace('\\', "/");
+            let output = format!(
+                "\x1b]7;file:///{}\x07\x1b]133;A\x07",
+                directory.trim_start_matches('/')
+            );
+            terminal.update(cx, |terminal, cx| {
+                terminal.write_raw_output(output.as_bytes(), cx)
+            });
+        }
+
+        impl Computer {
+            async fn new(cx: &mut TestAppContext) -> Self {
+                cx.executor().allow_parking();
+                let root = tempfile::tempdir().unwrap();
+                for project in ["godot_engine", "leanclr-godot", "solo"] {
+                    std::fs::create_dir(root.path().join(project)).unwrap();
+                }
+                let app_state = cx.update(|cx| {
+                    cx.set_global(db::AppDatabase::test_new());
+                    let mut store = SettingsStore::test(cx);
+                    store.update_user_settings(cx, |settings| {
+                        let terminal = settings.terminal.get_or_insert_default();
+                        terminal.starts_open = Some(false);
+                        // One that doesn't report its directory itself.
+                        terminal.project.shell = Some(settings::Shell::Program(
+                            if cfg!(windows) { "cmd.exe" } else { "/bin/sh" }.to_string(),
+                        ));
+                    });
+                    cx.set_global(store);
+                    let app_state = AppState::test(cx);
+                    editor::init(cx);
+                    app_state
+                });
+                // Not the first time Solo runs with workspace tabs.
+                cx.update(|cx| KeyValueStore::global(cx))
+                    .write_kvp(GROUPED_KEY.to_string(), "1".to_string())
+                    .await
+                    .unwrap();
+                cx.update(crate::init);
+                app_state
+                    .fs
+                    .as_fake()
+                    .insert_tree(
+                        root.path(),
+                        json!({
+                            "godot_engine": { ".git": {} },
+                            "leanclr-godot": { ".git": {} },
+                            "solo": { ".git": {} },
+                        }),
+                    )
+                    .await;
+                Self { app_state, root }
+            }
+
+            fn project(&self, name: &str) -> PathBuf {
+                self.root.path().join(name)
+            }
+
+            /// What Solo up to 2.5.11 saved for the terminal host `pipe` when
+            /// the user chose to keep its terminal out of `project`.
+            async fn save_as_before(&self, pipe: &str, project: &str, cx: &mut TestAppContext) {
+                let folder = comparable(&self.project(project));
+                cx.update(|cx| KeyValueStore::global(cx))
+                    .write_kvp(
+                        format!("solo_terminal_kept_out_of:{pipe}"),
+                        folder.to_string_lossy().into_owned(),
+                    )
+                    .await
+                    .unwrap();
+            }
+
+            fn open_tab(
+                &self,
+                project: &str,
+                window: Option<WindowHandle<MultiWorkspace>>,
+                cx: &mut TestAppContext,
+            ) -> gpui::Task<anyhow::Result<OpenResult>> {
+                let mode = if window.is_some() {
+                    OpenMode::Add
+                } else {
+                    OpenMode::Activate
+                };
+                cx.update(|cx| {
+                    Workspace::new_local(
+                        vec![self.project(project)],
+                        self.app_state.clone(),
+                        window,
+                        None,
+                        None,
+                        mode,
+                        cx,
+                    )
+                })
+            }
+
+            /// The hosts Solo up to 2.5.11 saved a choice for.
+            fn hosts_saved_before(&self, cx: &mut TestAppContext) -> Vec<String> {
+                cx.update(|cx| KeyValueStore::global(cx))
+                    .select::<String>("SELECT key FROM kv_store ORDER BY key")
+                    .unwrap()()
+                .unwrap()
+                .into_iter()
+                .filter_map(|key| {
+                    key.strip_prefix("solo_terminal_kept_out_of:")
+                        .map(str::to_string)
+                })
+                .collect()
+            }
+
+            /// As Solo does a moment after it started, while the hosts
+            /// `running` run.
+            async fn forget_gone_hosts(&self, running: &[String], cx: &mut TestAppContext) {
+                let (db, kvp) =
+                    cx.update(|cx| (TerminalDb::global(cx), KeyValueStore::global(cx)));
+                forget_gone_hosts(running.to_vec(), &db, &kvp)
+                    .await
+                    .unwrap();
+            }
+
+            /// Starts Solo, as [`Self::start_watching`] does.
+            async fn start(&self, host: Option<&str>, cx: &mut TestAppContext) -> Solo {
+                self.start_watching(host, &mut |_| {}, cx).await
+            }
+
+            /// Starts Solo, whose terminals run in terminal hosts named after
+            /// `host` (or hold their consoles themselves), calling `watch` all the
+            /// while it restores them.
+            async fn start_watching(
+                &self,
+                host: Option<&str>,
+                watch: &mut dyn FnMut(&mut TestAppContext),
+                cx: &mut TestAppContext,
+            ) -> Solo {
+                cx.update(|cx| cx.set_global(HostForTest::new(host.map(str::to_string))));
+                let tab = self.open_tab("godot_engine", None, cx).await.unwrap();
+                let other = self
+                    .open_tab("leanclr-godot", Some(tab.window), cx)
+                    .await
+                    .unwrap();
+                let other_panel = load_panel(other.window, &other.workspace, cx).await;
+                // Last, so that `watch` sees it restore its terminals.
+                let panel = load_panel(tab.window, &tab.workspace, cx).await;
+                let solo = Solo {
+                    window: tab.window,
+                    workspace: tab.workspace,
+                    panel,
+                    other_workspace: other.workspace,
+                    other_panel,
+                };
+                solo.wait_until_restored(watch, cx);
+                solo
+            }
+
+            /// Starts Solo up to where it has restored the terminals of
+            /// godot_engine's tab except the saved one `held`.
+            async fn start_all_but(
+                &self,
+                host: &str,
+                held: ItemId,
+                cx: &mut TestAppContext,
+            ) -> Starting {
+                let saved_before = self.saved_terminals(cx);
+                assert!(saved_before.contains(&held));
+                let (restore, restored) = oneshot::channel();
+                cx.update(|cx| {
+                    cx.set_global(HostForTest::new(Some(host.to_string())));
+                    cx.default_global::<HeldForTest>().0.insert(held, restored);
+                });
+                let tab = self.open_tab("godot_engine", None, cx);
+                let (window, workspace) = wait_for("no window opened", cx, |cx| {
+                    let window = cx
+                        .windows()
+                        .into_iter()
+                        .find_map(|window| window.downcast::<MultiWorkspace>())?;
+                    let workspace = window
+                        .read_with(cx, |multi_workspace, _| multi_workspace.workspace().clone())
+                        .ok()?;
+                    Some((window, workspace))
+                });
+                let panel = load_panel(window, &workspace, cx).await;
+                wait_for("the other terminals weren't restored", cx, |cx| {
+                    self.saved_terminals(cx)
+                        .iter()
+                        .any(|item_id| !saved_before.contains(item_id))
+                        .then_some(())
+                });
+                // What Solo does after restoring them.
+                for _ in 0..5 {
+                    cx.executor().advance_clock(Duration::from_millis(200));
+                    cx.run_until_parked();
+                }
+                Starting {
+                    tab,
+                    panel,
+                    restore,
+                }
+            }
+
+            /// The item ids of the saved terminals.
+            fn saved_terminals(&self, cx: &mut TestAppContext) -> Vec<ItemId> {
+                cx.update(|cx| TerminalDb::global(cx))
+                    .select::<ItemId>("SELECT item_id FROM terminals ORDER BY item_id")
+                    .unwrap()()
+                .unwrap()
+            }
+        }
+
+        impl Starting {
+            /// Restores the terminal left, and the other tab.
+            async fn finish(self, computer: &Computer, cx: &mut TestAppContext) -> Solo {
+                self.restore.send(()).unwrap();
+                let tab = self.tab.await.unwrap();
+                let other = computer
+                    .open_tab("leanclr-godot", Some(tab.window), cx)
+                    .await
+                    .unwrap();
+                let other_panel = load_panel(other.window, &other.workspace, cx).await;
+                let solo = Solo {
+                    window: tab.window,
+                    workspace: tab.workspace,
+                    panel: self.panel,
+                    other_workspace: other.workspace,
+                    other_panel,
+                };
+                solo.wait_until_restored(&mut |_| {}, cx);
+                solo
+            }
+        }
+
+        /// Loads the terminal panel of a tab, as Solo does for a new one.
+        async fn load_panel(
+            window: WindowHandle<MultiWorkspace>,
+            workspace: &Entity<Workspace>,
+            cx: &mut TestAppContext,
+        ) -> Entity<TerminalPanel> {
+            window
+                .update(cx, |_, window, cx| {
+                    let workspace = workspace.downgrade();
+                    window.spawn(cx, async move |cx| {
+                        let panel = TerminalPanel::load(workspace.clone(), cx.clone()).await?;
+                        workspace.update_in(cx, |workspace, window, cx| {
+                            workspace.add_panel(panel.clone(), window, cx)
+                        })?;
+                        anyhow::Ok(panel)
+                    })
+                })
+                .unwrap()
+                .await
+                .unwrap()
+        }
+
+        /// In real time: the shells start on their own.
+        fn wait_for<T>(
+            failure: &str,
+            cx: &mut TestAppContext,
+            mut get: impl FnMut(&mut TestAppContext) -> Option<T>,
+        ) -> T {
+            for _ in 0..200 {
+                cx.run_until_parked();
+                if let Some(result) = get(cx) {
+                    return result;
+                }
+                std::thread::sleep(Duration::from_millis(50));
+            }
+            panic!("{failure}");
+        }
+
+        impl Solo {
+            /// Waits for the saved terminals, calling `watch` all the while.
+            fn wait_until_restored(
+                &self,
+                watch: &mut dyn FnMut(&mut TestAppContext),
+                cx: &mut TestAppContext,
+            ) {
+                for _ in 0..200 {
+                    while cx.executor().tick() {
+                        assert!(!self.shows_bar(cx), "offered while restoring");
+                        watch(cx);
+                    }
+                    let restored = [&self.panel, &self.other_panel]
+                        .into_iter()
+                        .all(|panel| panel.read_with(cx, |panel, _| !panel.restoring));
+                    if restored {
+                        return;
+                    }
+                    // Real time: the shells start on their own.
+                    std::thread::sleep(Duration::from_millis(50));
+                }
+                panic!("the terminals weren't restored");
+            }
+
+            async fn open_terminal(&self, directory: PathBuf, cx: &mut TestAppContext) {
+                self.window
+                    .update(cx, |_, window, cx| {
+                        self.panel.update(cx, |panel, cx| {
+                            panel.add_terminal_shell(
+                                false,
+                                Some(directory),
+                                RevealStrategy::Never,
+                                window,
+                                cx,
+                            )
+                        })
+                    })
+                    .unwrap()
+                    .await
+                    .unwrap();
+            }
+
+            /// Opens a terminal among the editors of godot_engine's tab.
+            async fn open_center_terminal(&self, directory: PathBuf, cx: &mut TestAppContext) {
+                self.window
+                    .update(cx, |_, window, cx| {
+                        self.workspace.update(cx, |workspace, cx| {
+                            TerminalPanel::add_center_terminal(
+                                workspace,
+                                window,
+                                cx,
+                                move |project, cx| {
+                                    project.create_terminal_shell(Some(directory), cx)
+                                },
+                            )
+                        })
+                    })
+                    .unwrap()
+                    .await
+                    .unwrap();
+            }
+
+            /// Opens a terminal named `title`, in the center or the terminal
+            /// panel, which the user keeps there once it's in `directory`.
+            async fn open_kept(
+                &self,
+                title: &str,
+                in_center: bool,
+                directory: &Path,
+                cx: &mut TestAppContext,
+            ) {
+                let before = self.terminals(cx);
+                if in_center {
+                    self.open_center_terminal(directory.to_path_buf(), cx).await;
+                } else {
+                    self.open_terminal(directory.to_path_buf(), cx).await;
+                }
+                let view = self
+                    .terminals(cx)
+                    .into_iter()
+                    .find(|view| !before.contains(view))
+                    .expect("a new terminal");
+                view.update(cx, |view, cx| {
+                    view.set_custom_title(Some(title.to_string()), cx)
+                });
+                assert!(self.is_offered(title, directory, cx));
+                view.update(cx, |view, cx| view.keep_here(cx));
+                assert!(!self.is_offered(title, directory, cx));
+            }
+
+            /// The terminals of both tabs.
+            fn terminals(&self, cx: &mut TestAppContext) -> Vec<Entity<TerminalView>> {
+                cx.update(|cx| {
+                    [&self.workspace, &self.other_workspace]
+                        .into_iter()
+                        .flat_map(|workspace| {
+                            crate::command_blocks::terminal_views(workspace, cx)
+                        })
+                        .collect()
+                })
+            }
+
+            /// Their names, which the user gave them.
+            fn titles(&self, cx: &mut TestAppContext) -> Vec<Option<String>> {
+                let mut titles: Vec<_> = self
+                    .terminals(cx)
+                    .iter()
+                    .map(|view| view.read_with(cx, |view, _| view.custom_title.clone()))
+                    .collect();
+                titles.sort();
+                titles
+            }
+
+            fn titled(&self, title: &str, cx: &mut TestAppContext) -> Entity<TerminalView> {
+                self.terminals(cx)
+                    .into_iter()
+                    .find(|view| {
+                        view.read_with(cx, |view, _| view.custom_title.as_deref() == Some(title))
+                    })
+                    .unwrap_or_else(|| panic!("no terminal named {title}"))
+            }
+
+            /// Whether Solo offers to move the terminal named `title` once
+            /// its shell is in `directory`.
+            fn is_offered(&self, title: &str, directory: &Path, cx: &mut TestAppContext) -> bool {
+                let view = self.titled(title, cx);
+                let terminal = view.read_with(cx, |view, _| view.terminal.clone());
+                prompt(&terminal, directory, cx);
+                self.bar_showed_within(Duration::from_secs(5), cx);
+                view.update(cx, |view, cx| view.render_misplaced_bar(cx).is_some())
+            }
+
+            /// Moves the terminal named `title` to leanclr-godot's tab.
+            fn move_to_the_other_tab(&self, title: &str, cx: &mut TestAppContext) {
+                let view = self.titled(title, cx);
+                let multi_workspace = self.window.root(cx).unwrap();
+                let destination = Destination {
+                    key: None,
+                    paths: Vec::new(),
+                    workspace: Some(self.other_workspace.clone()),
+                };
+                self.window
+                    .update(cx, |_, window, cx| {
+                        move_terminal(view, multi_workspace, destination, false, window, cx)
+                    })
+                    .unwrap();
+                self.bar_showed_within(Duration::from_secs(1), cx);
+            }
+
+            fn is_in_the_other_tab(&self, title: &str, cx: &mut TestAppContext) -> bool {
+                self.titled(title, cx)
+                    .read_with(cx, |view, _| view.workspace.upgrade())
+                    .is_some_and(|workspace| workspace == self.other_workspace)
+            }
+
+            fn terminal(&self, cx: &mut TestAppContext) -> Entity<TerminalView> {
+                let [terminal] = self.terminals(cx).try_into().expect("one terminal");
+                terminal
+            }
+
+            /// The terminals' shells show their prompt in `directory`.
+            fn prompt(&self, directory: &Path, cx: &mut TestAppContext) {
+                for view in self.terminals(cx) {
+                    let terminal = view.read_with(cx, |view, _| view.terminal.clone());
+                    prompt(&terminal, directory, cx);
+                }
+            }
+
+            fn shows_bar(&self, cx: &mut TestAppContext) -> bool {
+                self.terminals(cx).iter().any(|view| {
+                    view.update(cx, |view, cx| view.render_misplaced_bar(cx).is_some())
+                })
+            }
+
+            fn shows_mark(&self, cx: &mut TestAppContext) -> bool {
+                self.terminals(cx).iter().any(|view| {
+                    view.read_with(cx, |view, cx| view.render_misplaced_mark(cx).is_some())
+                })
+            }
+
+            /// Lets `duration` pass; whether a terminal had the bar at any
+            /// moment, even one too short to be drawn.
+            fn bar_showed_within(&self, duration: Duration, cx: &mut TestAppContext) -> bool {
+                let mut showed = false;
+                let mut left = duration;
+                loop {
+                    while cx.executor().tick() {
+                        showed |= self.shows_bar(cx);
+                    }
+                    if left.is_zero() {
+                        return showed;
+                    }
+                    let step = left.min(Duration::from_millis(500));
+                    cx.executor().advance_clock(step);
+                    left -= step;
+                }
+            }
+
+            /// The terminal's shell shows its prompt in `directory`, where
+            /// Solo offers to move the terminal.
+            fn assert_offered_in(&self, directory: &Path, cx: &mut TestAppContext) {
+                self.prompt(directory, cx);
+                self.bar_showed_within(Duration::from_secs(5), cx);
+                assert!(self.shows_bar(cx), "it offers to move the terminal");
+                assert!(self.shows_mark(cx), "its tab is marked");
+            }
+
+            /// The terminal's shell shows its prompt in `directory`, where
+            /// the user chose to keep the terminal.
+            fn assert_kept_in(&self, directory: &Path, cx: &mut TestAppContext) {
+                self.prompt(directory, cx);
+                let showed = self.bar_showed_within(Duration::from_secs(5), cx);
+                assert!(!showed, "it offered to move a terminal kept here");
+                assert!(!self.shows_mark(cx), "its tab is marked");
+                let terminals = self.terminals(cx);
+                assert!(!terminals.is_empty());
+                for view in terminals {
+                    // It was looked at, and is still known to be elsewhere.
+                    let kept = view.read_with(cx, |view, _| {
+                        view.grouping
+                            .misplaced
+                            .as_ref()
+                            .map(|misplaced| misplaced.kept)
+                    });
+                    assert_eq!(kept, Some(true));
+                }
+            }
+
+            /// The terminal's shell goes from where Solo offers to move the
+            /// terminal back to `directory`, where the user chose to keep it.
+            /// The bar goes once it's looked at there, and stays away.
+            fn assert_kept_again_in(&self, directory: &Path, cx: &mut TestAppContext) {
+                self.prompt(directory, cx);
+                self.bar_showed_within(Duration::from_secs(5), cx);
+                self.assert_kept_in(directory, cx);
+            }
+
+            fn keep_here(&self, cx: &mut TestAppContext) {
+                assert!(self.shows_bar(cx));
+                self.terminal(cx).update(cx, |view, cx| view.keep_here(cx));
+                assert!(!self.shows_bar(cx));
+            }
+
+            /// Opens a terminal for the running host the terminals of this
+            /// Solo run in, as `lone_hosts` does. Its shell is at its prompt
+            /// in `directory` at once, while what was saved is being read.
+            async fn open_for_host(&self, directory: &Path, cx: &mut TestAppContext) {
+                let project = self
+                    .workspace
+                    .read_with(cx, |workspace, _| workspace.project().clone());
+                let terminal = project
+                    .update(cx, |project, cx| {
+                        project.create_terminal_shell(Some(directory.to_path_buf()), cx)
+                    })
+                    .await
+                    .unwrap();
+                prompt(&terminal, directory, cx);
+                cx.run_until_parked();
+                self.window
+                    .update(cx, |_, window, cx| {
+                        let view = cx.new(|cx| {
+                            TerminalView::new(
+                                terminal.clone(),
+                                self.workspace.downgrade(),
+                                self.workspace.read(cx).database_id(),
+                                project.downgrade(),
+                                window,
+                                cx,
+                            )
+                        });
+                        let pane = self.panel.read(cx).active_pane.clone();
+                        pane.update(cx, |pane, cx| {
+                            pane.add_item(Box::new(view), false, false, None, window, cx)
+                        });
+                    })
+                    .unwrap();
+                terminal.update(cx, |_, cx| cx.emit(TerminalEvent::PromptStarted));
+            }
+
+            async fn quit(self, cx: &mut TestAppContext) {
+                self.bar_showed_within(Duration::from_secs(2), cx);
+                let saves = self
+                    .window
+                    .update(cx, |multi_workspace, window, cx| {
+                        let workspaces: Vec<_> = multi_workspace.workspaces().cloned().collect();
+                        workspaces
+                            .into_iter()
+                            .map(|workspace| {
+                                workspace.update(cx, |workspace, cx| {
+                                    workspace.flush_serialization(window, cx)
+                                })
+                            })
+                            .collect::<Vec<_>>()
+                    })
+                    .unwrap();
+                futures::future::join_all(saves).await;
+                self.window
+                    .update(cx, |_, window, _| window.remove_window())
+                    .unwrap();
+                drop(self);
+                cx.run_until_parked();
+            }
+        }
+
+        /// Shut down, restarted or ended when Solo quit, a terminal's host is
+        /// another one each time.
+        #[gpui::test]
+        async fn test_kept_here_when_the_host_changes(cx: &mut TestAppContext) {
+            let computer = Computer::new(cx).await;
+            let leanclr = computer.project("leanclr-godot");
+            let solo = computer.start(Some(&pipe("changes-1")), cx).await;
+            solo.open_terminal(leanclr.clone(), cx).await;
+            solo.assert_offered_in(&leanclr, cx);
+            solo.keep_here(cx);
+            solo.assert_kept_in(&leanclr, cx);
+            solo.quit(cx).await;
+
+            for host in ["changes-2", "changes-3", "changes-4"] {
+                let solo = computer.start(Some(&pipe(host)), cx).await;
+                solo.assert_kept_in(&leanclr, cx);
+                solo.quit(cx).await;
+            }
+            assert!(computer.hosts_saved_before(cx).is_empty());
+        }
+
+        /// A terminal whose host couldn't start holds its console itself.
+        #[gpui::test]
+        async fn test_kept_here_without_a_host(cx: &mut TestAppContext) {
+            let computer = Computer::new(cx).await;
+            let leanclr = computer.project("leanclr-godot");
+            let solo = computer.start(None, cx).await;
+            solo.open_terminal(leanclr.clone(), cx).await;
+            solo.assert_offered_in(&leanclr, cx);
+            solo.keep_here(cx);
+            solo.quit(cx).await;
+
+            for host in [None, Some(pipe("without-1")), None] {
+                let solo = computer.start(host.as_deref(), cx).await;
+                solo.assert_kept_in(&leanclr, cx);
+                solo.quit(cx).await;
+            }
+        }
+
+        #[gpui::test]
+        async fn test_kept_here_when_only_solo_restarts(cx: &mut TestAppContext) {
+            let computer = Computer::new(cx).await;
+            let leanclr = computer.project("leanclr-godot");
+            let host = pipe("same");
+            let solo = computer.start(Some(&host), cx).await;
+            solo.open_terminal(leanclr.clone(), cx).await;
+            solo.assert_offered_in(&leanclr, cx);
+            solo.keep_here(cx);
+            solo.quit(cx).await;
+
+            for _ in 0..2 {
+                let solo = computer.start(Some(&host), cx).await;
+                solo.assert_kept_in(&leanclr, cx);
+                solo.quit(cx).await;
+            }
+        }
+
+        /// The user chose in Solo 2.5.11 or earlier, and the host ended
+        /// before the first start after the update.
+        #[gpui::test]
+        async fn test_kept_here_by_an_older_solo(cx: &mut TestAppContext) {
+            let computer = Computer::new(cx).await;
+            let leanclr = computer.project("leanclr-godot");
+            let solo = computer.start(Some(&pipe("older-1")), cx).await;
+            solo.open_terminal(leanclr.clone(), cx).await;
+            solo.assert_offered_in(&leanclr, cx);
+            computer
+                .save_as_before(&pipe("older-1"), "leanclr-godot", cx)
+                .await;
+            solo.quit(cx).await;
+            // Not in a tab opened yet: what was saved waits for it.
+            computer.forget_gone_hosts(&[], cx).await;
+            assert_eq!(computer.hosts_saved_before(cx), [pipe("older-1")]);
+
+            for host in ["older-2", "older-3", "older-4"] {
+                let solo = computer.start(Some(&pipe(host)), cx).await;
+                solo.assert_kept_in(&leanclr, cx);
+                computer.forget_gone_hosts(&[pipe(host)], cx).await;
+                assert!(computer.hosts_saved_before(cx).is_empty());
+                solo.quit(cx).await;
+            }
+        }
+
+        #[gpui::test]
+        async fn test_kept_here_is_offered_another_project(cx: &mut TestAppContext) {
+            let computer = Computer::new(cx).await;
+            let leanclr = computer.project("leanclr-godot");
+            let other = computer.project("solo");
+            let host = pipe("another");
+            let solo = computer.start(Some(&host), cx).await;
+            solo.open_terminal(leanclr.clone(), cx).await;
+            solo.assert_offered_in(&leanclr, cx);
+            solo.keep_here(cx);
+            solo.assert_offered_in(&other, cx);
+            solo.assert_kept_again_in(&leanclr, cx);
+            solo.quit(cx).await;
+
+            let solo = computer.start(Some(&host), cx).await;
+            solo.assert_kept_in(&leanclr, cx);
+            solo.assert_offered_in(&other, cx);
+            solo.quit(cx).await;
+        }
+
+        #[gpui::test]
+        async fn test_a_closed_bar_shows_again_after_a_restart(cx: &mut TestAppContext) {
+            let computer = Computer::new(cx).await;
+            let leanclr = computer.project("leanclr-godot");
+            let solo = computer.start(Some(&pipe("closed-1")), cx).await;
+            solo.open_terminal(leanclr.clone(), cx).await;
+            solo.assert_offered_in(&leanclr, cx);
+            solo.terminal(cx)
+                .update(cx, |view, cx| view.close_misplaced_bar(cx));
+            assert!(!solo.bar_showed_within(Duration::from_secs(5), cx));
+            solo.quit(cx).await;
+
+            let solo = computer.start(Some(&pipe("closed-2")), cx).await;
+            solo.assert_offered_in(&leanclr, cx);
+            solo.quit(cx).await;
+        }
+
+        /// A terminal opened for a host an earlier Solo left running shows
+        /// its prompt before what was saved for it is read.
+        #[gpui::test]
+        async fn test_nothing_is_offered_before_the_choice_is_read(cx: &mut TestAppContext) {
+            let computer = Computer::new(cx).await;
+            let leanclr = computer.project("leanclr-godot");
+            let host = pipe("read");
+            computer.save_as_before(&host, "leanclr-godot", cx).await;
+            let solo = computer.start(Some(&host), cx).await;
+            solo.open_for_host(&leanclr, cx).await;
+            solo.assert_kept_in(&leanclr, cx);
+            solo.quit(cx).await;
+        }
+
+        /// A host left running whose saved terminal is in a workspace that
+        /// isn't a tab opens in another tab, and stays kept.
+        #[gpui::test]
+        async fn test_kept_here_when_opened_for_its_host(cx: &mut TestAppContext) {
+            let computer = Computer::new(cx).await;
+            let leanclr = computer.project("leanclr-godot");
+            let host = pipe("lone-1");
+            let db = cx.update(|cx| TerminalDb::global(cx));
+            let not_a_tab = db.test_workspace().await.unwrap();
+            db.save_terminal_host(12345, not_a_tab, Some(host.clone()))
+                .await
+                .unwrap();
+            let folder = comparable(&leanclr).to_string_lossy().into_owned();
+            db.save_kept_out_of(12345, not_a_tab, Some(folder))
+                .await
+                .unwrap();
+            let solo = computer.start(Some(&host), cx).await;
+            solo.open_for_host(&leanclr, cx).await;
+            solo.assert_kept_in(&leanclr, cx);
+            solo.quit(cx).await;
+
+            let solo = computer.start(Some(&pipe("lone-2")), cx).await;
+            solo.assert_kept_in(&leanclr, cx);
+            solo.quit(cx).await;
+        }
+
+        /// Terminals both in the center of a tab and in its terminal panel:
+        /// they're saved in one table, and each side is restored on its own.
+        async fn keep_on_both_sides(panel_first: bool, cx: &mut TestAppContext) {
+            let computer = Computer::new(cx).await;
+            let leanclr = computer.project("leanclr-godot");
+            // Not those of the other test: a host is restored once per process.
+            let host = |ix: usize| {
+                let first = if panel_first { "panel" } else { "center" };
+                pipe(&format!("{first}-first-{ix}"))
+            };
+            let mut solo = computer.start(Some(&host(1)), cx).await;
+            solo.open_kept("panel", false, &leanclr, cx).await;
+            solo.open_kept("center", true, &leanclr, cx).await;
+            for ix in 2..=4 {
+                let center = solo.titled("center", cx).entity_id().as_u64();
+                solo.quit(cx).await;
+                solo = if panel_first {
+                    computer
+                        .start_all_but(&host(ix), center, cx)
+                        .await
+                        .finish(&computer, cx)
+                        .await
+                } else {
+                    computer.start(Some(&host(ix)), cx).await
+                };
+                assert_eq!(solo.terminals(cx).len(), 2);
+                solo.assert_kept_in(&leanclr, cx);
+                assert_eq!(
+                    solo.titles(cx),
+                    [Some("center".to_string()), Some("panel".to_string())]
+                );
+                // Only they are saved now, not what they were restored from.
+                let mut open: Vec<_> = solo
+                    .terminals(cx)
+                    .iter()
+                    .map(|view| view.entity_id().as_u64())
+                    .collect();
+                open.sort();
+                assert_eq!(computer.saved_terminals(cx), open);
+            }
+            solo.quit(cx).await;
+        }
+
+        #[gpui::test]
+        async fn test_kept_here_on_both_sides_center_first(cx: &mut TestAppContext) {
+            keep_on_both_sides(false, cx).await;
+        }
+
+        #[gpui::test]
+        async fn test_kept_here_on_both_sides_panel_first(cx: &mut TestAppContext) {
+            keep_on_both_sides(true, cx).await;
+        }
+
+        /// Item ids are used again after a restart: a restored terminal may
+        /// be saved over one that isn't restored yet.
+        #[gpui::test]
+        async fn test_kept_here_with_the_item_id_of_another_terminal(cx: &mut TestAppContext) {
+            let computer = Computer::new(cx).await;
+            let leanclr = computer.project("leanclr-godot");
+            let other = computer.project("solo");
+            let solo = computer.start(Some(&pipe("ids-1")), cx).await;
+            solo.open_kept("first", false, &leanclr, cx).await;
+            solo.open_kept("second", false, &other, cx).await;
+            let second = solo.titled("second", cx).entity_id().as_u64();
+            let workspace_id = solo
+                .workspace
+                .read_with(cx, |workspace, _| workspace.database_id())
+                .unwrap();
+            solo.quit(cx).await;
+
+            let starting = computer.start_all_but(&pipe("ids-2"), second, cx).await;
+            // As if the first had got the item id of the second.
+            let folder = comparable(&leanclr).to_string_lossy().into_owned();
+            cx.update(|cx| TerminalDb::global(cx))
+                .add_kept_out_of(second, workspace_id, folder)
+                .await
+                .unwrap();
+            let solo = starting.finish(&computer, cx).await;
+            assert!(!solo.is_offered("first", &leanclr, cx));
+            assert!(!solo.is_offered("second", &other, cx));
+            assert!(solo.is_offered("first", &other, cx));
+            assert!(
+                solo.is_offered("second", &leanclr, cx),
+                "it was kept out of another terminal's folder"
+            );
+            solo.quit(cx).await;
+        }
+
+        #[gpui::test]
+        async fn test_kept_here_after_it_moved_to_another_tab(cx: &mut TestAppContext) {
+            let computer = Computer::new(cx).await;
+            let other = computer.project("solo");
+            let solo = computer.start(Some(&pipe("moved-1")), cx).await;
+            // A tab left without any gets a new terminal at the next start.
+            solo.open_kept("stays", false, &other, cx).await;
+            solo.open_kept("moved", false, &other, cx).await;
+            solo.move_to_the_other_tab("moved", cx);
+            assert!(solo.is_in_the_other_tab("moved", cx));
+            solo.assert_kept_in(&other, cx);
+            solo.quit(cx).await;
+
+            for host in ["moved-2", "moved-3"] {
+                let solo = computer.start(Some(&pipe(host)), cx).await;
+                assert_eq!(
+                    solo.titles(cx),
+                    [Some("moved".to_string()), Some("stays".to_string())]
+                );
+                assert!(solo.is_in_the_other_tab("moved", cx));
+                assert!(!solo.is_in_the_other_tab("stays", cx));
+                solo.assert_kept_in(&other, cx);
+                solo.quit(cx).await;
+            }
+        }
+
+        /// Solo may crash at any moment while it restores its terminals.
+        #[gpui::test]
+        async fn test_the_choice_is_saved_all_the_while(cx: &mut TestAppContext) {
+            let computer = Computer::new(cx).await;
+            let leanclr = computer.project("leanclr-godot");
+            let solo = computer.start(Some(&pipe("crash-1")), cx).await;
+            solo.open_terminal(leanclr.clone(), cx).await;
+            solo.assert_offered_in(&leanclr, cx);
+            solo.keep_here(cx);
+            solo.quit(cx).await;
+
+            let db = cx.update(|cx| TerminalDb::global(cx));
+            let saved_with = |db: &TerminalDb| {
+                db.select::<u64>("SELECT item_id FROM terminals WHERE kept_out_of IS NOT NULL")
+                    .unwrap()()
+                .unwrap()
+            };
+            let before = saved_with(&db);
+            assert_eq!(before.len(), 1);
+            let solo = computer
+                .start_watching(
+                    Some(&pipe("crash-2")),
+                    &mut |_| assert!(!saved_with(&db).is_empty(), "saved nowhere"),
+                    cx,
+                )
+                .await;
+            // With the restored terminal alone now.
+            let restored = solo.terminal(cx).entity_id().as_u64();
+            assert_eq!(saved_with(&db), [restored]);
+            solo.quit(cx).await;
+        }
+
+        #[gpui::test]
+        async fn test_forgetting_gone_hosts(cx: &mut TestAppContext) {
+            let computer = Computer::new(cx).await;
+            let hosts = ["gone", "not-open", "running"].map(pipe);
+            let [gone, not_open, running] = hosts.clone();
+            for host in &hosts {
+                computer.save_as_before(host, "leanclr-godot", cx).await;
+            }
+            // The terminal of a tab not opened for long.
+            let db = cx.update(|cx| TerminalDb::global(cx));
+            let workspace_id = db.test_workspace().await.unwrap();
+            db.save_terminal_host(12345, workspace_id, Some(not_open.clone()))
+                .await
+                .unwrap();
+            computer
+                .forget_gone_hosts(std::slice::from_ref(&running), cx)
+                .await;
+            assert_eq!(
+                computer.hosts_saved_before(cx),
+                [not_open.clone(), running.clone()]
+            );
+            assert!(!computer.hosts_saved_before(cx).contains(&gone));
+
+            // Nothing is deleted when the saved terminals can't be read.
+            db.write(|connection| connection.exec("DROP TABLE terminals").unwrap()())
+                .await
+                .unwrap();
+            let kvp = cx.update(|cx| KeyValueStore::global(cx));
+            assert!(forget_gone_hosts(Vec::new(), &db, &kvp).await.is_err());
+            assert_eq!(computer.hosts_saved_before(cx), [not_open, running]);
+        }
+
+        /// The first start of this Solo after 2.5.11.
+        #[gpui::test]
+        async fn test_upgrading_the_saved_terminals_of_an_older_solo() {
+            let name = "test_upgrading_the_saved_terminals_of_an_older_solo";
+            let older = db::open_test_db::<(WorkspaceDb, OlderTerminalDb)>(name).await;
+            let workspace_id = older
+                .write(|connection| {
+                    connection.select_row::<WorkspaceId>(
+                        "INSERT INTO workspaces DEFAULT VALUES RETURNING workspace_id",
+                    )?()
+                })
+                .await
+                .unwrap()
+                .unwrap();
+            older
+                .write(move |connection| {
+                    connection.exec_bound::<(ItemId, WorkspaceId, &str, &str)>(
+                        "INSERT INTO terminals (item_id, workspace_id, custom_title, terminal_host)
+                        VALUES (?, ?, ?, ?)",
+                    )?((7, workspace_id, "build", "host"))
+                })
+                .await
+                .unwrap();
+            assert!(older.exec("SELECT kept_out_of FROM terminals").is_err());
+
+            let db = TerminalDb::open_test_db_with_workspaces(name).await;
+            let title = db.get_custom_title(7, workspace_id).unwrap();
+            assert_eq!(title.as_deref(), Some("build"));
+            let host = db.get_terminal_host(7, workspace_id).unwrap();
+            assert_eq!(host.as_deref(), Some("host"));
+            assert_eq!(db.get_kept_out_of(7, workspace_id).unwrap(), None);
+            db.save_kept_out_of(7, workspace_id, Some("/work/solo".to_string()))
+                .await
+                .unwrap();
+            let kept_out_of = db.get_kept_out_of(7, workspace_id).unwrap();
+            assert_eq!(kept_out_of.as_deref(), Some("/work/solo"));
+
+            // Going back to it: it opens the table too.
+            let older = db::open_test_db::<(WorkspaceDb, OlderTerminalDb)>(name).await;
+            let titles = older
+                .select::<String>("SELECT custom_title FROM terminals")
+                .unwrap()()
+            .unwrap();
+            assert_eq!(titles, ["build"]);
+        }
+
+        /// A restored terminal may get the item id of one not restored yet.
+        #[gpui::test]
+        async fn test_adding_to_the_folders_of_another_terminal() {
+            let db = TerminalDb::open_test_db_with_workspaces(
+                "test_adding_to_the_folders_of_another_terminal",
+            )
+            .await;
+            let workspace_id = db.test_workspace().await.unwrap();
+            db.save_kept_out_of(7, workspace_id, Some("/work/solo".to_string()))
+                .await
+                .unwrap();
+            db.add_kept_out_of(7, workspace_id, "/work/godot".to_string())
+                .await
+                .unwrap();
+            db.add_kept_out_of(8, workspace_id, "/work/godot".to_string())
+                .await
+                .unwrap();
+            let saved = |item_id| db.get_kept_out_of(item_id, workspace_id).unwrap();
+            assert_eq!(saved(7).as_deref(), Some("/work/solo\n/work/godot"));
+            assert_eq!(saved(8).as_deref(), Some("/work/godot"));
+            db.save_kept_out_of(7, workspace_id, None).await.unwrap();
+            assert_eq!(saved(7), None);
         }
     }
 }

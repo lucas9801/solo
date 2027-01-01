@@ -459,6 +459,11 @@ impl Domain for TerminalDb {
         sql! (
             ALTER TABLE terminals ADD COLUMN terminal_host TEXT;
         ),
+        // SOLO: the folders the user chose to keep the terminal out of, one
+        // a line, see `workspace_grouping`.
+        sql! (
+            ALTER TABLE terminals ADD COLUMN kept_out_of TEXT;
+        ),
     ];
 }
 
@@ -470,6 +475,14 @@ impl TerminalDb {
     query! {
         pub async fn test_workspace() -> Result<WorkspaceId> {
             INSERT INTO workspaces DEFAULT VALUES RETURNING workspace_id
+        }
+    }
+
+    query! {
+        pub fn get_kept_out_of(item_id: ItemId, workspace_id: WorkspaceId) -> Result<Option<String>> {
+            SELECT kept_out_of
+            FROM terminals
+            WHERE item_id = ? AND workspace_id = ? AND kept_out_of IS NOT NULL
         }
     }
 
@@ -613,6 +626,73 @@ impl TerminalDb {
             SELECT terminal_host
             FROM terminals
             WHERE item_id = ? AND workspace_id = ?
+        }
+    }
+
+    /// SOLO: saves (or, with `None`, clears) the folders the terminal is
+    /// kept out of.
+    pub async fn save_kept_out_of(
+        &self,
+        item_id: ItemId,
+        workspace_id: WorkspaceId,
+        kept_out_of: Option<String>,
+    ) -> Result<()> {
+        self.write(move |conn| {
+            let query = "INSERT INTO terminals (item_id, workspace_id, kept_out_of)
+                VALUES (?1, ?2, ?3)
+                ON CONFLICT (workspace_id, item_id) DO UPDATE SET
+                    kept_out_of = excluded.kept_out_of";
+            let mut statement = Statement::prepare(conn, query)?;
+            let mut next_index = statement.bind(&item_id, 1)?;
+            next_index = statement.bind(&workspace_id, next_index)?;
+            statement.bind(&kept_out_of, next_index)?;
+            statement.exec()
+        })
+        .await
+    }
+
+    /// SOLO: adds to the folders the terminal is kept out of. While a
+    /// workspace's terminals are restored, its row may still be that of a
+    /// saved terminal not restored yet: item ids are used again after a
+    /// restart. That one's folders must stay, in case Solo crashes before
+    /// it's restored. Once all are, each is saved with only its own.
+    pub async fn add_kept_out_of(
+        &self,
+        item_id: ItemId,
+        workspace_id: WorkspaceId,
+        kept_out_of: String,
+    ) -> Result<()> {
+        self.write(move |conn| {
+            let query = "INSERT INTO terminals (item_id, workspace_id, kept_out_of)
+                VALUES (?1, ?2, ?3)
+                ON CONFLICT (workspace_id, item_id) DO UPDATE SET
+                    kept_out_of = coalesce(terminals.kept_out_of || char(10), '')
+                        || excluded.kept_out_of";
+            let mut statement = Statement::prepare(conn, query)?;
+            let mut next_index = statement.bind(&item_id, 1)?;
+            next_index = statement.bind(&workspace_id, next_index)?;
+            statement.bind(&kept_out_of, next_index)?;
+            statement.exec()
+        })
+        .await
+    }
+
+    // SOLO: the saved terminals of a workspace, with their host and the
+    // folders they're kept out of.
+    query! {
+        pub fn all_kept_out_of(workspace_id: WorkspaceId) -> Result<Vec<(ItemId, Option<String>, Option<String>)>> {
+            SELECT item_id, terminal_host, kept_out_of
+            FROM terminals
+            WHERE workspace_id = ?
+        }
+    }
+
+    // SOLO: the folders the saved terminals of a host are kept out of.
+    query! {
+        pub fn kept_out_of_for_host(terminal_host: &str) -> Result<Vec<String>> {
+            SELECT kept_out_of
+            FROM terminals
+            WHERE terminal_host = ? AND kept_out_of IS NOT NULL
         }
     }
 

@@ -139,7 +139,7 @@ use std::{
     hash::Hash,
     path::{Path, PathBuf},
     process::ExitStatus,
-    rc::Rc,
+    rc::{Rc, Weak},
     sync::{
         Arc, LazyLock,
         atomic::{AtomicBool, AtomicUsize},
@@ -1675,7 +1675,8 @@ pub struct Workspace {
     deferred_save_items: Vec<Box<dyn WeakItemHandle>>,
     persisted_recent_navigation_history: Vec<PathBuf>,
     last_active_project_path: Option<ProjectPath>,
-    restoring_workspace: bool,
+    // SOLO: held by what restores the workspace, see `start_restoring`.
+    restoring_workspace: Weak<()>,
 }
 
 impl EventEmitter<Event> for Workspace {}
@@ -2204,7 +2205,7 @@ impl Workspace {
             deferred_save_items: Vec::new(),
             persisted_recent_navigation_history: Vec::new(),
             last_active_project_path: None,
-            restoring_workspace: false,
+            restoring_workspace: Weak::new(),
         }
     }
 
@@ -2424,8 +2425,8 @@ impl Workspace {
             let all_paths_resolved = project_paths.iter().all(|(_, path)| path.is_some());
             let opened_items = window
                 .update(cx, |_, window, cx| {
-                    workspace.update(cx, |_workspace: &mut Workspace, cx| {
-                        open_items(serialized_workspace, project_paths, window, cx)
+                    workspace.update(cx, |workspace: &mut Workspace, cx| {
+                        open_items(workspace, serialized_workspace, project_paths, window, cx)
                     })
                 })?
                 .await
@@ -2967,12 +2968,25 @@ impl Workspace {
     }
 
     pub fn is_restoring(&self) -> bool {
-        self.restoring_workspace
+        self.restoring_workspace.strong_count() > 0
+    }
+
+    /// SOLO: the workspace is being restored until what this returns is
+    /// dropped: also when opening it fails, or is cancelled.
+    fn start_restoring(&mut self) -> Rc<()> {
+        let restoring = self.restoring_workspace.upgrade().unwrap_or_default();
+        self.restoring_workspace = Rc::downgrade(&restoring);
+        restoring
     }
 
     #[cfg(any(test, feature = "test-support"))]
     pub fn set_restoring_workspace(&mut self, restoring: bool) {
-        self.restoring_workspace = restoring;
+        if restoring {
+            // Never dropped: it's being restored until this is called again.
+            std::mem::forget(self.start_restoring());
+        } else {
+            self.restoring_workspace = Weak::new();
+        }
     }
 
     pub fn set_panels_task(&mut self, task: Task<Result<()>>) {
@@ -3263,7 +3277,7 @@ impl Workspace {
     }
 
     fn remember_navigation_history_path(&mut self, project_path: &ProjectPath, cx: &App) -> bool {
-        if self.restoring_workspace {
+        if self.is_restoring() {
             return false;
         }
         let Some(absolute_path) = self.project.read(cx).absolute_path(project_path, cx) else {
@@ -8271,16 +8285,19 @@ impl Workspace {
     }
 
     pub(crate) fn load_workspace(
+        &mut self,
         serialized_workspace: SerializedWorkspace,
         paths_to_open: Vec<Option<ProjectPath>>,
         window: &mut Window,
         cx: &mut Context<Workspace>,
     ) -> Task<Result<Vec<Option<Box<dyn ItemHandle>>>>> {
+        // SOLO: from now on, for the terminal panel to tell that the center
+        // isn't restored yet.
+        let restoring = self.start_restoring();
         cx.spawn_in(window, async move |workspace, cx| {
             let recent_navigation_history = serialized_workspace.recent_navigation_history.clone();
             workspace.update(cx, |workspace, _| {
                 workspace.persisted_recent_navigation_history = recent_navigation_history;
-                workspace.restoring_workspace = true;
             })?;
             let project = workspace.read_with(cx, |workspace, _| workspace.project().clone())?;
 
@@ -8356,7 +8373,7 @@ impl Workspace {
                     });
                 }
 
-                workspace.restoring_workspace = false;
+                drop(restoring);
                 cx.notify();
             })?;
 
@@ -10158,13 +10175,14 @@ fn window_bounds_env_override() -> Option<Bounds<Pixels>> {
 }
 
 fn open_items(
+    workspace: &mut Workspace,
     serialized_workspace: Option<SerializedWorkspace>,
     mut project_paths_to_open: Vec<(PathBuf, Option<ProjectPath>)>,
     window: &mut Window,
     cx: &mut Context<Workspace>,
 ) -> impl 'static + Future<Output = Result<Vec<Option<Result<Box<dyn ItemHandle>>>>>> + use<> {
     let restored_items = serialized_workspace.map(|serialized_workspace| {
-        Workspace::load_workspace(
+        workspace.load_workspace(
             serialized_workspace,
             project_paths_to_open
                 .iter()
@@ -12211,8 +12229,14 @@ pub fn open_workspace_by_id(
         // Restore items from the serialized workspace
         window
             .update(cx, |_, window, cx| {
-                workspace.update(cx, |_workspace, cx| {
-                    open_items(Some(serialized_workspace), Vec::new(), window, cx)
+                workspace.update(cx, |workspace, cx| {
+                    open_items(
+                        workspace,
+                        Some(serialized_workspace),
+                        Vec::new(),
+                        window,
+                        cx,
+                    )
                 })
             })?
             .await?;
@@ -12614,6 +12638,7 @@ async fn open_remote_project_inner(
         return Err(project_path_errors.pop().context("no paths given")?);
     }
 
+    let mut restoring = None;
     let workspace = window.update(cx, |multi_workspace, window, cx| {
         let new_workspace = cx.new(|cx| {
             let mut workspace = Workspace::new(
@@ -12627,6 +12652,9 @@ async fn open_remote_project_inner(
 
             if let Some(ref serialized) = serialized_workspace {
                 workspace.centered_layout = serialized.centered_layout;
+                // SOLO: already now: its panels load before its items are
+                // opened below.
+                restoring = Some(workspace.start_restoring());
             }
 
             workspace
@@ -12671,8 +12699,17 @@ async fn open_remote_project_inner(
     let items = window
         .update(cx, |_, window, cx| {
             window.activate_window();
-            workspace.update(cx, |_workspace, cx| {
-                open_items(serialized_workspace, project_paths_to_open, window, cx)
+            workspace.update(cx, |workspace, cx| {
+                let items = open_items(
+                    workspace,
+                    serialized_workspace,
+                    project_paths_to_open,
+                    window,
+                    cx,
+                );
+                // SOLO: until its saved items are restored, from here on.
+                drop(restoring);
+                items
             })
         })?
         .await?;
@@ -21332,8 +21369,8 @@ mod tests {
             workspace.persisted_recent_navigation_history.clear();
         });
         workspace
-            .update_in(cx, |_, window, cx| {
-                Workspace::load_workspace(serialized_workspace, Vec::new(), window, cx)
+            .update_in(cx, |workspace, window, cx| {
+                workspace.load_workspace(serialized_workspace, Vec::new(), window, cx)
             })
             .await
             .unwrap();
@@ -21346,6 +21383,98 @@ mod tests {
                 PathBuf::from(path!("/project/a.rs")),
             ]
         );
+    }
+
+    /// Starts opening a saved project in a tab of a new window, as a remote
+    /// one is opened.
+    async fn start_opening_remote_project(
+        cx: &mut TestAppContext,
+    ) -> (WindowHandle<MultiWorkspace>, WorkspaceId, Task<Result<()>>) {
+        let fs = FakeFs::new(cx.executor());
+        fs.insert_tree(path!("/project"), json!({})).await;
+        let project = Project::test(fs.clone(), [path!("/project").as_ref()], cx).await;
+        let empty_project = Project::test(fs, [], cx).await;
+        let window =
+            cx.add_window(|window, cx| MultiWorkspace::test_new(empty_project, window, cx));
+        let app_state = window
+            .read_with(cx, |multi_workspace, cx| {
+                multi_workspace.workspace().read(cx).app_state().clone()
+            })
+            .unwrap();
+        let db = cx.update(|cx| WorkspaceDb::global(cx));
+        let workspace_id = db.next_id().await.unwrap();
+        let serialized_workspace = SerializedWorkspace {
+            id: workspace_id,
+            location: SerializedWorkspaceLocation::Local,
+            paths: PathList::new(&[path!("/project")]),
+            identity_paths: None,
+            center_group: SerializedPaneGroup::Pane(SerializedPane::new(Vec::new(), true, 0)),
+            window_bounds: None,
+            centered_layout: false,
+            display: None,
+            docks: Default::default(),
+            session_id: None,
+            bookmarks: Default::default(),
+            breakpoints: Default::default(),
+            user_toolchains: Default::default(),
+            recent_navigation_history: Vec::new(),
+            window_id: None,
+        };
+        let opening = cx.spawn(move |mut cx| async move {
+            open_remote_project_inner(
+                project,
+                vec![PathBuf::from(path!("/project"))],
+                workspace_id,
+                Some(serialized_workspace),
+                app_state,
+                window,
+                None,
+                None,
+                &mut cx,
+            )
+            .await
+            .map(|_| ())
+        });
+        (window, workspace_id, opening)
+    }
+
+    /// The saved workspace the window shows, and whether it's being restored.
+    fn shown_workspace(
+        window: WindowHandle<MultiWorkspace>,
+        cx: &TestAppContext,
+    ) -> (Option<WorkspaceId>, bool) {
+        window
+            .read_with(cx, |multi_workspace, cx| {
+                let workspace = multi_workspace.workspace().read(cx);
+                (workspace.database_id(), workspace.is_restoring())
+            })
+            .unwrap()
+    }
+
+    #[gpui::test]
+    async fn test_workspace_is_not_restoring_once_opening_it_failed(cx: &mut TestAppContext) {
+        init_test(cx);
+        cx.update(|cx| WorkspaceDb::global(cx))
+            .write(|connection| connection.exec("DROP TABLE toolchains").unwrap()())
+            .await
+            .unwrap();
+
+        let (window, workspace_id, opening) = start_opening_remote_project(cx).await;
+        assert!(opening.await.is_err());
+        cx.run_until_parked();
+        assert_eq!(shown_workspace(window, cx), (Some(workspace_id), false));
+    }
+
+    #[gpui::test]
+    async fn test_workspace_is_not_restoring_once_opening_it_is_cancelled(cx: &mut TestAppContext) {
+        init_test(cx);
+        let (window, workspace_id, opening) = start_opening_remote_project(cx).await;
+        while shown_workspace(window, cx) != (Some(workspace_id), true) {
+            assert!(cx.executor().tick(), "it was never being restored");
+        }
+        drop(opening);
+        cx.run_until_parked();
+        assert_eq!(shown_workspace(window, cx), (Some(workspace_id), false));
     }
 
     #[gpui::test]

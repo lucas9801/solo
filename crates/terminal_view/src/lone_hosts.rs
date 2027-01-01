@@ -16,6 +16,7 @@
 //! their tabs, and ends them (unless `terminal.keep_running_on_quit` is on).
 
 use collections::HashSet;
+use db::kvp::KeyValueStore;
 use std::cell::RefCell;
 use std::rc::Rc;
 use std::sync::Arc;
@@ -24,6 +25,8 @@ use gpui::{App, AppContext as _, AsyncApp, Entity, Task, WindowHandle};
 use std::path::PathBuf;
 use std::time::Duration;
 use terminal::RunningHost;
+#[cfg(not(test))]
+use terminal::running_hosts;
 use util::ResultExt as _;
 use util::i18n::tr;
 use util::path_list::{PathList, SerializedPathList};
@@ -51,6 +54,12 @@ const SECOND_LOOK: Duration = Duration::from_secs(60);
 const TAB_RESTORE: Duration = Duration::from_secs(15);
 
 struct LoneTerminalHosts;
+
+/// Those of the test, never the ones of the Solo in use.
+#[cfg(test)]
+fn running_hosts() -> Vec<RunningHost> {
+    tests::RUNNING.with_borrow(|hosts| hosts.clone())
+}
 
 /// Lets quitting ask about, and end, the hosts no terminal uses.
 pub(crate) fn init(cx: &mut App) {
@@ -83,7 +92,7 @@ fn background_programs(cx: &App) -> Task<Vec<BackgroundProgram>> {
     let extra = settings.agent_commands.clone();
     let db = TerminalDb::global(cx);
     cx.background_spawn(async move {
-        let lone: Vec<RunningHost> = terminal::running_hosts()
+        let lone: Vec<RunningHost> = running_hosts()
             .into_iter()
             .filter(|host| host.is_left_alone())
             .collect();
@@ -157,7 +166,7 @@ fn end_background_programs(cx: &mut App) {
         return;
     }
     // Now: Solo is about to go.
-    for host in terminal::running_hosts() {
+    for host in running_hosts() {
         if host.is_left_alone() {
             terminal::end_running_host(&host.pipe).log_err();
         }
@@ -176,6 +185,18 @@ pub fn look_for_lone_terminal_hosts(cx: &mut App) {
         async move |cx| {
             cx.background_executor().timer(FIRST_LOOK).await;
             look(&db, false, &seen, cx).await;
+            let kvp = cx.update(|cx| KeyValueStore::global(cx));
+            cx.background_spawn({
+                let db = db.clone();
+                async move {
+                    let running = running_hosts();
+                    let running = running.into_iter().map(|host| host.pipe).collect();
+                    workspace_grouping::forget_gone_hosts(running, &db, &kvp)
+                        .await
+                        .log_err();
+                }
+            })
+            .await;
             cx.background_executor().timer(SECOND_LOOK).await;
             look(&db, true, &seen, cx).await;
             looked.store(true, Ordering::SeqCst);
@@ -348,7 +369,7 @@ async fn look(
 ) {
     let saved = saved_hosts(db);
     let hosts = cx
-        .background_spawn(async move { terminal::running_hosts() })
+        .background_spawn(async move { running_hosts() })
         .await;
     let lone: Vec<RunningHost> = hosts
         .into_iter()
@@ -403,7 +424,7 @@ async fn look(
                 host.pipe
             );
             // It may have ended meanwhile.
-            if terminal::running_hosts()
+            if running_hosts()
                 .iter()
                 .any(|running| running.pipe == host.pipe && running.is_left_alone())
             {
@@ -600,6 +621,61 @@ fn offer_to_end(hosts: Vec<RunningHost>, cx: &mut App) {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use gpui::TestAppContext;
+
+    thread_local! {
+        /// The hosts that run in this test.
+        pub(super) static RUNNING: RefCell<Vec<RunningHost>> =
+            const { RefCell::new(Vec::new()) };
+    }
+
+    /// What Solo up to 2.5.11 saved for terminal hosts is deleted a moment
+    /// after Solo started, except what's still needed.
+    #[gpui::test]
+    async fn test_starting_forgets_what_was_saved_for_gone_hosts(cx: &mut TestAppContext) {
+        cx.set_global(db::AppDatabase::test_new());
+        let (db, kvp) = cx.update(|cx| (TerminalDb::global(cx), KeyValueStore::global(cx)));
+        for host in ["gone", "not-open", "running"] {
+            kvp.write_kvp(
+                format!("solo_terminal_kept_out_of:{host}"),
+                "/repos/solo".to_string(),
+            )
+            .await
+            .unwrap();
+        }
+        // The terminal of a tab not opened yet.
+        let workspace_id = db.test_workspace().await.unwrap();
+        db.save_terminal_host(12345, workspace_id, Some("not-open".to_string()))
+            .await
+            .unwrap();
+        RUNNING.set(vec![RunningHost {
+            pipe: "running".to_string(),
+            host_pid: 1,
+            terminal_id: None,
+            command_line: "cmd.exe".to_string(),
+            working_directory: None,
+            connected: true,
+            had_client: true,
+            child_pid: None,
+        }]);
+        let hosts_saved = || {
+            kvp.select::<String>(
+                "SELECT substr(key, 27) FROM kv_store
+                WHERE key LIKE 'solo_terminal_kept_out_of:%' ORDER BY key",
+            )
+            .unwrap()()
+            .unwrap()
+        };
+
+        cx.update(look_for_lone_terminal_hosts);
+        cx.executor().advance_clock(Duration::from_secs(4));
+        cx.run_until_parked();
+        assert_eq!(hosts_saved(), ["gone", "not-open", "running"]);
+
+        cx.executor().advance_clock(Duration::from_secs(2));
+        cx.run_until_parked();
+        assert_eq!(hosts_saved(), ["not-open", "running"]);
+    }
 
     fn saved(workspace_id: i64, paths: &[&str]) -> SavedHost {
         SavedHost {

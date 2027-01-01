@@ -220,6 +220,49 @@ fn open_workflows_file(
     }
 }
 
+/// SOLO: the pipes of the terminal hosts new terminals run in, for tests: they
+/// don't start one. Each has its own, as in Solo: `pipe`, `pipe-2`, ...
+#[cfg(test)]
+pub(crate) struct HostForTest {
+    pipe: Option<String>,
+    terminals: std::cell::Cell<usize>,
+}
+
+#[cfg(test)]
+impl HostForTest {
+    pub(crate) fn new(pipe: Option<String>) -> Self {
+        Self {
+            pipe,
+            terminals: Default::default(),
+        }
+    }
+
+    fn next(&self) -> Option<String> {
+        let pipe = self.pipe.as_deref()?;
+        let terminal = self.terminals.get() + 1;
+        self.terminals.set(terminal);
+        Some(if terminal == 1 {
+            pipe.to_string()
+        } else {
+            format!("{pipe}-{terminal}")
+        })
+    }
+}
+
+#[cfg(test)]
+impl gpui::Global for HostForTest {}
+
+/// SOLO: saved terminals that are restored only once told to, for tests of
+/// what is restored first.
+#[cfg(test)]
+#[derive(Default)]
+pub(crate) struct HeldForTest(
+    pub(crate) collections::HashMap<workspace::ItemId, futures::channel::oneshot::Receiver<()>>,
+);
+
+#[cfg(test)]
+impl gpui::Global for HeldForTest {}
+
 pub struct BlockProperties {
     pub height: u8,
     pub render: Box<dyn Send + Fn(&mut BlockContext) -> AnyElement>,
@@ -303,9 +346,9 @@ pub struct TerminalView {
     /// when it connected again to the host still running it: to tell the
     /// agent among what runs under its shell (see `reconnected_agent`).
     reconnected_agent_hint: Option<String>,
-    /// SOLO: as if a terminal host held the console.
+    /// SOLO: as if a terminal host with this pipe held the console.
     #[cfg(test)]
-    pub(crate) hosted_for_test: bool,
+    pub(crate) host_for_test: Option<String>,
     agent_activity: agent_status::AgentActivity,
     /// SOLO: which workspace tab the terminal belongs in.
     grouping: workspace_grouping::GroupingState,
@@ -470,7 +513,7 @@ impl TerminalView {
             }),
             cx.on_app_quit(|terminal_view, cx| {
                 let keep = terminal_view.update_keep_running(cx);
-                if let Some(pipe) = terminal_view.terminal.read(cx).host_pipe() {
+                if let Some(pipe) = terminal_view.host_pipe(cx) {
                     log::debug!("quitting: terminal host {pipe} keeps running: {keep}");
                 }
                 let contents = terminal_view.contents_to_save(cx);
@@ -521,7 +564,7 @@ impl TerminalView {
             saved_host: None,
             reconnected_agent_hint: None,
             #[cfg(test)]
-            hosted_for_test: false,
+            host_for_test: cx.try_global::<HostForTest>().and_then(HostForTest::next),
             agent_activity: Default::default(),
             grouping: Default::default(),
             restored_at_startup: false,
@@ -757,6 +800,19 @@ impl TerminalView {
             cx.background_spawn(async move { contents.write().log_err() })
                 .await;
         });
+    }
+
+    /// SOLO: deletes the saved terminals of the workspace but those `open`.
+    pub(crate) fn delete_all_but(
+        open: Vec<workspace::ItemId>,
+        workspace_id: WorkspaceId,
+        cx: &mut App,
+    ) -> Task<anyhow::Result<()>> {
+        let db = TerminalDb::global(cx);
+        let restore_contents = TerminalSettings::get_global(cx).restore_contents;
+        cx.background_spawn(async move { session_contents::delete_stale(restore_contents) })
+            .detach();
+        delete_unloaded_items(open, workspace_id, "terminals", &db, cx)
     }
 
     pub(crate) fn mark_needs_serialize(&mut self, cx: &mut Context<Self>) {
@@ -1621,18 +1677,22 @@ impl TerminalView {
     /// SOLO: whether a terminal host holds the terminal's console, so what
     /// runs in it can outlive Solo.
     pub(crate) fn has_host(&self, cx: &App) -> bool {
+        self.host_pipe(cx).is_some()
+    }
+
+    /// SOLO: the pipe of the terminal host holding the terminal's console.
+    pub(crate) fn host_pipe<'a>(&'a self, cx: &'a App) -> Option<&'a str> {
         #[cfg(test)]
-        if self.hosted_for_test {
-            return true;
+        if self.host_for_test.is_some() {
+            return self.host_for_test.as_deref();
         }
-        self.terminal.read(cx).host_pipe().is_some()
+        self.terminal.read(cx).host_pipe()
     }
 
     /// SOLO: whether the terminal uses the terminal host `pipe`: its own, or
     /// the one of the saved terminal it was restored from.
     pub(crate) fn uses_host(&self, pipe: &str, cx: &App) -> bool {
-        self.saved_host.as_deref() == Some(pipe)
-            || self.terminal.read(cx).host_pipe() == Some(pipe)
+        self.saved_host.as_deref() == Some(pipe) || self.host_pipe(cx) == Some(pipe)
     }
 
     /// SOLO: the terminal moves to `workspace`, another tab of the window.
@@ -2808,17 +2868,16 @@ impl SerializableItem for TerminalView {
         "Terminal"
     }
 
+    // SOLO: not here: the workspace knows only of the terminals in its center,
+    // and the terminal panel may not have read those it has to restore yet. It
+    // deletes the closed ones of both, see `TerminalPanel`.
     fn cleanup(
-        workspace_id: WorkspaceId,
-        alive_items: Vec<workspace::ItemId>,
+        _workspace_id: WorkspaceId,
+        _alive_items: Vec<workspace::ItemId>,
         _window: &mut Window,
-        cx: &mut App,
+        _cx: &mut App,
     ) -> Task<anyhow::Result<()>> {
-        let db = TerminalDb::global(cx);
-        let restore_contents = TerminalSettings::get_global(cx).restore_contents;
-        cx.background_spawn(async move { session_contents::delete_stale(restore_contents) })
-            .detach();
-        delete_unloaded_items(alive_items, workspace_id, "terminals", &db, cx)
+        Task::ready(Ok(()))
     }
 
     fn serialize(
@@ -2840,7 +2899,13 @@ impl SerializableItem for TerminalView {
         let workspace_id = self.workspace_id?;
         let cwd = terminal.working_directory();
         let custom_title = self.custom_title.clone();
-        let host = terminal.host_pipe().map(str::to_string);
+        let host = self.host_pipe(cx).map(str::to_string);
+        // SOLO: once it's known, so that what's saved isn't cleared before.
+        let kept_out_of = self
+            .grouping
+            .kept_out_of
+            .as_ref()
+            .map(workspace_grouping::kept_out_of_to_text);
         self.needs_serialize = false;
 
         let db = TerminalDb::global(cx);
@@ -2852,6 +2917,10 @@ impl SerializableItem for TerminalView {
             db.save_custom_title(item_id, workspace_id, custom_title)
                 .await?;
             db.save_terminal_host(item_id, workspace_id, host).await?;
+            if let Some(kept_out_of) = kept_out_of {
+                db.save_kept_out_of(item_id, workspace_id, kept_out_of)
+                    .await?;
+            }
             Ok(())
         }))
     }
@@ -2869,7 +2938,13 @@ impl SerializableItem for TerminalView {
         cx: &mut App,
     ) -> Task<anyhow::Result<Entity<Self>>> {
         window.spawn(cx, async move |cx| {
-            let (cwd, custom_title, mut agent_session, host) = cx
+            #[cfg(test)]
+            if let Some(held) =
+                cx.update(|_, cx| cx.default_global::<HeldForTest>().0.remove(&item_id))?
+            {
+                held.await.ok();
+            }
+            let (cwd, custom_title, mut agent_session, host, kept_out_of) = cx
                 .update(|_window, cx| {
                     let db = TerminalDb::global(cx);
                     let from_db = db
@@ -2898,10 +2973,16 @@ impl SerializableItem for TerminalView {
                         .log_err()
                         .flatten()
                         .filter(|host| !host.is_empty());
-                    (cwd, custom_title, agent_session, host)
+                    let kept_out_of = workspace_grouping::saved_kept_out_of(
+                        item_id,
+                        workspace_id,
+                        &workspace,
+                        cx,
+                    );
+                    (cwd, custom_title, agent_session, host, kept_out_of)
                 })
                 .ok()
-                .unwrap_or((None, None, None, None));
+                .unwrap_or_default();
 
             // SOLO: open already in another tab of the window, where it went
             // before its own tab was opened: it moves here rather than be
@@ -2949,7 +3030,8 @@ impl SerializableItem for TerminalView {
             if let Some(contents) = contents {
                 terminal.update(cx, |terminal, cx| terminal.restore_session(&contents, cx));
             }
-            cx.update(|window, cx| {
+            let kept_out_of_text = workspace_grouping::kept_out_of_to_text(&kept_out_of);
+            let view = cx.update(|window, cx| {
                 cx.new(|cx| {
                     let mut view = TerminalView::new(
                         terminal,
@@ -2963,6 +3045,7 @@ impl SerializableItem for TerminalView {
                         view.custom_title = custom_title;
                     }
                     view.saved_host = saved_host;
+                    view.grouping.kept_out_of = Some(kept_out_of);
                     // SOLO: kept for the next restart too, under this
                     // terminal, until what runs ends.
                     if let Some(session) = reconnected_session {
@@ -2984,7 +3067,16 @@ impl SerializableItem for TerminalView {
                     }
                     view
                 })
-            })
+            })?;
+            // SOLO: saved with this terminal before the saved one is deleted,
+            // once its workspace's are restored.
+            if let Some(kept_out_of) = kept_out_of_text {
+                let db = cx.update(|_, cx| TerminalDb::global(cx))?;
+                db.add_kept_out_of(view.entity_id().as_u64(), workspace_id, kept_out_of)
+                    .await
+                    .log_err();
+            }
+            Ok(view)
         })
     }
 }

@@ -536,7 +536,7 @@ mod tests {
             .map(|(_, terminal, view)| {
                 write(&terminal, PROMPT, vcx);
                 write(&terminal, RUN_CLAUDE, vcx);
-                view.update(vcx, |view, _| view.hosted_for_test = true);
+                view.update(vcx, |view, _| view.host_for_test = Some("test".to_string()));
                 view
             })
             .collect()
